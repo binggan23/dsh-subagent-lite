@@ -1454,7 +1454,10 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
     try {
       const tree = await store.read(TABLES.trees, treeId)
       if (tree === undefined || tree === null || !Array.isArray(tree.queue) || tree.queue.length === 0) return
-      const queue = tree.queue.filter(entry => entry?.delegationId !== delegationId)
+      const queue = tree.queue.filter(entry =>
+        entry?.delegationId !== delegationId
+        && entry?.delegation_id !== delegationId
+        && entry?.id !== delegationId)
       if (queue.length === tree.queue.length) return
       const next = { ...tree, queue, updatedAt: now() }
       await store.write(TABLES.trees, treeId, next)
