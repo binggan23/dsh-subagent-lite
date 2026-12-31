@@ -311,25 +311,51 @@ test('resident native messaging is not queued or blocked by Lite capacity waits'
   assert.equal(host.storage.records('delegations').find(record => record.delegationId === 'd-2').status, 'waiting-capacity')
 })
 
-test('aborting a foreground wait does not lose the terminal delivery', async () => {
+test('aborting a foreground wait only requests stopping its matching execution and settles by the real outcome', async () => {
   const host = await loadedHost()
   const root = host.root
+  const background = await host.callTool('Agent', { ...AGENT_ARGS, name: 'bg-worker' }, root)
+  assert.equal(background.status, 'running')
   const controller = new AbortController()
-  const pending = host.callTool('Agent', { ...AGENT_ARGS, name: 'abort-worker', run_in_background: false }, root, { signal: controller.signal })
-  await host.waitFor(() => host.activations.length === 1)
+  const pending = host.callTool('Agent', { ...AGENT_ARGS, name: 'fg-worker', run_in_background: false }, root, { signal: controller.signal })
+  await host.waitFor(() => host.activations.length === 2)
+  const foregroundChild = host.activations[1].child
   controller.abort()
   const receipt = await pending
-  assert.equal(receipt.delegation_id, 'd-1')
+  assert.equal(receipt.delegation_id, 'd-2')
+  assert.equal(receipt.status, 'stopping')
   assert.equal(receipt.background, true)
-  assert.match(receipt.message, /interrupted|background notification/i)
+  assert.equal(receipt.execution_id, 'r-2-1')
+  assert.match(receipt.message, /stop was requested|interrupted/i)
+  assert.match(receipt.message, /background notification/i)
+  assert.equal(host.interruptCalls.length, 1, 'the abort requests a stop of the matching execution')
+  assert.equal(host.interruptCalls[0].targetSessionId, foregroundChild.id)
+  assert.equal(host.interruptCalls[0].authority.kind, 'ancestor')
+  assert.equal(host.activations[0].child.id, host.storage.records('delegations')[0].childSessionId)
+  const stopping = host.storage.records('delegations').find(record => record.delegationId === 'd-2')
+  assert.equal(stopping.status, 'stopping')
+  assert.equal(stopping.stop.executionId, 'r-2-1')
+  assert.equal(stopping.member.name, 'fg-worker', 'ownership is retained while stopping')
+  assert.equal(stopping.childSessionId, foregroundChild.id)
+  assert.equal(host.subagents.capacityOf(root).running, 2, 'the stopping execution keeps its slot')
+  assert.equal(host.storage.records('delegations').find(record => record.delegationId === 'd-1').status, 'running', 'the background member is not stopped')
   assert.equal(host.notifications.length, 0, 'the result has not arrived yet')
 
-  host.settleActivation(0, completed('finished after abort'))
+  host.settleActivation(1, { output: [], stopReason: 'aborted' })
   await host.waitFor(() => host.notifications.length === 1)
-  assert.match(notificationText(host.notifications[0]), /finished after abort/)
-  const record = host.storage.records('delegations')[0]
-  assert.equal(record.result.notification, 'received')
-  assert.equal(record.result.version, 1)
+  const text = notificationText(host.notifications[0])
+  assert.match(text, /d-2/)
+  assert.match(text, /aborted|fail/i)
+  const outcome = host.storage.records('delegations').find(record => record.delegationId === 'd-2')
+  assert.equal(outcome.status, 'failed', 'the stop settles by its real outcome')
+  assert.equal(outcome.result.stopReason, 'aborted')
+  assert.equal(outcome.result.notification, 'received')
+  assert.equal(outcome.result.version, 1)
+  assert.equal(host.storage.records('delegations').find(record => record.delegationId === 'd-1').status, 'running')
+
+  host.settleActivation(0, completed('bg done'))
+  await host.waitFor(() => host.notifications.length === 2)
+  assert.match(notificationText(host.notifications[1]), /bg done/)
 })
 
 test('a drained queued resume that fails to start notifies the Lead once instead of being silent', async () => {
@@ -439,4 +465,105 @@ test('multiple queued resumes at capacity keep one FIFO entry and drain in order
   await host.waitFor(() => host.messageCalls.length === 2)
   assert.match(host.messageCalls[1].content[0].text, /second reply/)
   assert.equal(host.storage.records('delegations')[0].resumeQueue.length, 0)
+})
+
+test('resume request ids are monotonic so a third reply queued while the first resumes is not dropped', async () => {
+  const host = await loadedHost({ capacityLimit: 1 })
+  const root = host.root
+  const first = await host.callTool('Agent', { ...AGENT_ARGS, name: 'worker' }, root)
+  const child = host.activations[0].child
+  await host.callTool('AgentControl', { action: 'handoff', question: 'Decide.' }, child)
+  host.settleChild(child.id, { output: [], stopReason: 'completed' })
+  await host.waitFor(() => host.storage.records('delegations')[0].handoff.endedAt !== null)
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'blocker' }, root)
+
+  const firstReply = await host.callTool('AgentControl', { action: 'resume', delegation_id: first.delegation_id, message: 'one' }, root)
+  const secondReply = await host.callTool('AgentControl', { action: 'resume', delegation_id: first.delegation_id, message: 'two' }, root)
+  assert.equal(firstReply.state, 'queued')
+  assert.equal(secondReply.state, 'queued')
+  let queue = host.storage.records('delegations').find(record => record.delegationId === first.delegation_id).resumeQueue
+  assert.deepEqual(queue.map(entry => entry.requestId), ['q-1', 'q-2'])
+  assert.equal(host.storage.records('delegations').find(record => record.delegationId === first.delegation_id).resumeRequestSeq, 2)
+
+  // The blocker ends; the first reply starts and is still running when the
+  // Lead queues a third reply behind it.
+  host.settleActivation(1, completed('blocker done'))
+  await host.waitFor(() => host.messageCalls.length === 1)
+  assert.match(host.messageCalls[0].content[0].text, /one/)
+  const running = host.storage.records('delegations').find(record => record.delegationId === first.delegation_id)
+  assert.equal(running.status, 'running')
+  assert.equal(running.resumeQueue.length, 1)
+  assert.equal(running.resumeRequestSeq, 2)
+
+  const thirdReply = await host.callTool('AgentControl', { action: 'resume', delegation_id: first.delegation_id, message: 'three' }, root)
+  assert.equal(thirdReply.state, 'queued')
+  queue = host.storage.records('delegations').find(record => record.delegationId === first.delegation_id).resumeQueue
+  assert.deepEqual(queue.map(entry => entry.requestId), ['q-2', 'q-3'], 'the third reply gets a fresh id instead of reusing q-2')
+  assert.equal(host.storage.records('delegations').find(record => record.delegationId === first.delegation_id).resumeRequestSeq, 3)
+
+  // Drain: q-2 starts and removes only q-2; q-3 must remain and be sent once.
+  host.settleActivation(2, completed('one done'))
+  await host.waitFor(() => host.messageCalls.length === 2)
+  assert.match(host.messageCalls[1].content[0].text, /two/)
+  queue = host.storage.records('delegations').find(record => record.delegationId === first.delegation_id).resumeQueue
+  assert.deepEqual(queue.map(entry => entry.requestId), ['q-3'])
+
+  host.settleActivation(3, completed('two done'))
+  await host.waitFor(() => host.messageCalls.length === 3)
+  assert.match(host.messageCalls[2].content[0].text, /three/)
+  assert.equal(host.storage.records('delegations').find(record => record.delegationId === first.delegation_id).resumeQueue.length, 0)
+  assert.deepEqual(host.messageCalls.map(call => call.content[0].text.match(/Lead decision or new instruction:\n([^\n]+)/)[1]), ['one', 'two', 'three'])
+})
+
+test('a caller abort while the result write is in flight still delivers the result once to the Lead', async () => {
+  const host = await loadedHost()
+  const root = host.root
+  const controller = new AbortController()
+  const pending = host.callTool('Agent', { ...AGENT_ARGS, name: 'race-worker', run_in_background: false }, root, { signal: controller.signal })
+  await host.waitFor(() => host.activations.length === 1)
+
+  const hold = host.storage.holdNextWrite({ table: 'delegations' })
+  host.settleActivation(0, completed('race done'))
+  await hold.started
+  // The settlement already computed "foreground" and is paused in its result
+  // write; the caller aborts in exactly that window.
+  controller.abort()
+  hold.release()
+  const receipt = await pending
+
+  await host.waitFor(() => host.notifications.length === 1)
+  assert.match(notificationText(host.notifications[0]), /race done/)
+  assert.equal(receipt.delegation_id, 'd-1')
+  assert.equal(receipt.background, true)
+  assert.match(receipt.message, /delivered once|background notification/i)
+  const record = host.storage.records('delegations')[0]
+  assert.equal(record.result.version, 1)
+  assert.equal(record.result.notification, 'received', 'the result is not left as received without a delivery')
+  assert.equal(host.interruptCalls.length, 0, 'the execution already settled; no stop is requested')
+  assert.equal(host.notifications.length, 1, 'delivered exactly once')
+})
+
+test('a failed ready-queue write does not strand a queued request: pump reconciliation retries the durable entry', async () => {
+  const host = await loadedHost({ capacityLimit: 1 })
+  const root = host.root
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'holder' }, root)
+  // Fail both tree writes of the next request: the best-effort tree counter
+  // hint and the ready-queue entry itself.
+  host.storage.failNextWrite({ table: 'trees', mode: 'known', times: 2 })
+  const queued = await host.callTool('Agent', { ...AGENT_ARGS, name: 'queued' }, root)
+  assert.equal(queued.status, 'waiting-capacity')
+  const record = host.storage.records('delegations').find(item => item.delegationId === 'd-2')
+  assert.equal(record.status, 'waiting-capacity')
+  assert.equal(typeof record.waitReason.readyAt, 'number', 'the durable record keeps the ready time for retry')
+
+  // The record is the durable retry source: pump reconciliation re-adds the
+  // missing FIFO entry without another Agent call.
+  await host.waitFor(() => host.storage.records('trees').find(tree => tree.treeId === root.id).queue.length === 1)
+  const tree = host.storage.records('trees').find(item => item.treeId === root.id)
+  assert.equal(tree.queue[0].delegationId, 'd-2')
+  assert.equal(tree.queue[0].kind, 'new')
+
+  host.settleActivation(0, completed('holder done'))
+  await host.waitFor(() => host.storage.records('delegations').find(item => item.delegationId === 'd-2').status === 'running')
+  assert.equal(host.storage.records('delegations').find(item => item.delegationId === 'd-2').member.name, 'queued')
 })
