@@ -204,6 +204,19 @@ export function parseDelegationRecord(value) {
   assertNullableString(execution.nativeRunId, 'execution.nativeRunId')
   assertNullableNumber(execution.startedAt, 'execution.startedAt')
   assertNullableNumber(execution.endedAt, 'execution.endedAt')
+  if (execution.history !== undefined) {
+    assertArray(execution.history, 'execution.history')
+    for (const [index, entry] of execution.history.entries()) {
+      assertRecord(entry, `execution.history[${index}]`)
+      assertString(entry.executionId, `execution.history[${index}].executionId`)
+      assertNumber(entry.attempt, `execution.history[${index}].attempt`)
+      assertNullableNumber(entry.startedAt, `execution.history[${index}].startedAt`)
+      assertNullableNumber(entry.endedAt, `execution.history[${index}].endedAt`)
+      if (entry.outcome !== undefined && entry.outcome !== null) {
+        assertOneOf(entry.outcome, ['success', 'failure', 'handoff'], `execution.history[${index}].outcome`)
+      }
+    }
+  }
 
   const delivery = assertRecord(value.delivery, 'delivery')
   assertOneOf(delivery.state, DELIVERY_STATES, 'delivery.state')
@@ -225,6 +238,49 @@ export function parseDelegationRecord(value) {
   assertNullableNumber(retention.resultReturnedAt, 'retention.resultReturnedAt')
   assertNullableNumber(retention.baseLeadStep, 'retention.baseLeadStep')
   assertNullableNumber(retention.minLeadSteps, 'retention.minLeadSteps')
+
+  if (value.handoff !== undefined && value.handoff !== null) {
+    const handoff = assertRecord(value.handoff, 'handoff')
+    assertString(handoff.question, 'handoff.question')
+    assertNumber(handoff.at, 'handoff.at')
+    assertString(handoff.executionId, 'handoff.executionId')
+    assertOneOf(handoff.notification, NOTIFICATION_STATES, 'handoff.notification')
+    assertNullableNumber(handoff.notifiedAt, 'handoff.notifiedAt')
+    assertNullableNumber(handoff.answeredAt, 'handoff.answeredAt')
+  }
+  if (value.stop !== undefined && value.stop !== null) {
+    const stop = assertRecord(value.stop, 'stop')
+    assertString(stop.executionId, 'stop.executionId')
+    assertNumber(stop.requestedAt, 'stop.requestedAt')
+    assertString(stop.requestedBy, 'stop.requestedBy')
+  }
+  if (value.cancelled !== undefined && value.cancelled !== null) {
+    const cancelled = assertRecord(value.cancelled, 'cancelled')
+    assertNumber(cancelled.at, 'cancelled.at')
+    assertString(cancelled.by, 'cancelled.by')
+  }
+  if (value.acceptance !== undefined && value.acceptance !== null) {
+    const acceptance = assertRecord(value.acceptance, 'acceptance')
+    assertNumber(acceptance.resultVersion, 'acceptance.resultVersion')
+    assertNumber(acceptance.acceptedAt, 'acceptance.acceptedAt')
+    assertString(acceptance.acceptedBy, 'acceptance.acceptedBy')
+  }
+  if (value.closure !== undefined && value.closure !== null) {
+    const closure = assertRecord(value.closure, 'closure')
+    assertNumber(closure.resultVersion, 'closure.resultVersion')
+    assertNumber(closure.closedAt, 'closure.closedAt')
+    assertString(closure.reason, 'closure.reason')
+  }
+  if (value.resumeQueue !== undefined) {
+    assertArray(value.resumeQueue, 'resumeQueue')
+    for (const [index, entry] of value.resumeQueue.entries()) {
+      assertRecord(entry, `resumeQueue[${index}]`)
+      assertString(entry.requestId, `resumeQueue[${index}].requestId`)
+      assertString(entry.message, `resumeQueue[${index}].message`)
+      assertNumber(entry.at, `resumeQueue[${index}].at`)
+    }
+  }
+  if (value.resumeBaseStatus !== undefined) assertNullableString(value.resumeBaseStatus, 'resumeBaseStatus')
 
   assertArray(value.taskReturns, 'taskReturns')
 
@@ -425,6 +481,7 @@ export function createDelegationRecord({ delegationId, treeId, role, lifetime, r
       nativeRunId: null,
       startedAt: null,
       endedAt: null,
+      history: [],
     },
     delivery: { state: 'none', messageId: null, updatedAt: null },
     result: {
@@ -439,6 +496,12 @@ export function createDelegationRecord({ delegationId, treeId, role, lifetime, r
       evidenceId: null,
     },
     retention: { resultReturnedAt: null, baseLeadStep: null, minLeadSteps: null },
+    handoff: null,
+    stop: null,
+    acceptance: null,
+    closure: null,
+    resumeQueue: [],
+    resumeBaseStatus: null,
     taskReturns: [],
     evidence: [],
     transitions: [],

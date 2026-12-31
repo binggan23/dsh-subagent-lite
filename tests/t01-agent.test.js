@@ -95,7 +95,6 @@ test('invalid requests fail with actionable guidance and change nothing', async 
     [{ ...AGENT_ARGS, name: 'Bad_Name' }, 'INVALID_MEMBER_NAME', /member name/i],
     [{ ...AGENT_ARGS, name: 'a'.repeat(33) }, 'INVALID_MEMBER_NAME', /member name/i],
     [{ ...AGENT_ARGS, name: 'quiet/worker' }, 'INVALID_MEMBER_NAME', /member name/i],
-    [{ ...AGENT_ARGS, run_in_background: false }, 'UNSUPPORTED_OPTION', /foreground|run_in_background/i],
     [{ ...AGENT_ARGS, extra: true }, 'INVALID_ARGUMENT', /unknown field/i],
   ]
   for (const [args, code, pattern] of cases) {

@@ -222,21 +222,26 @@ function createHostPort(ctx, runtime = {}) {
       }
       const signal = request.signal ?? new AbortController().signal
       const enforcement = runtime.enforcement
-      const intent = enforcement === undefined
-        ? null
-        : enforcement.beginStart(caller.agent, {
-            parentId: caller.agent.id,
-            role: request.role,
-            projectId: request.projectId,
-            grant: request.grant,
-            preload: request.preload ?? [],
-            knownSkills: request.knownSkills ?? [],
-          })
+      const continuation = request.continuation === true && request.childId !== undefined
+      const intentBase = {
+        parentId: caller.agent.id,
+        role: request.role,
+        projectId: request.projectId,
+        grant: request.grant,
+        preload: request.preload ?? [],
+        knownSkills: request.knownSkills ?? [],
+      }
+      let intent = null
+      if (enforcement !== undefined) {
+        if (continuation) intent = enforcement.expectContinuation(request.childId, intentBase)
+        else intent = enforcement.beginStart(caller.agent, intentBase)
+      }
       let activation
       try {
         activation = await subagents.startActivation({
           provider: request.provider,
           label: request.label,
+          ...(request.childId === undefined ? {} : { childId: request.childId }),
           ...(request.name === undefined ? {} : { name: request.name }),
           prompt: request.prompt,
           parent: caller.agent,
@@ -245,10 +250,16 @@ function createHostPort(ctx, runtime = {}) {
           ...(request.agentOptions === undefined ? {} : { agentOptions: request.agentOptions }),
         })
       } catch (error) {
-        if (enforcement !== undefined && intent !== null) enforcement.abortStart(intent)
+        if (enforcement !== undefined && intent !== null) {
+          if (continuation) enforcement.cancelContinuation(request.childId)
+          else enforcement.abortStart(intent)
+        }
         throw error
       }
-      if (enforcement !== undefined && intent !== null) enforcement.finishStart(intent, activation.childId)
+      if (enforcement !== undefined && intent !== null) {
+        if (continuation) enforcement.finishContinuation(intent, activation.childId)
+        else enforcement.finishStart(intent, activation.childId)
+      }
       const result = enforcement === undefined
         ? activation.result
         : Promise.resolve(activation.result).then(value => enforcement.finalizeResult(activation.childId, value))
@@ -259,6 +270,24 @@ function createHostPort(ctx, runtime = {}) {
         result,
         dispose: activation.dispose,
       }
+    },
+
+    capacity(caller) {
+      const subagents = readService(ctx, 'subagents')
+      if (subagents === undefined || typeof subagents.capacityOf !== 'function') return undefined
+      try {
+        return subagents.capacityOf(caller.agent)
+      } catch {
+        return undefined
+      }
+    },
+
+    interrupt(caller, childSessionId) {
+      const subagents = readService(ctx, 'subagents')
+      if (subagents === undefined || typeof subagents.interrupt !== 'function') {
+        throw new LiteError('CAPABILITY_UNAVAILABLE', 'The host subagent service cannot interrupt executions; nothing was stopped.')
+      }
+      subagents.interrupt(childSessionId, { kind: 'ancestor', agent: caller.agent })
     },
 
     async notifyLead(caller, text) {
@@ -433,6 +462,14 @@ export async function apply(ctx, config = {}) {
         enforcement.disposeAll()
       }
     }, 'subagent-lite:role-sessions'))
+    registered.push(ctx.effect(() => {
+      const offStart = ctx.on('subagent/start', (info) => { service.noteNativeStart(info) }, { global: true })
+      const offEnd = ctx.on('subagent/end', (info) => { service.noteNativeEnd(info) }, { global: true })
+      return () => {
+        if (typeof offStart === 'function') offStart()
+        if (typeof offEnd === 'function') offEnd()
+      }
+    }, 'subagent-lite:native-evidence'))
     registered.push(installManagedMode(ctx, logger))
     registered.push(ctx.effect(() => () => storage.close(), 'subagent-lite:storage'))
     serviceByContext.set(ctx, service)

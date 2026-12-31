@@ -22,6 +22,8 @@ export const LIMITS = Object.freeze({
   TASK_TEXT_MAX: 100_000,
   /** Rendered tool content (characters). */
   RENDER_MAX: 4000,
+  /** One handoff question or resume instruction (characters). */
+  HANDOFF_QUESTION_MAX: 4000,
 })
 
 const REDACTIONS = [

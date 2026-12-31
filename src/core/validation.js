@@ -15,10 +15,10 @@ const NAME_PATTERN = /^[a-z][a-z0-9-]{0,31}$/u
 /** All AgentControl actions the public contract defines. */
 export const CONTROL_ACTIONS = ['roles', 'status', 'cancel', 'stop', 'resume', 'handoff', 'accept', 'close', 'result']
 
-/** Actions this build implements; the rest fail clearly until T03–T07. */
-export const IMPLEMENTED_CONTROL_ACTIONS = ['roles', 'status', 'result']
+/** Actions this build implements. */
+export const IMPLEMENTED_CONTROL_ACTIONS = ['roles', 'status', 'cancel', 'stop', 'resume', 'handoff', 'accept', 'close', 'result']
 
-const CONTROL_FIELDS = new Set(['action', 'delegation_id', 'execution_id', 'result_version', 'question'])
+const CONTROL_FIELDS = new Set(['action', 'delegation_id', 'execution_id', 'result_version', 'question', 'message'])
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -92,9 +92,6 @@ export function validateAgentArgs(raw) {
       throw new LiteError('INVALID_ARGUMENT', `${field} must be true or false.`)
     }
   }
-  if (raw.run_in_background === false) {
-    throw new LiteError('UNSUPPORTED_OPTION', 'Foreground delegation is not available in this build; omit run_in_background or set it true (the default) so the result is delivered in the background. Nothing was started.')
-  }
   let model = null
   if (raw.model !== undefined && raw.model !== null) {
     if (typeof raw.model !== 'string' || raw.model.trim() === '' || /\s/u.test(raw.model.trim())) {
@@ -121,7 +118,7 @@ export function validateAgentArgs(raw) {
     task: { text: taskText, teamTaskId: taskId },
     name,
     inheritContext: raw.inherit_context === true,
-    runInBackground: true,
+    runInBackground: raw.run_in_background !== false,
     model,
     thinking,
   }
@@ -176,5 +173,12 @@ export function validateControlArgs(raw) {
     }
     question = raw.question
   }
-  return { action: raw.action, delegationId, executionId, resultVersion, question }
+  let message
+  if (raw.message !== undefined) {
+    if (typeof raw.message !== 'string') {
+      throw new LiteError('INVALID_ARGUMENT', 'message must be a string containing the Lead reply or new instruction.')
+    }
+    message = raw.message
+  }
+  return { action: raw.action, delegationId, executionId, resultVersion, question, message }
 }

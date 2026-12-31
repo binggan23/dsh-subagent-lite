@@ -112,6 +112,9 @@ export function createFakeHost(options = {}) {
   const startCalls = []
   const startWriteSnapshots = []
   const activations = []
+  const concludedTurns = []
+  const interruptCalls = []
+  const agentParents = new Map()
   const rootList = []
   const tasks = [{ id: 'task-1', revision: 1, status: 'pending', ownerId: null }]
   const executedTools = []
@@ -139,6 +142,7 @@ export function createFakeHost(options = {}) {
   let rootSeq = 0
   let pendingHold = null
   let pendingStartFailure = null
+  let interruptFailure = null
   let disposed = false
 
   const hasSubagents = options.subagents !== false
@@ -309,6 +313,7 @@ export function createFakeHost(options = {}) {
     }
     agent.ctx = agentCtx(agent)
     agentsById.set(agentId, agent)
+    agentParents.set(agent, parent)
     agentRoots.set(agent, parent === null ? agent : rootOfAgent(parent))
     if (parent !== null) {
       let set = childrenOf.get(parent)
@@ -398,7 +403,10 @@ export function createFakeHost(options = {}) {
       arguments: args,
       definition,
       deferContext() {},
-      concludeTurn() {},
+      concludeTurn() {
+        exec.concluded = true
+        concludedTurns.push({ name, agentId: agent?.id ?? null, callId: exec.callId })
+      },
     }
     if (agent !== undefined) {
       if (!visibleToolNames(agent).includes(name)) {
@@ -481,7 +489,8 @@ export function createFakeHost(options = {}) {
   }
 
   function settleChild(child, result) {
-    const activation = activations.find(item => item.child === child || item.childId === child.id)
+    const id = typeof child === 'string' ? child : child.id
+    const activation = [...activations].reverse().find(item => !item.settled && (item.child?.id === id || item.childId === id))
     if (activation === undefined) throw new Error('fake-host: no activation for child')
     activation.settle(result)
   }
@@ -502,7 +511,10 @@ export function createFakeHost(options = {}) {
       arguments: args,
       definition,
       deferContext() {},
-      concludeTurn() {},
+      concludeTurn() {
+        exec.concluded = true
+        concludedTurns.push({ name, agentId: agent?.id ?? null, callId: exec.callId })
+      },
     }
     const decision = await runPreExecute(exec)
     if (decision?.kind === 'deny' || decision?.kind === 'cancel') throw preExecuteFailure(decision)
@@ -642,58 +654,7 @@ export function createFakeHost(options = {}) {
     return undefined
   }
 
-  async function startActivation(spec) {
-    startCalls.push(spec)
-    startWriteSnapshots.push(storage.writes.length)
-    if (pendingHold !== null) {
-      const hold = pendingHold
-      pendingHold = null
-      await hold.promise
-    }
-    if (pendingStartFailure !== null) {
-      const failure = pendingStartFailure
-      pendingStartFailure = null
-      throw failure
-    }
-    const chosen = providerOf(spec.provider)
-    if (chosen === undefined) {
-      throw hostError('SubagentError', 'NO_PROVIDER', `unknown subagent provider ${spec.provider}`)
-    }
-    if (spec.agentOptions !== undefined && chosen.capabilities?.agentOptions !== true) {
-      throw hostError('SubagentError', 'UNSUPPORTED_CAPABILITY', `provider "${spec.provider}" does not support child agentOptions`)
-    }
-    if (spec.delivery !== 'caller' && spec.delivery !== 'parent') {
-      throw hostError('SubagentError', 'UNSUPPORTED_CAPABILITY', 'invalid delivery')
-    }
-    if (!Array.isArray(spec.prompt) || typeof spec.label !== 'string' || spec.label === '') {
-      throw hostError('SubagentError', 'UNSUPPORTED_CAPABILITY', 'prompt and label are required')
-    }
-    const parent = spec.parent
-    if (parent === undefined || agentsById.get(parent.id) !== parent) {
-      throw hostError('SubagentError', 'UNAUTHORIZED', 'subagent creation requires the exact live parent agent')
-    }
-    const running = activations.filter(item => !item.settled).length
-    if (running >= capacityLimit) {
-      throw hostError('SubagentError', 'ACTIVATION_LIMIT_REACHED', `subagent limit reached (active child limit: ${capacityLimit})`)
-    }
-    const taken = usedSegments(parent)
-    let name = spec.name
-    if (name === undefined) {
-      let ordinal = 1
-      while (taken.has(`agent-${ordinal}`)) ordinal += 1
-      name = `agent-${ordinal}`
-    } else {
-      if (!isValidAgentName(name)) {
-        throw hostError('SubagentError', 'INVALID_AGENT_NAME', `agent name ${JSON.stringify(name)} is invalid`)
-      }
-      if (taken.has(name)) {
-        throw hostError('SubagentError', 'DUPLICATE_AGENT_NAME', `agent name ${JSON.stringify(name)} is already used`)
-      }
-    }
-    const childId = `child-${++childSeq}`
-    const path = pathOf(parent) === '' ? name : `${pathOf(parent)}/${name}`
-    const child = addAgent({ id: childId, parent, memberName: path })
-    emit('agent/created', { agent: child, source: 'startup' })
+  function publishActivation({ spec, parent, child, name, childId }) {
     const runId = `run-${activations.length + 1}`
     let resolveResult
     let rejectResult
@@ -703,7 +664,7 @@ export function createFakeHost(options = {}) {
     })
     const activation = {
       childId,
-      name: path,
+      name,
       messageId: `msg-${activations.length + 1}`,
       result,
       async dispose() {},
@@ -745,6 +706,87 @@ export function createFakeHost(options = {}) {
     return activation
   }
 
+  async function startActivation(spec) {
+    startCalls.push(spec)
+    startWriteSnapshots.push(storage.writes.length)
+    if (pendingHold !== null) {
+      const hold = pendingHold
+      pendingHold = null
+      await hold.promise
+    }
+    if (pendingStartFailure !== null) {
+      const failure = pendingStartFailure
+      pendingStartFailure = null
+      throw failure
+    }
+    const chosen = providerOf(spec.provider)
+    if (chosen === undefined) {
+      throw hostError('SubagentError', 'NO_PROVIDER', `unknown subagent provider ${spec.provider}`)
+    }
+    if (spec.agentOptions !== undefined && chosen.capabilities?.agentOptions !== true) {
+      throw hostError('SubagentError', 'UNSUPPORTED_CAPABILITY', `provider "${spec.provider}" does not support child agentOptions`)
+    }
+    if (spec.delivery !== 'caller' && spec.delivery !== 'parent') {
+      throw hostError('SubagentError', 'UNSUPPORTED_CAPABILITY', 'invalid delivery')
+    }
+    if (!Array.isArray(spec.prompt) || typeof spec.label !== 'string' || spec.label === '') {
+      throw hostError('SubagentError', 'UNSUPPORTED_CAPABILITY', 'prompt and label are required')
+    }
+    const parent = spec.parent
+    if (parent === undefined || agentsById.get(parent.id) !== parent) {
+      throw hostError('SubagentError', 'UNAUTHORIZED', 'subagent creation requires the exact live parent agent')
+    }
+    if (spec.childId !== undefined) {
+      // Reserved child id: an existing member is cold-resumed; an unknown id
+      // would be a reserved-id creation, which this fake also allows.
+      const existing = agentsById.get(spec.childId)
+      if (existing !== undefined) {
+        if (activations.some(item => !item.settled && (item.child === existing || item.childId === existing.id))) {
+          throw hostError('SubagentError', 'DUPLICATE_CHILD', `subagent "${spec.childId}" already exists`)
+        }
+        if (agentParents.get(existing) !== parent) {
+          throw hostError('SubagentError', 'UNAUTHORIZED', `subagent "${spec.childId}" belongs to another parent`)
+        }
+        const active = activations.filter(item => !item.settled).length
+        if (active >= capacityLimit) {
+          throw hostError('SubagentError', 'ACTIVATION_LIMIT_REACHED', `subagent limit reached (active child limit: ${capacityLimit})`)
+        }
+        emit('agent/created', { agent: existing, source: 'resume' })
+        return publishActivation({
+          spec,
+          parent,
+          child: existing,
+          name: existing.memberName ?? existing.id,
+          childId: existing.id,
+        })
+      }
+    }
+    const running = activations.filter(item => !item.settled).length
+    if (running >= capacityLimit) {
+      throw hostError('SubagentError', 'ACTIVATION_LIMIT_REACHED', `subagent limit reached (active child limit: ${capacityLimit})`)
+    }
+    const taken = usedSegments(parent)
+    let name = spec.name
+    if (name === undefined) {
+      let ordinal = 1
+      while (taken.has(`agent-${ordinal}`)) ordinal += 1
+      name = `agent-${ordinal}`
+    } else {
+      if (!isValidAgentName(name)) {
+        throw hostError('SubagentError', 'INVALID_AGENT_NAME', `agent name ${JSON.stringify(name)} is invalid`)
+      }
+      if (taken.has(name)) {
+        throw hostError('SubagentError', 'DUPLICATE_AGENT_NAME', `agent name ${JSON.stringify(name)} is already used`)
+      }
+    }
+    const childId = spec.childId ?? `child-${++childSeq}`
+    if (spec.childId !== undefined) childSeq += 1
+    const path = pathOf(parent) === '' ? name : `${pathOf(parent)}/${name}`
+    const child = addAgent({ id: childId, parent, memberName: path })
+    emit('agent/created', { agent: child, source: 'startup' })
+    return publishActivation({ spec, parent, child, name: path, childId })
+  }
+
   const subagents = {
     getProvider(name) {
       return providerOf(name)
@@ -762,9 +804,22 @@ export function createFakeHost(options = {}) {
       const parent = [...childrenOf.entries()].find(([, set]) => set.has(agent))?.[0]
       return { self: agent.memberName ?? agent.id, ...(parent === undefined ? {} : { parent: parent === root ? 'lead' : (parent.memberName ?? parent.id) }) }
     },
-    resolveName: async () => { throw new Error('fake-host: resolveName is not implemented yet') },
-    sendMessage: async () => { throw new Error('fake-host: sendMessage is not implemented yet') },
-    interrupt() {},
+    resolveName: async (_caller, name) => name,
+    async sendMessage(sender, targetId, content, _options) {
+      const target = agentsById.get(targetId)
+      if (target === undefined) throw hostError('SubagentError', 'UNAUTHORIZED', `no member ${targetId}`)
+      if (rootOfAgent(sender) !== rootOfAgent(target)) throw hostError('SubagentError', 'UNAUTHORIZED', 'target belongs to another subagent tree')
+      target.steers.push({ content })
+      return `msg-send-${target.steers.length}`
+    },
+    interrupt(targetSessionId, authority) {
+      interruptCalls.push({ targetSessionId, authority })
+      if (interruptFailure !== null) {
+        const failure = interruptFailure
+        interruptFailure = null
+        throw failure
+      }
+    },
     listDescendants: async () => [],
     startActivation,
     async drainDescendants() {},
@@ -953,6 +1008,8 @@ export function createFakeHost(options = {}) {
     startCalls,
     startWriteSnapshots,
     activations,
+    concludedTurns,
+    interruptCalls,
     tasks,
     executedTools,
     sideEffects,
@@ -980,6 +1037,22 @@ export function createFakeHost(options = {}) {
     preStep,
     runModelStep,
     settleChild,
+    /** Emit native end evidence for a run without resolving its activation promise. */
+    emitNativeEnd({ runId, id, stopReason = 'aborted', output = [] }) {
+      const record = activations.find(item => item.runId === runId)
+      emit('subagent/end', {
+        runId,
+        id: id ?? record?.childId,
+        provider: record?.spec?.provider ?? 'spawn',
+        parentSessionId: rootList[0]?.id,
+        local: true,
+        stopReason,
+        lastAssistantMessage: output,
+      })
+    },
+    failNextInterrupt(error) {
+      interruptFailure = error instanceof Error ? error : hostError('SubagentError', 'HOST_ERROR', String(error))
+    },
     callToolBypassingMask,
     setRoleFile(source, fileName, text, { projectRoot: root = projectRoot } = {}) {
       const dir = roleDirOf(source, root)
