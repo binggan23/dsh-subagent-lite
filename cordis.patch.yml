@@ -1,0 +1,4 @@
+- insert:
+    - id: subagent-lite
+      name: dsh-subagent-lite
+      config: {}

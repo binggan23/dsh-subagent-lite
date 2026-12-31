@@ -1,0 +1,420 @@
+/**
+ * Delegation record model and storage schema for subagent-lite.
+ *
+ * Pure data + hand-written validation: no host imports and no runtime
+ * dependencies. The domain spec mirrors the shape the host's `storageDomain`
+ * consumes (`{ valueSchema: { parse(value) } }`), so it can be handed to
+ * `ctx.storageDomain.open` directly.
+ *
+ * Forward compatibility: records carry `schemaVersion`; validators check every
+ * field this version knows and deliberately ignore additional fields so later
+ * tickets (roles/trust, queue, teams, retention) can add fields without a
+ * migration or a version bump. A breaking change bumps `SCHEMA_VERSION` and
+ * the domain version together.
+ */
+
+/** Version stamped into every record this build writes. */
+export const SCHEMA_VERSION = 1
+
+/**
+ * Storage domain identity. The host's UNIT_NAME_RE is /^[a-z][a-z0-9_]*$/, so
+ * the human name `subagent-lite` is not a legal unit name; the domain uses
+ * `subagent_lite` (see docs/IMPLEMENTATION.md).
+ */
+export const DOMAIN_NAME = 'subagent_lite'
+export const DOMAIN_VERSION = 1
+export const LAYOUT = 'per-record'
+
+export const TABLES = Object.freeze({
+  delegations: 'delegations',
+  trees: 'trees',
+})
+
+/** Delegation status ids (English in code; Chinese labels live only in the UI). */
+export const STATUS = Object.freeze({
+  PENDING_VALIDATION: 'pending-validation',
+  ACCEPTED: 'accepted',
+  WAITING_DEPENDENCY: 'waiting-dependency',
+  WAITING_CAPACITY: 'waiting-capacity',
+  FROZEN: 'frozen',
+  STARTING: 'starting',
+  RUNNING: 'running',
+  WAITING_LEAD: 'waiting-lead',
+  STOPPING: 'stopping',
+  PENDING_ACCEPTANCE: 'pending-acceptance',
+  FAILED: 'failed',
+  NEEDS_VERIFICATION: 'needs-verification',
+  CLOSED: 'closed',
+  ACCEPTED_RESULT: 'accepted-result',
+  IN_RETENTION: 'in-retention',
+  RECLAIMED: 'reclaimed',
+})
+
+export const STATUS_IDS = Object.freeze(Object.values(STATUS))
+
+export const LIFETIMES = Object.freeze(['temporary', 'persistent'])
+
+/** Delivery ids shared by initial work delivery and result notification. */
+export const DELIVERY_STATES = Object.freeze(['none', 'pending-delivery', 'received', 'failed', 'unknown'])
+
+/** Result notification states (same vocabulary; `none` before a result exists). */
+export const NOTIFICATION_STATES = DELIVERY_STATES
+
+/** Host tools replaced by the managed creation entry while managed mode is active. */
+export const NATIVE_CREATE_TOOL_NAMES = Object.freeze(['subagent', 'subagent_fork'])
+
+/** Statuses that mean a final result can no longer change. */
+export const TERMINAL_STATUSES = Object.freeze([
+  STATUS.PENDING_ACCEPTANCE,
+  STATUS.FAILED,
+  STATUS.CLOSED,
+  STATUS.ACCEPTED_RESULT,
+  STATUS.IN_RETENTION,
+  STATUS.RECLAIMED,
+])
+
+const GUIDANCE = Object.freeze({
+  [STATUS.PENDING_VALIDATION]: ['lite', 'Lite is validating the delegation.'],
+  [STATUS.ACCEPTED]: ['lite', 'The delegation is accepted and has not started; no member or session exists yet.'],
+  [STATUS.WAITING_DEPENDENCY]: ['lead', 'Waiting for the bound team task dependencies; no capacity is used and no member exists yet.'],
+  [STATUS.WAITING_CAPACITY]: ['lite', 'Waiting for a free subagent slot in this tree; no member exists yet.'],
+  [STATUS.FROZEN]: ['lead', 'A condition changed; the Lead must confirm before this delegation continues.'],
+  [STATUS.STARTING]: ['lite', 'Lite is starting the subagent with the host; no member name is confirmed yet.'],
+  [STATUS.RUNNING]: ['subagent', 'The subagent is working. Use send_message to guide it or wait_agent to wait for it.'],
+  [STATUS.WAITING_LEAD]: ['lead', 'The subagent handed control back and waits for a Lead decision.'],
+  [STATUS.STOPPING]: ['subagent', 'Stop was requested; waiting for evidence that the execution ended.'],
+  [STATUS.PENDING_ACCEPTANCE]: ['lead', 'Review the result with AgentControl result, then accept or close the delegation.'],
+  [STATUS.FAILED]: ['lead', 'Read the failure with AgentControl result; nothing is retried automatically.'],
+  [STATUS.NEEDS_VERIFICATION]: ['lead', 'A write or host action has an unknown outcome. Verify with the host before retrying; do not resubmit blindly.'],
+  [STATUS.CLOSED]: ['none', 'The delegation is closed; the native session and history remain.'],
+  [STATUS.ACCEPTED_RESULT]: ['none', 'The result was accepted; the native session and history remain.'],
+  [STATUS.IN_RETENTION]: ['lead', 'The result is in its retention period; acceptance or close is still required.'],
+  [STATUS.RECLAIMED]: ['none', 'The delegation was logically reclaimed; native history remains.'],
+})
+
+/** Who must act next for a status id. */
+export function nextActorOf(status) {
+  return GUIDANCE[status]?.[0] ?? 'lead'
+}
+
+/** One-line, bounded next step for a status id. */
+export function nextStepOf(status) {
+  return GUIDANCE[status]?.[1] ?? ''
+}
+
+function isPlainRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function invalid(path, expected) {
+  throw new Error(`invalid subagent-lite record: ${path} must be ${expected}`)
+}
+
+function assertString(value, path) {
+  if (typeof value !== 'string') invalid(path, 'a string')
+  return value
+}
+
+function assertNullableString(value, path) {
+  if (value !== null && typeof value !== 'string') invalid(path, 'a string or null')
+  return value
+}
+
+function assertNullableNumber(value, path) {
+  if (value !== null && (typeof value !== 'number' || !Number.isFinite(value))) invalid(path, 'a finite number or null')
+  return value
+}
+
+function assertNumber(value, path) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) invalid(path, 'a finite number')
+  return value
+}
+
+function assertBoolean(value, path) {
+  if (typeof value !== 'boolean') invalid(path, 'a boolean')
+  return value
+}
+
+function assertRecord(value, path) {
+  if (!isPlainRecord(value)) invalid(path, 'an object')
+  return value
+}
+
+function assertArray(value, path) {
+  if (!Array.isArray(value)) invalid(path, 'an array')
+  return value
+}
+
+function assertOneOf(value, allowed, path) {
+  if (!allowed.includes(value)) invalid(path, `one of ${JSON.stringify(allowed)}`)
+  return value
+}
+
+/** Validate one delegation record. Unknown additional fields are preserved. */
+export function parseDelegationRecord(value) {
+  assertRecord(value, 'record')
+  if (value.schemaVersion !== SCHEMA_VERSION) invalid('schemaVersion', `${SCHEMA_VERSION}`)
+  assertString(value.delegationId, 'delegationId')
+  assertString(value.treeId, 'treeId')
+
+  const role = assertRecord(value.role, 'role')
+  assertString(role.name, 'role.name')
+  assertString(role.source, 'role.source')
+  assertNullableString(role.description, 'role.description')
+  const trust = assertRecord(role.trust, 'role.trust')
+  assertString(trust.state, 'role.trust.state')
+  assertNullableString(trust.ref, 'role.trust.ref')
+
+  assertOneOf(value.lifetime, LIFETIMES, 'lifetime')
+
+  const request = assertRecord(value.request, 'request')
+  assertNullableString(request.name, 'request.name')
+  assertBoolean(request.inheritContext, 'request.inheritContext')
+  assertBoolean(request.runInBackground, 'request.runInBackground')
+  assertNullableString(request.model, 'request.model')
+  assertNullableString(request.thinking, 'request.thinking')
+
+  const task = assertRecord(value.task, 'task')
+  assertNullableString(task.text, 'task.text')
+  assertNullableString(task.teamTaskId, 'task.teamTaskId')
+  assertNullableNumber(task.revision, 'task.revision')
+
+  assertOneOf(value.status, STATUS_IDS, 'status')
+  if (value.waitReason !== null) {
+    const waitReason = assertRecord(value.waitReason, 'waitReason')
+    assertString(waitReason.kind, 'waitReason.kind')
+    if (waitReason.detail !== undefined) assertString(waitReason.detail, 'waitReason.detail')
+  }
+
+  const member = assertRecord(value.member, 'member')
+  assertNullableString(member.name, 'member.name')
+  assertNullableString(value.childSessionId, 'childSessionId')
+
+  const execution = assertRecord(value.execution, 'execution')
+  assertNullableString(execution.id, 'execution.id')
+  assertNumber(execution.attempt, 'execution.attempt')
+  assertNullableString(execution.nativeRunId, 'execution.nativeRunId')
+  assertNullableNumber(execution.startedAt, 'execution.startedAt')
+  assertNullableNumber(execution.endedAt, 'execution.endedAt')
+
+  const delivery = assertRecord(value.delivery, 'delivery')
+  assertOneOf(delivery.state, DELIVERY_STATES, 'delivery.state')
+  assertNullableString(delivery.messageId, 'delivery.messageId')
+  assertNullableNumber(delivery.updatedAt, 'delivery.updatedAt')
+
+  const result = assertRecord(value.result, 'result')
+  assertNumber(result.version, 'result.version')
+  if (result.outcome !== null) assertOneOf(result.outcome, ['success', 'failure'], 'result.outcome')
+  assertNullableString(result.stopReason, 'result.stopReason')
+  assertNullableString(result.summary, 'result.summary')
+  assertNullableString(result.diagnostic, 'result.diagnostic')
+  assertNullableNumber(result.returnedAt, 'result.returnedAt')
+  assertOneOf(result.notification, NOTIFICATION_STATES, 'result.notification')
+  assertNullableNumber(result.notifiedAt, 'result.notifiedAt')
+  assertNullableString(result.evidenceId, 'result.evidenceId')
+
+  const retention = assertRecord(value.retention, 'retention')
+  assertNullableNumber(retention.resultReturnedAt, 'retention.resultReturnedAt')
+  assertNullableNumber(retention.baseLeadStep, 'retention.baseLeadStep')
+  assertNullableNumber(retention.minLeadSteps, 'retention.minLeadSteps')
+
+  assertArray(value.taskReturns, 'taskReturns')
+
+  const evidence = assertArray(value.evidence, 'evidence')
+  for (const [index, entry] of evidence.entries()) {
+    assertRecord(entry, `evidence[${index}]`)
+    assertString(entry.id, `evidence[${index}].id`)
+    assertString(entry.kind, `evidence[${index}].kind`)
+    assertNumber(entry.at, `evidence[${index}].at`)
+    assertString(entry.reason, `evidence[${index}].reason`)
+    assertString(entry.callerScope, `evidence[${index}].callerScope`)
+    assertNullableString(entry.ref, `evidence[${index}].ref`)
+  }
+
+  const transitions = assertArray(value.transitions, 'transitions')
+  for (const [index, item] of transitions.entries()) {
+    assertRecord(item, `transitions[${index}]`)
+    assertNumber(item.at, `transitions[${index}].at`)
+    assertString(item.from, `transitions[${index}].from`)
+    assertOneOf(item.to, STATUS_IDS, `transitions[${index}].to`)
+    assertString(item.reason, `transitions[${index}].reason`)
+    assertString(item.callerScope, `transitions[${index}].callerScope`)
+    assertArray(item.evidenceIds, `transitions[${index}].evidenceIds`)
+    for (const id of item.evidenceIds) assertString(id, `transitions[${index}].evidenceIds[]`)
+  }
+
+  assertNumber(value.createdAt, 'createdAt')
+  assertNumber(value.updatedAt, 'updatedAt')
+  assertNullableNumber(value.acceptedAt, 'acceptedAt')
+  return value
+}
+
+/** Validate one tree record (ready queue owner; queue entries are added by T04). */
+export function parseTreeRecord(value) {
+  assertRecord(value, 'tree record')
+  if (value.schemaVersion !== SCHEMA_VERSION) invalid('schemaVersion', `${SCHEMA_VERSION}`)
+  assertString(value.treeId, 'treeId')
+  if (!Number.isInteger(value.nextDelegationNumber) || value.nextDelegationNumber < 0) {
+    invalid('nextDelegationNumber', 'a non-negative integer')
+  }
+  const queue = assertArray(value.queue, 'queue')
+  for (const [index, entry] of queue.entries()) assertRecord(entry, `queue[${index}]`)
+  assertNumber(value.updatedAt, 'updatedAt')
+  return value
+}
+
+/** Plain domain spec handed to `ctx.storageDomain.open`. */
+export const STORAGE_SPEC = Object.freeze({
+  name: DOMAIN_NAME,
+  version: DOMAIN_VERSION,
+  layout: LAYOUT,
+  tables: {
+    [TABLES.delegations]: {
+      valueSchema: { parse: parseDelegationRecord },
+    },
+    [TABLES.trees]: {
+      valueSchema: { parse: parseTreeRecord },
+    },
+  },
+})
+
+/**
+ * Fail loud at module/use time on a spec the host would reject (the host's
+ * `defineDomain` performs the same checks; this build cannot import it).
+ */
+export function validateStorageSpec(spec = STORAGE_SPEC) {
+  const unitName = /^[a-z][a-z0-9_]*$/
+  if (!unitName.test(spec.name)) throw new Error(`subagent-lite: invalid storage domain name ${JSON.stringify(spec.name)}`)
+  if (!Number.isInteger(spec.version) || spec.version < 0) throw new Error('subagent-lite: storage domain version must be a non-negative integer')
+  if (spec.layout !== 'single' && spec.layout !== 'per-record') throw new Error('subagent-lite: invalid storage layout')
+  for (const [name, table] of Object.entries(spec.tables)) {
+    if (!unitName.test(name)) throw new Error(`subagent-lite: invalid storage table name ${JSON.stringify(name)}`)
+    if (typeof table?.valueSchema?.parse !== 'function') throw new Error(`subagent-lite: table ${name} needs a valueSchema.parse`)
+  }
+  return spec
+}
+
+/** Stable key of one delegation record within the per-record table. */
+export function delegationKey(treeId, delegationId) {
+  return `${treeId}__${delegationId}`
+}
+
+/** Numeric suffix of a delegation id (`d-12` -> 12), or 0. */
+export function delegationNumber(delegationId) {
+  const match = /^d-(\d+)$/.exec(typeof delegationId === 'string' ? delegationId : '')
+  return match === null ? 0 : Number(match[1])
+}
+
+/** Next tree-local delegation number, never reusing a stored or counted id. */
+export function nextDelegationNumber(records, tree) {
+  let max = tree?.nextDelegationNumber ?? 0
+  for (const record of records) max = Math.max(max, delegationNumber(record.delegationId))
+  return max + 1
+}
+
+/** Lite execution id for one attempt of a delegation (`r-1-1`). */
+export function executionIdFor(delegationId, attempt) {
+  return `r-${delegationNumber(delegationId)}-${attempt}`
+}
+
+/** Build a fresh delegation record in `pending-validation`. */
+export function createDelegationRecord({ delegationId, treeId, role, lifetime, request, task, executionId, at }) {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    delegationId,
+    treeId,
+    role: {
+      name: role.name,
+      source: role.source,
+      description: role.description ?? null,
+      trust: {
+        state: role.trust?.state ?? 'builtin',
+        ref: role.trust?.ref ?? null,
+      },
+    },
+    lifetime,
+    request: {
+      name: request.name ?? null,
+      inheritContext: request.inheritContext === true,
+      runInBackground: request.runInBackground !== false,
+      model: request.model ?? null,
+      thinking: request.thinking ?? null,
+    },
+    task: {
+      text: task.text ?? null,
+      teamTaskId: task.teamTaskId ?? null,
+      revision: task.revision ?? null,
+    },
+    status: STATUS.PENDING_VALIDATION,
+    waitReason: null,
+    member: { name: null },
+    childSessionId: null,
+    execution: {
+      id: executionId ?? null,
+      attempt: executionId === undefined || executionId === null ? 0 : 1,
+      nativeRunId: null,
+      startedAt: null,
+      endedAt: null,
+    },
+    delivery: { state: 'none', messageId: null, updatedAt: null },
+    result: {
+      version: 0,
+      outcome: null,
+      stopReason: null,
+      summary: null,
+      diagnostic: null,
+      returnedAt: null,
+      notification: 'none',
+      notifiedAt: null,
+      evidenceId: null,
+    },
+    retention: { resultReturnedAt: null, baseLeadStep: null, minLeadSteps: null },
+    taskReturns: [],
+    evidence: [],
+    transitions: [],
+    createdAt: at,
+    updatedAt: at,
+    acceptedAt: null,
+  }
+}
+
+/** Build the per-tree singleton record. */
+export function createTreeRecord(treeId, at) {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    treeId,
+    nextDelegationNumber: 0,
+    queue: [],
+    updatedAt: at,
+  }
+}
+
+/**
+ * Append a state transition (with reason, evidence reference, time and caller
+ * scope) and return a new record; the input is never mutated.
+ */
+export function applyTransition(record, { to, at, reason, callerScope, evidence }) {
+  if (!STATUS_IDS.includes(to)) throw new Error(`subagent-lite: unknown status ${JSON.stringify(to)}`)
+  const next = structuredClone(record)
+  const entry = {
+    id: `e-${next.evidence.length + 1}`,
+    kind: evidence?.kind ?? 'transition',
+    at,
+    reason,
+    callerScope,
+    ref: evidence?.ref ?? null,
+  }
+  next.evidence.push(entry)
+  next.transitions.push({
+    at,
+    from: record.status,
+    to,
+    reason,
+    callerScope,
+    evidenceIds: [entry.id],
+  })
+  next.status = to
+  next.updatedAt = at
+  return { record: next, evidenceId: entry.id }
+}
+
