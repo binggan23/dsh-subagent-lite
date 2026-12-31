@@ -95,10 +95,7 @@ test('invalid requests fail with actionable guidance and change nothing', async 
     [{ ...AGENT_ARGS, name: 'Bad_Name' }, 'INVALID_MEMBER_NAME', /member name/i],
     [{ ...AGENT_ARGS, name: 'a'.repeat(33) }, 'INVALID_MEMBER_NAME', /member name/i],
     [{ ...AGENT_ARGS, name: 'quiet/worker' }, 'INVALID_MEMBER_NAME', /member name/i],
-    [{ ...AGENT_ARGS, inherit_context: true }, 'UNSUPPORTED_OPTION', /inherit_context|Fork/i],
     [{ ...AGENT_ARGS, run_in_background: false }, 'UNSUPPORTED_OPTION', /foreground|run_in_background/i],
-    [{ ...AGENT_ARGS, model: 'provider/model' }, 'UNSUPPORTED_OPTION', /model/i],
-    [{ ...AGENT_ARGS, thinking: 'high' }, 'UNSUPPORTED_OPTION', /thinking/i],
     [{ ...AGENT_ARGS, extra: true }, 'INVALID_ARGUMENT', /unknown field/i],
   ]
   for (const [args, code, pattern] of cases) {
@@ -231,7 +228,8 @@ test('managed mode hides native creation tools for live and new agents but keeps
   const managed = host.activations[0].child
   assert.equal(child.member_name, 'managed-child')
   assert.equal(host.visibleToolNames(managed).includes('subagent'), false)
-  assert.equal(host.visibleToolNames(managed).includes('Agent'), true)
+  assert.equal(host.visibleToolNames(managed).includes('Agent'), false, 'a role-managed subagent has no delegation authority')
+  assert.equal(host.visibleToolNames(managed).includes('AgentControl'), true, 'the handoff path stays available for T03')
 
   await host.dispose()
   assert.equal(host.guardCount(), 0)

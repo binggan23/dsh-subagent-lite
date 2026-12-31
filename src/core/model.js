@@ -12,6 +12,7 @@
  * migration or a version bump. A breaking change bumps `SCHEMA_VERSION` and
  * the domain version together.
  */
+import { sha256Hex } from '../shared/digest.js'
 
 /** Version stamped into every record this build writes. */
 export const SCHEMA_VERSION = 1
@@ -22,12 +23,15 @@ export const SCHEMA_VERSION = 1
  * `subagent_lite` (see docs/IMPLEMENTATION.md).
  */
 export const DOMAIN_NAME = 'subagent_lite'
-export const DOMAIN_VERSION = 1
+// Version 2 adds the `trust` table (role trust approvals). The record schemas
+// themselves remain `schemaVersion: 1`, which every record carries.
+export const DOMAIN_VERSION = 2
 export const LAYOUT = 'per-record'
 
 export const TABLES = Object.freeze({
   delegations: 'delegations',
   trees: 'trees',
+  trust: 'trust',
 })
 
 /** Delegation status ids (English in code; Chinese labels live only in the UI). */
@@ -164,6 +168,10 @@ export function parseDelegationRecord(value) {
   const trust = assertRecord(role.trust, 'role.trust')
   assertString(trust.state, 'role.trust.state')
   assertNullableString(trust.ref, 'role.trust.ref')
+  if (role.projectRoot !== undefined) assertString(role.projectRoot, 'role.projectRoot')
+  if (role.scope !== undefined) assertRecord(role.scope, 'role.scope')
+  if (role.fingerprint !== undefined) assertString(role.fingerprint, 'role.fingerprint')
+  if (role.bodyDigest !== undefined) assertString(role.bodyDigest, 'role.bodyDigest')
 
   assertOneOf(value.lifetime, LIFETIMES, 'lifetime')
 
@@ -263,10 +271,35 @@ export function parseTreeRecord(value) {
   return value
 }
 
+/**
+ * One trust approval for a project role. The approval is bound to the project,
+ * the role name and the authorization fingerprint the user saw; a new scope
+ * (expansion, model provider, skill source, body) yields a new fingerprint and
+ * therefore requires a fresh approval.
+ */
+export function parseTrustRecord(value) {
+  assertRecord(value, 'trust record')
+  if (value.schemaVersion !== SCHEMA_VERSION) invalid('schemaVersion', `${SCHEMA_VERSION}`)
+  assertString(value.projectId, 'projectId')
+  assertString(value.roleName, 'roleName')
+  assertString(value.fingerprint, 'fingerprint')
+  assertRecord(value.scope, 'scope')
+  assertString(value.bodyDigest, 'bodyDigest')
+  assertOneOf(value.state, ['trusted', 'revoked'], 'state')
+  assertNullableString(value.previousFingerprint, 'previousFingerprint')
+  assertString(value.approvedBy, 'approvedBy')
+  assertNumber(value.approvedAt, 'approvedAt')
+  assertNumber(value.updatedAt, 'updatedAt')
+  return value
+}
+
 /** Plain domain spec handed to `ctx.storageDomain.open`. */
 export const STORAGE_SPEC = Object.freeze({
   name: DOMAIN_NAME,
   version: DOMAIN_VERSION,
+  // Version 1 records (delegations/trees) are still valid under version 2;
+  // version 2 only adds the `trust` table.
+  compatibleVersions: Object.freeze([1]),
   layout: LAYOUT,
   tables: {
     [TABLES.delegations]: {
@@ -274,6 +307,9 @@ export const STORAGE_SPEC = Object.freeze({
     },
     [TABLES.trees]: {
       valueSchema: { parse: parseTreeRecord },
+    },
+    [TABLES.trust]: {
+      valueSchema: { parse: parseTrustRecord },
     },
   },
 })
@@ -287,6 +323,14 @@ export function validateStorageSpec(spec = STORAGE_SPEC) {
   if (!unitName.test(spec.name)) throw new Error(`subagent-lite: invalid storage domain name ${JSON.stringify(spec.name)}`)
   if (!Number.isInteger(spec.version) || spec.version < 0) throw new Error('subagent-lite: storage domain version must be a non-negative integer')
   if (spec.layout !== 'single' && spec.layout !== 'per-record') throw new Error('subagent-lite: invalid storage layout')
+  if (spec.compatibleVersions !== undefined) {
+    if (!Array.isArray(spec.compatibleVersions)) throw new Error('subagent-lite: compatibleVersions must be an array')
+    for (const version of spec.compatibleVersions) {
+      if (!Number.isInteger(version) || version < 0 || version >= spec.version) {
+        throw new Error(`subagent-lite: compatibleVersions entries must be non-negative integers below the domain version ${spec.version}`)
+      }
+    }
+  }
   for (const [name, table] of Object.entries(spec.tables)) {
     if (!unitName.test(name)) throw new Error(`subagent-lite: invalid storage table name ${JSON.stringify(name)}`)
     if (typeof table?.valueSchema?.parse !== 'function') throw new Error(`subagent-lite: table ${name} needs a valueSchema.parse`)
@@ -297,6 +341,28 @@ export function validateStorageSpec(spec = STORAGE_SPEC) {
 /** Stable key of one delegation record within the per-record table. */
 export function delegationKey(treeId, delegationId) {
   return `${treeId}__${delegationId}`
+}
+
+/** Stable key of one trust record (project + role). */
+export function trustKey(projectId, roleName) {
+  return `trust_${sha256Hex(`${projectId}\u0000${roleName}`)}`
+}
+
+/** Build a trust approval record. */
+export function createTrustRecord({ projectId, roleName, fingerprint, scope, bodyDigest, previousFingerprint = null, approvedBy, at }) {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    projectId,
+    roleName,
+    fingerprint,
+    scope,
+    bodyDigest,
+    previousFingerprint,
+    state: 'trusted',
+    approvedBy,
+    approvedAt: at,
+    updatedAt: at,
+  }
 }
 
 /** Numeric suffix of a delegation id (`d-12` -> 12), or 0. */
@@ -328,9 +394,13 @@ export function createDelegationRecord({ delegationId, treeId, role, lifetime, r
       source: role.source,
       description: role.description ?? null,
       trust: {
-        state: role.trust?.state ?? 'builtin',
+        state: role.trust?.state ?? role.trust ?? 'builtin',
         ref: role.trust?.ref ?? null,
       },
+      ...(role.projectRoot === undefined ? {} : { projectRoot: role.projectRoot }),
+      ...(role.scope === undefined || role.scope === null ? {} : { scope: role.scope }),
+      ...(role.fingerprint === undefined || role.fingerprint === null ? {} : { fingerprint: role.fingerprint }),
+      ...(role.bodyDigest === undefined || role.bodyDigest === null ? {} : { bodyDigest: role.bodyDigest }),
     },
     lifetime,
     request: {
@@ -417,4 +487,3 @@ export function applyTransition(record, { to, at, reason, callerScope, evidence 
   next.updatedAt = at
   return { record: next, evidenceId: entry.id }
 }
-

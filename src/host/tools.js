@@ -15,7 +15,7 @@ const AGENT_PARAMETERS = {
   properties: {
     role: {
       type: 'string',
-      description: 'Role name for this delegation. Use AgentControl action "roles" to list available roles; general-purpose is always available.',
+      description: 'Role name for this delegation. Use AgentControl action "roles" to list effective roles by name, description, source, availability, and trust state. Prefer a dedicated role the user configured when it matches the work; an explicitly chosen role is never silently replaced or merged into general-purpose. Unavailable roles (invalid, untrusted, or missing skills) reject without starting anything.',
     },
     lifetime: {
       type: 'string',
@@ -36,7 +36,7 @@ const AGENT_PARAMETERS = {
     },
     inherit_context: {
       type: 'boolean',
-      description: 'Fork the current context instead of spawning a fresh subagent. Fork is not available in this build; omit or set false.',
+      description: 'True starts a real native Fork of the current context (provider "fork") with the same role enforcement. If the host cannot provide a genuine Fork, the request is rejected and never converted to Spawn. Default false starts a fresh Spawn.',
     },
     run_in_background: {
       type: 'boolean',
@@ -44,11 +44,11 @@ const AGENT_PARAMETERS = {
     },
     model: {
       type: 'string',
-      description: 'Single-run model override. Not available in this build; omit to use the host default route.',
+      description: 'Single-run model override for this execution only: "provider/model", or a plain model id resolved against the current provider. Checked against the host model allowlist, model catalog, and reasoning capability before creation; it never changes the role or later runs. Omit to use the role model or the inherited route.',
     },
     thinking: {
       type: 'string',
-      description: 'Single-run reasoning effort override. Not available in this build; omit to use the host default.',
+      description: 'Single-run reasoning effort override for this execution only (for example "low", "medium", "high"). A new model without thinking uses that model\'s default effort, never the parent\'s effort. Omit to use the role thinking or the model default.',
     },
   },
 }
@@ -84,7 +84,7 @@ const CONTROL_PARAMETERS = {
     action: {
       type: 'string',
       enum: AGENT_CONTROL_ACTIONS,
-      description: 'Query or manage delegations in this agent tree. This build implements "roles", "status", and "result"; other actions fail clearly without changing anything.',
+      description: 'Query or manage delegations in this agent tree. This build implements "roles", "status", and "result"; other actions fail clearly without changing anything. roles returns bounded names, descriptions, sources, availability, and trust states without role instructions.',
     },
     delegation_id: {
       type: 'string',
@@ -166,10 +166,13 @@ function renderDelegationLine(item) {
 function renderControlReceipt(_args, value) {
   const lines = []
   if (value.action === 'roles') {
-    lines.push(`${value.roles?.length ?? 0} role(s) available:`)
+    lines.push(`${value.roles?.length ?? 0} role(s) (${value.total ?? value.roles?.length ?? 0} total):`)
     for (const role of value.roles ?? []) {
       const availability = role.available === false ? 'unavailable' : 'available'
-      lines.push(`- ${role.name} [${role.source}; ${availability}]: ${role.description}`)
+      const trust = role.trust === undefined ? '' : `; trust=${role.trust}`
+      const effective = role.effective === true ? '; effective' : ''
+      const reason = role.reason === undefined ? '' : ` - ${role.reason}`
+      lines.push(`- ${role.name} [${role.source}; ${availability}${trust}${effective}]: ${role.description}${reason}`)
     }
   } else if (value.action === 'status') {
     if (value.delegation !== undefined) {
@@ -206,7 +209,8 @@ export function createToolDefinitions({ service, resolveCaller }) {
       + 'The delegation is persisted before the host starts anything and returns a stable tree-local delegation id, '
       + 'the real member name and child session once creation is accepted, and who must act next. '
       + 'Runs in the background by default and reports the final result to the Lead exactly once. '
-      + 'Provide role, lifetime, and task and/or task_id.',
+      + 'Provide role, lifetime, and task and/or task_id. Prefer a dedicated role the user configured when one fits; '
+      + 'the system never replaces an explicitly chosen role with general-purpose.',
     parameters: AGENT_PARAMETERS,
     output: {
       schema: AGENT_OUTPUT_SCHEMA,

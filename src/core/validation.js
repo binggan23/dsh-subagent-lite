@@ -92,17 +92,27 @@ export function validateAgentArgs(raw) {
       throw new LiteError('INVALID_ARGUMENT', `${field} must be true or false.`)
     }
   }
-  if (raw.inherit_context === true) {
-    throw new LiteError('UNSUPPORTED_OPTION', 'inherit_context (Fork) is not available in this build; omit it or set false to use Spawn. Nothing was started.')
-  }
   if (raw.run_in_background === false) {
     throw new LiteError('UNSUPPORTED_OPTION', 'Foreground delegation is not available in this build; omit run_in_background or set it true (the default) so the result is delivered in the background. Nothing was started.')
   }
-  if (raw.model !== undefined) {
-    throw new LiteError('UNSUPPORTED_OPTION', 'Per-delegation model overrides are not available in this build; omit model to use the host default route. Nothing was started.')
+  let model = null
+  if (raw.model !== undefined && raw.model !== null) {
+    if (typeof raw.model !== 'string' || raw.model.trim() === '' || /\s/u.test(raw.model.trim())) {
+      throw new LiteError('INVALID_MODEL_FORMAT', `model ${JSON.stringify(raw.model)} is invalid. Use "provider/model" (for example "openai/gpt-5") or a plain model id resolved against the current provider.`)
+    }
+    const trimmed = raw.model.trim()
+    const slash = trimmed.indexOf('/')
+    if (slash !== -1 && (slash === 0 || slash === trimmed.length - 1 || trimmed.slice(slash + 1).startsWith('/'))) {
+      throw new LiteError('INVALID_MODEL_FORMAT', `model ${JSON.stringify(raw.model)} is invalid. Use "provider/model" with both parts non-empty.`)
+    }
+    model = trimmed
   }
-  if (raw.thinking !== undefined) {
-    throw new LiteError('UNSUPPORTED_OPTION', 'Per-delegation thinking overrides are not available in this build; omit thinking to use the host default. Nothing was started.')
+  let thinking = null
+  if (raw.thinking !== undefined && raw.thinking !== null) {
+    if (typeof raw.thinking !== 'string' || raw.thinking.trim() === '' || /\s/u.test(raw.thinking.trim())) {
+      throw new LiteError('INVALID_THINKING', `thinking ${JSON.stringify(raw.thinking)} is invalid; use a model reasoning effort id such as "low", "medium", or "high".`)
+    }
+    thinking = raw.thinking.trim()
   }
 
   return {
@@ -110,8 +120,10 @@ export function validateAgentArgs(raw) {
     lifetime,
     task: { text: taskText, teamTaskId: taskId },
     name,
-    inheritContext: false,
+    inheritContext: raw.inherit_context === true,
     runInBackground: true,
+    model,
+    thinking,
   }
 }
 
