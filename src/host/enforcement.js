@@ -209,16 +209,16 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
     const denial = await revalidate(session, exec.signal)
     if (denial !== null) {
       return {
-        kind: 'block',
-        feedback: [{ type: 'text', text: denial.reason }],
+        kind: 'deny',
+        reason: denial.reason,
         info: { name: 'LiteError', code: denial.code },
       }
     }
     const callDenial = denialForCall(session, name, exec.arguments)
     if (callDenial !== undefined) {
       return {
-        kind: 'block',
-        feedback: [{ type: 'text', text: callDenial.reason }],
+        kind: 'deny',
+        reason: callDenial.reason,
         info: { name: 'LiteError', code: callDenial.code },
       }
     }
@@ -305,7 +305,15 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
           if (event?.type === 'step/start') session.steps += 1
         })
         session.disposers.push(disposeStepCount)
-        const disposePreStep = agent.ctx.on('agent/pre-step', async (_payload, next) => {
+        const disposePreStep = agent.ctx.on('agent/pre-step', async (payload, next) => {
+          // Refresh the latest role/authorization at the step boundary too, so
+          // the visible tool mask follows a narrowing or invalidation before
+          // the next model step (calls are still guarded individually).
+          try {
+            await revalidate(session, payload?.signal)
+          } catch (error) {
+            warn(logger, 'subagent-lite: could not revalidate the role before a model step', error)
+          }
           if (session.budgetExhausted) return { kind: 'reject' }
           if (session.maxSteps !== null && session.steps >= session.maxSteps) {
             session.budgetExhausted = true

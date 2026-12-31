@@ -116,6 +116,28 @@ test('deleting or invalidating a role mid-run blocks restricted calls and does n
   await assert.rejects(host.callToolBypassingMask('read', {}, child), error => error.code === 'ROLE_TOOL_DENIED')
 })
 
+test('narrowing a role or revoking project trust mid-run removes access immediately', async () => {
+  const host = await loadedHost()
+  await reviewedHost(host, { tools: ['read', 'grep'] })
+  await host.callTool('Agent', { ...AGENT_ARGS, role: 'reviewer', name: 'narrowing-worker' }, host.root)
+  const child = host.activations[0].child
+  assert.equal((await host.callTool('grep', { pattern: 'x' }, child)).ok, true)
+  const callsBefore = host.sideEffects.businessCalls
+
+  // Narrowing is trusted automatically and takes effect for the running execution.
+  host.setRoleFile('project', 'reviewer.md', roleFile({ name: 'reviewer', tools: ['read'], body: 'ROLE BODY: read only.' }))
+  await assert.rejects(host.callTool('grep', { pattern: 'x' }, child), error => error.code === 'ROLE_TOOL_DENIED')
+  assert.equal((await host.callTool('read', {}, child)).ok, true)
+  assert.equal(host.sideEffects.businessCalls, callsBefore + 1, 'the denied grep did not execute')
+
+  // Revoking trust denies the remaining business tool even though the file is unchanged.
+  await host.ctx.subagentLite.revokeRoleTrust({ roleName: 'reviewer', projectRoot: host.projectRoot })
+  await assert.rejects(host.callTool('read', {}, child), error => error.code === 'ROLE_TOOL_DENIED')
+  await assert.rejects(host.callToolBypassingMask('read', {}, child), error => error.code === 'ROLE_TOOL_DENIED')
+  assert.equal(host.sideEffects.businessCalls, callsBefore + 1)
+  assert.equal(host.visibleToolNames(child).includes('send_message'), true, 'collaboration stays available')
+})
+
 test('a start-time recheck rejects a deleted role before any creation', async () => {
   const host = await loadedHost()
   await reviewedHost(host, { tools: ['read'] })

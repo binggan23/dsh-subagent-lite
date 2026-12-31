@@ -140,7 +140,7 @@ An explicit model at any layer without `thinking` uses that model's default effo
 
 ### Step budget
 
-`max_steps` counts model steps of that execution only. The host adapter counts each entered `agent/pre-step` for the child; tool concurrency and in-step model retries do not add steps, and parallel calls inside one step count once. Completing the last allowed step successfully is success. When the next step is needed at the cap, the pre-step is rejected and the settled failure is recorded with stop reason `step-budget-exhausted` (distinguished from the model's `max-tokens` output limit). The role's step budget is fixed for the execution at start; changing the file does not widen a running execution.
+`max_steps` counts model steps of that execution only. The host adapter counts each child `step/start` session event for the execution; tool concurrency and in-step model retries do not add steps, and parallel calls inside one step count once. Completing the last allowed step successfully is success. When the next step is needed at the cap, the `agent/pre-step` listener rejects it and the settled failure is recorded with stop reason `step-budget-exhausted` (distinguished from the model's `max-tokens` output limit). The role's step budget is fixed for the execution at start; changing the file does not widen a running execution.
 
 ## Managed mode and capabilities
 

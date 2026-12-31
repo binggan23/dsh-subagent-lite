@@ -55,14 +55,13 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
 
   async function createDelegation(rawArgs, caller, signal) {
     assertLead(caller, 'create delegations')
-    const args = validateAgentArgs(rawArgs)
-    const provider = args.inheritContext ? 'fork' : 'spawn'
-    const capability = host.checkStart({
-      provider,
-      inheritContext: args.inheritContext,
-      needsAgentOptions: args.model !== null || args.thinking !== null,
-      roleModel: null,
-    })
+      const args = validateAgentArgs(rawArgs)
+      const provider = args.inheritContext ? 'fork' : 'spawn'
+      const capability = host.checkStart({
+        provider,
+        inheritContext: args.inheritContext,
+        needsAgentOptions: args.model !== null || args.thinking !== null,
+      })
     if (capability !== null && capability.ok === false) {
       throw new LiteError(capability.code ?? 'CAPABILITY_UNAVAILABLE', capability.message ?? 'Managed subagent delegation is unavailable on this host. Nothing was started; the native entry is unchanged.')
     }
@@ -184,27 +183,12 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
         log('warn', `subagent-lite: could not update the tree counter for ${treeId}`, error)
       }
 
-      // Phase 3: record the start attempt before the external creation. A
-      // restored record in `starting` can always be reconciled with the host.
       const executionId = executionIdFor(delegationId, 1)
-      const startingAt = now()
-      let starting = applyTransition(accepted, {
-        to: STATUS.STARTING,
-        at: startingAt,
-        reason: 'dispatch-starting',
-        callerScope: 'lite',
-        evidence: { kind: 'start-attempt', ref: executionId },
-      }).record
-      starting.execution = { ...starting.execution, id: executionId, attempt: 1 }
-      try {
-        await store.write(TABLES.delegations, key, starting)
-      } catch (error) {
-        return verificationReceipt(accepted, `the start attempt could not be recorded: ${describeError(error)}`)
-      }
+      const preStart = { ...accepted, execution: { ...accepted.execution, id: executionId, attempt: 1 } }
 
-      // Phase 3.5: re-read the latest role and host authorization at the
-      // actual start boundary. A deleted, invalidated or untrusted role must
-      // reject before the host creates anything; it never falls back.
+      // Re-read the latest role and host authorization at the actual start
+      // boundary, before the start attempt is recorded and before the host
+      // creates anything. A deleted, invalidated or untrusted role rejects.
       let latest
       let startFacts
       try {
@@ -212,10 +196,10 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
         const reread = await roles.get(args.role, { caller, projectRoot, signal, knownTools: startFacts.knownTools, knownSkills: startFacts.knownSkills })
         latest = reread.role
       } catch (error) {
-        return await recordRejection({ key, delegationId, starting, code: 'ROLE_LOOKUP_FAILED', message: `The role could not be re-read at start: ${describeError(error)}` })
+        return await recordRejection({ key, delegationId, starting: preStart, code: 'ROLE_LOOKUP_FAILED', message: `The role could not be re-read at start: ${describeError(error)}` })
       }
       if (latest === undefined || latest.available === false) {
-        return await recordRejection({ key, delegationId, starting, code: 'ROLE_UNAVAILABLE', message: `Role ${JSON.stringify(args.role)} is no longer available at start (deleted, invalid, or trust withdrawn). Nothing was started; the system does not fall back to a wider role.` })
+        return await recordRejection({ key, delegationId, starting: preStart, code: 'ROLE_UNAVAILABLE', message: `Role ${JSON.stringify(args.role)} is no longer available at start (deleted, invalid, or trust withdrawn). Nothing was started; the system does not fall back to a wider role.` })
       }
       // Effective permission is the intersection of what was accepted and the
       // latest definition; a change between acceptance and start never widens
@@ -230,23 +214,50 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
       for (const name of grant.preloadSkills) {
         let skill
         try {
-          skill = await host.readSkill(name, caller, signal)
+          skill = await host.readSkill(name, caller, signal, projectRoot)
         } catch (error) {
-          return await recordRejection({ key, delegationId, starting, code: 'ROLE_SKILL_UNAVAILABLE', message: `Preload skill ${JSON.stringify(name)} could not be read at start: ${describeError(error)}` })
+          return await recordRejection({ key, delegationId, starting: preStart, code: 'ROLE_SKILL_UNAVAILABLE', message: `Preload skill ${JSON.stringify(name)} could not be read at start: ${describeError(error)}` })
         }
         if (skill === undefined) {
-          return await recordRejection({ key, delegationId, starting, code: 'ROLE_SKILL_UNAVAILABLE', message: `Preload skill ${JSON.stringify(name)} is not available at start. Nothing was started.` })
+          return await recordRejection({ key, delegationId, starting: preStart, code: 'ROLE_SKILL_UNAVAILABLE', message: `Preload skill ${JSON.stringify(name)} is not available at start. Nothing was started.` })
         }
         preload.push({ name, content: skill.content })
       }
       try {
         modelPlan = await host.resolveModel({ caller, role: latest, model: args.model, thinking: args.thinking, signal })
       } catch (error) {
-        return await recordRejection({ key, delegationId, starting, code: errorCodeOf(error) ?? 'MODEL_UNAVAILABLE', message: `The model selection is no longer valid at start: ${describeError(error)}` })
+        return await recordRejection({ key, delegationId, starting: preStart, code: errorCodeOf(error) ?? 'MODEL_UNAVAILABLE', message: `The model selection is no longer valid at start: ${describeError(error)}` })
       }
       const modelCapability = host.checkStart({ provider, inheritContext: args.inheritContext, needsAgentOptions: modelPlan.agentOptions !== undefined })
       if (modelCapability !== null && modelCapability.ok === false) {
-        return await recordRejection({ key, delegationId, starting, code: modelCapability.code ?? 'CAPABILITY_UNAVAILABLE', message: modelCapability.message ?? 'This host cannot apply the requested model or thinking override.' })
+        return await recordRejection({ key, delegationId, starting: preStart, code: modelCapability.code ?? 'CAPABILITY_UNAVAILABLE', message: modelCapability.message ?? 'This host cannot apply the requested model or thinking override.' })
+      }
+
+      // Phase 3: record the start attempt before the external creation. A
+      // restored record in `starting` can always be reconciled with the host.
+      const startingAt = now()
+      const starting = applyTransition(accepted, {
+        to: STATUS.STARTING,
+        at: startingAt,
+        reason: 'dispatch-starting',
+        callerScope: 'lite',
+        evidence: { kind: 'start-attempt', ref: executionId },
+      }).record
+      starting.execution = { ...starting.execution, id: executionId, attempt: 1 }
+      starting.role = {
+        name: latest.name,
+        source: latest.source,
+        description: latest.description ?? null,
+        trust: { state: latest.trust?.state ?? latest.trust ?? 'builtin', ref: latest.trust?.ref ?? null },
+        projectRoot,
+        ...(latest.scope === undefined || latest.scope === null ? {} : { scope: latest.scope }),
+        ...(latest.fingerprint === undefined || latest.fingerprint === null ? {} : { fingerprint: latest.fingerprint }),
+        ...(latest.bodyDigest === undefined || latest.bodyDigest === null ? {} : { bodyDigest: latest.bodyDigest }),
+      }
+      try {
+        await store.write(TABLES.delegations, key, starting)
+      } catch (error) {
+        return verificationReceipt(accepted, `the start attempt could not be recorded: ${describeError(error)}`)
       }
 
       let activation
@@ -653,14 +664,14 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
       throw new LiteError(capability.code ?? 'CAPABILITY_UNAVAILABLE', capability.message ?? 'The host cannot continue this execution safely.', { cause: undefined })
     }
     const grant = {
-        tools: role.scope.tools.mode === 'inherit' ? null : new Set(role.scope.tools.names),
-        skills: role.scope.skills.mode === 'inherit' ? null : new Set(role.scope.skills.names),
-        maxSteps: role.max_steps ?? null,
-        preloadSkills: role.preload_skills ?? [],
+      tools: role.scope.tools.mode === 'inherit' ? null : new Set(role.scope.tools.names),
+      skills: role.scope.skills.mode === 'inherit' ? null : new Set(role.scope.skills.names),
+      maxSteps: role.max_steps ?? null,
+      preloadSkills: role.preload_skills ?? [],
     }
     const preload = []
     for (const name of grant.preloadSkills) {
-      const skill = await host.readSkill(name, caller, signal)
+      const skill = await host.readSkill(name, caller, signal, projectRoot)
       if (skill === undefined) {
         throw new LiteError('ROLE_SKILL_UNAVAILABLE', `Preload skill ${JSON.stringify(name)} is not available; the continuation cannot be started safely.`)
       }

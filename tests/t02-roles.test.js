@@ -399,6 +399,10 @@ test('trust goes stale for model provider, skill source, skills/preload expansio
   host.setRoleFile('project', 'reviewer.md', roleFile({ ...base, skills: ['alpha', 'beta'] }))
   assert.equal(findRole((await roles(host)).roles, 'reviewer', 'project').trust, 'stale')
   host.setRoleFile('project', 'reviewer.md', roleFile(base))
+  // Switching an explicit tool list to inherit (all host tools) is a broader capability.
+  host.setRoleFile('project', 'reviewer.md', roleFile({ ...base, tools: 'all' }))
+  assert.equal(findRole((await roles(host)).roles, 'reviewer', 'project').trust, 'stale')
+  host.setRoleFile('project', 'reviewer.md', roleFile(base))
 
   // Preload expansion (adding a preloaded skill) requires confirmation;
   // removing one is narrowing and stays trusted.

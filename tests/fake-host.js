@@ -376,18 +376,14 @@ export function createFakeHost(options = {}) {
       ? []
       : [...set].filter(entry => entry.scope === undefined || entry.scope.id === exec.agent?.id)
     const run = async (index) => {
-      if (index >= entries.length) return { kind: 'accept' }
+      if (index >= entries.length) return { kind: 'allow' }
       return entries[index].listener(exec, () => run(index + 1))
     }
     return run(0)
   }
 
   function preExecuteFailure(decision) {
-    const text = (decision.feedback ?? [])
-      .filter(block => block?.type === 'text' && typeof block.text === 'string')
-      .map(block => block.text)
-      .join('\n')
-    return hostError('Error', decision.info?.code ?? 'TOOL_BLOCKED', text || 'tool call blocked by pre-execute policy')
+    return hostError('Error', decision.info?.code ?? 'TOOL_DENIED', decision.reason || 'tool call denied by pre-execute policy')
   }
 
   async function callTool(name, args, agent) {
@@ -409,7 +405,7 @@ export function createFakeHost(options = {}) {
         throw hostError('Error', 'TOOL_UNAVAILABLE', `tool "${name}" is not available to agent ${agent.id}`)
       }
       const decision = await runPreExecute(exec)
-      if (decision?.kind === 'block') throw preExecuteFailure(decision)
+      if (decision?.kind === 'deny' || decision?.kind === 'cancel') throw preExecuteFailure(decision)
       const denial = checkGuards(name, agent, args)
       if (denial !== undefined) {
         const error = hostError('Error', denial.info?.code ?? 'TOOL_GUARD_DENIED', denial.reason)
@@ -509,7 +505,7 @@ export function createFakeHost(options = {}) {
       concludeTurn() {},
     }
     const decision = await runPreExecute(exec)
-    if (decision?.kind === 'block') throw preExecuteFailure(decision)
+    if (decision?.kind === 'deny' || decision?.kind === 'cancel') throw preExecuteFailure(decision)
     const denial = checkGuards(name, agent, args)
     if (denial !== undefined) {
       throw hostError('Error', denial.info?.code ?? 'TOOL_GUARD_DENIED', denial.reason)

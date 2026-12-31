@@ -137,15 +137,16 @@ function validateCatalogReferences(role, { knownTools, knownSkills }) {
   if (scope.tools.mode === 'list') {
     scope.tools = { mode: 'list', names: scope.tools.names.filter(isBusinessToolName) }
   }
-  // Only explicit skill pins participate in the authorization fingerprint. An
-  // omitted `skills` field inherits the live host catalog, so catalog changes
-  // must not invalidate an approval.
+  // Only explicit skill pins (the skills list and preload_skills) participate
+  // in the authorization fingerprint. An omitted `skills` field inherits the
+  // live host catalog, so unrelated catalog changes must not invalidate an
+  // approval.
   const sources = {}
-  if (role.skills !== undefined) {
-    for (const name of allowedSkills) {
-      const skill = skills.get(name)
-      if (skill !== undefined) sources[name] = skill.source
-    }
+  const sourceNames = new Set(role.skills === undefined ? [] : allowedSkills)
+  for (const name of role.preload_skills ?? []) sourceNames.add(name)
+  for (const name of sourceNames) {
+    const skill = skills.get(name)
+    if (skill !== undefined) sources[name] = skill.source
   }
   scope.skillSources = sources
   return { ok: true, scope }

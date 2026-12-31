@@ -25,12 +25,12 @@ export const inject = ['tools', 'subagents', 'storageDomain']
 const SPAWN_PROVIDER = 'spawn'
 const FORK_PROVIDER = 'fork'
 
-let lastService
+const serviceByContext = new WeakMap()
 
-/** Test/UI seam: the current managed service (cleared on unload). */
+/** Test/UI seam: the current managed service for this plugin context. */
 export function liteServiceOf(ctx) {
-  const value = readService(ctx, 'subagentLiteService')
-  return value ?? (ctx === undefined ? undefined : lastService)
+  if (ctx === undefined || ctx === null) return undefined
+  return readService(ctx, 'subagentLiteService') ?? serviceByContext.get(ctx)
 }
 
 /** T03 seam: the role enforcement state (continuation hooks, guard, sessions). */
@@ -96,16 +96,18 @@ function createLeadMessage(text) {
 
 /** The host-facing port the core service calls. */
 function createHostPort(ctx, runtime = {}) {
-  async function listSkills(caller, signal) {
+  async function listSkills(caller, signal, projectRoot) {
     const skillsService = readService(ctx, 'skills')
     if (skillsService === undefined || typeof skillsService.list !== 'function') return []
     const agent = agentOf(caller)
     const workingDirectory = readService(ctx, 'workingDirectory')
     const options = { signal }
     if (agent !== undefined && agent !== null) options.scope = agent
+    if (typeof projectRoot === 'string' && projectRoot !== '') options.cwd = projectRoot
     if (workingDirectory !== undefined && typeof workingDirectory.ensure === 'function' && agent !== undefined) {
       try {
-        options.cwd = await workingDirectory.ensure(agent, signal)
+        const cwd = await workingDirectory.ensure(agent, signal)
+        if (typeof cwd === 'string' && cwd !== '') options.cwd = cwd
       } catch {
         // The catalog still lists scope-level skills without a workspace.
       }
@@ -181,27 +183,29 @@ function createHostPort(ctx, runtime = {}) {
       }
       let knownSkills = []
       try {
-        knownSkills = await listSkills(caller, signal)
+        knownSkills = await listSkills(caller, signal, projectRoot)
       } catch (error) {
         warn(ctx?.logger, 'subagent-lite: could not list host skills for role validation', error)
       }
       return { knownTools, knownSkills, projectRoot: projectRoot ?? null }
     },
 
-    async resolveSkills(caller, signal) {
-      return listSkills(caller, signal)
+    async resolveSkills(caller, signal, projectRoot) {
+      return listSkills(caller, signal, projectRoot)
     },
 
-    async readSkill(name, caller, signal) {
+    async readSkill(name, caller, signal, projectRoot) {
       const skillsService = readService(ctx, 'skills')
       if (skillsService === undefined || typeof skillsService.get !== 'function') return undefined
       const agent = agentOf(caller)
       const workingDirectory = readService(ctx, 'workingDirectory')
       const options = { signal }
       if (agent !== undefined && agent !== null) options.scope = agent
+      if (typeof projectRoot === 'string' && projectRoot !== '') options.cwd = projectRoot
       if (workingDirectory !== undefined && typeof workingDirectory.ensure === 'function' && agent !== undefined) {
         try {
-          options.cwd = await workingDirectory.ensure(agent, signal)
+          const cwd = await workingDirectory.ensure(agent, signal)
+          if (typeof cwd === 'string' && cwd !== '') options.cwd = cwd
         } catch {
           // Loading may still resolve a scope-level skill.
         }
@@ -431,7 +435,7 @@ export async function apply(ctx, config = {}) {
     }, 'subagent-lite:role-sessions'))
     registered.push(installManagedMode(ctx, logger))
     registered.push(ctx.effect(() => () => storage.close(), 'subagent-lite:storage'))
-    lastService = service
+    serviceByContext.set(ctx, service)
     const userApi = {
       approveRoleTrust: async ({ roleName, fingerprint, projectRoot, approvedBy } = {}) => {
         if (approvedBy !== 'user') {
@@ -447,10 +451,10 @@ export async function apply(ctx, config = {}) {
         const root = projectRoot ?? await hostPort.projectRoot()
         return service.revokeRoleTrust({ roleName, projectRoot: root })
       },
-      roles: async () => {
-        const projectRoot = await hostPort.projectRoot()
-        const facts = await hostPort.roleFacts(undefined, projectRoot)
-        return catalog.list({ projectRoot, knownTools: facts.knownTools, knownSkills: facts.knownSkills })
+      roles: async ({ projectRoot } = {}) => {
+        const root = projectRoot ?? await hostPort.projectRoot()
+        const facts = await hostPort.roleFacts(undefined, root)
+        return catalog.list({ projectRoot: root, knownTools: facts.knownTools, knownSkills: facts.knownSkills })
       },
     }
     registered.push(ctx.effect(() => ctx.provide('subagentLite', userApi), 'subagent-lite:user-api'))
