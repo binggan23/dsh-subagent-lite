@@ -226,3 +226,40 @@ test('a foreground terminal failure returns the itemized task return in its one 
   assert.match(rendered, /Task return task-1: returned/)
   assert.match(rendered, /foreground failure/)
 })
+
+test('a later execution replaces the open-task reminder and never reports a stale in-progress task', async () => {
+  const host = await loadedHost({ teams: true })
+  const receipt = await host.callTool('Agent', { ...TASK_ARGS, name: 'bound-worker' }, host.root)
+  const child = host.activations[0].child
+  host.settleActivation(0, completed('first pass with an open task'))
+  await host.waitFor(() => host.notifications.length === 1)
+  assert.equal(recordOf(host, receipt.delegation_id).openTasks.length, 1)
+  assert.match(notificationText(host.notifications[0]), /Still in progress/i)
+
+  const resumed = await host.callTool('AgentControl', {
+    action: 'resume',
+    delegation_id: receipt.delegation_id,
+    message: 'finish the task',
+  }, host.root)
+  assert.equal(resumed.state, 'running')
+  assert.deepEqual(recordOf(host, receipt.delegation_id).openTasks, [], 'a new execution clears the previous reminder')
+  await host.callTool('team_task_update', {
+    task_id: 'task-1',
+    expected_revision: 2,
+    action: 'complete',
+  }, child)
+  host.settleActivation(1, completed('second pass after completion'))
+  await host.waitFor(() => host.notifications.length === 2)
+
+  const record = recordOf(host, receipt.delegation_id)
+  assert.equal(record.status, 'pending-acceptance')
+  assert.deepEqual(record.openTasks, [], 'the second normal end persists an empty open-task list')
+  assert.equal(record.taskReturns.length, 0)
+  const text = notificationText(host.notifications[1])
+  assert.equal(/Still in progress/i.test(text), false, 'no stale open-task reminder')
+  assert.equal(/task-1@r/i.test(text), false)
+  const result = await host.callTool('AgentControl', { action: 'result', delegation_id: receipt.delegation_id }, host.root)
+  assert.equal(result.open_tasks, undefined)
+  const status = await host.callTool('AgentControl', { action: 'status', delegation_id: receipt.delegation_id }, host.root)
+  assert.equal(status.delegation.open_tasks, undefined)
+})
