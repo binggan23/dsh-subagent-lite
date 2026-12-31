@@ -422,6 +422,17 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
             info: { name: 'LiteError', code: policyDenial.code },
           }
         }
+        // Board work is collaboration authority, not a general business tool,
+        // but the latest role definition and host authorization still gate it:
+        // a deleted, invalid or untrusted role must not complete tasks.
+        const roleDenial = await revalidate(session, exec.signal)
+        if (roleDenial !== null) {
+          return {
+            kind: 'deny',
+            reason: roleDenial.reason,
+            info: { name: 'LiteError', code: roleDenial.code },
+          }
+        }
         return next()
       }
     } else if (name === TASK_TOOL_UPDATE_NAME) {
@@ -458,6 +469,9 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
     if (name === TASK_TOOL_UPDATE_NAME) {
       if (binding === null) {
         return deny('ROLE_MANAGEMENT_DENIED', `Tool "${name}" is management or delegation authority and is never available to a subagent without an authorized task.`)
+      }
+      if (session.invalid !== null) {
+        return deny('ROLE_TOOL_DENIED', `Role "${session.roleName}" is no longer available: ${session.invalid}`)
       }
       const stateDenial = taskStateDenial(binding, name)
       if (stateDenial !== undefined) return deny(stateDenial.code, stateDenial.reason)
@@ -523,6 +537,12 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
         roleName: role.name,
         projectId,
       })
+      // Bound the permanent old-wake registry: the newest task-bound members
+      // stay protected, and live role sessions still enforce their own gate.
+      while (knownTaskMembers.size > 500) {
+        const oldest = knownTaskMembers.keys().next().value
+        knownTaskMembers.delete(oldest)
+      }
       if (intent.blockedWake === true) {
         taskBinding.state = 'lost'
         taskBinding.lostReason = 'the member was woken outside a Lite-managed execution, so its task authorization could not be re-established'

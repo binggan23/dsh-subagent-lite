@@ -263,8 +263,8 @@ function createHostPort(ctx, runtime = {}) {
     const teams = readService(ctx, 'agentTeams')
     const agents = readService(ctx, 'agents')
     const enforcement = runtime.enforcement
-    const finishFailure = (code, detail, observed) => {
-      const payload = { ok: false, code, detail, ...(observed === undefined || observed === null ? {} : { observed }) }
+    const finishFailure = (code, detail, observed, extra = {}) => {
+      const payload = { ok: false, code, detail, ...(observed === undefined || observed === null ? {} : { observed }), ...extra }
       if (enforcement !== undefined) enforcement.failTaskClaim(activation.childId, payload)
       return payload
     }
@@ -324,7 +324,15 @@ function createHostPort(ctx, runtime = {}) {
           if (enforcement !== undefined) enforcement.confirmTaskClaim(activation.childId, observed, { persistence: 'unconfirmed' })
           return { ok: true, task: observed, persistence: 'unconfirmed' }
         }
-        return finishFailure(code, `${detail}; re-read shows task status ${reread?.status ?? 'unknown'}, owner ${reread?.ownerId ?? 'none'}`, observed ?? undefined)
+        const readFailed = reread === undefined || reread === null
+        return finishFailure(
+          code,
+          readFailed
+            ? `${detail}; the follow-up re-read failed, so the claim outcome is unknown`
+            : `${detail}; re-read shows task status ${reread?.status ?? 'unknown'}, owner ${reread?.ownerId ?? 'none'}`,
+          observed ?? undefined,
+          readFailed ? { uncertain: true } : {},
+        )
       }
       return finishFailure(code, detail, observed ?? undefined)
     }

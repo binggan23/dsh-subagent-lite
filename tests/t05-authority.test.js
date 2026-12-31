@@ -21,6 +21,26 @@ async function expectDenied(action, code, pattern) {
   })
 }
 
+function roleFile({ name, tools = ['read'] }) {
+  return ['---', `name: ${name}`, `description: The ${name} role.`, `tools: ${JSON.stringify(tools)}`, '---', '', 'Role body.'].join('\n')
+}
+
+async function boundRoleHost() {
+  const host = await loadedHost({ teams: true })
+  host.setRoleFile('project', 'board-role.md', roleFile({ name: 'board-role' }))
+  const roles = await host.callTool('AgentControl', { action: 'roles' }, host.root)
+  const role = roles.roles.find(item => item.name === 'board-role' && item.source === 'project')
+  await host.ctx.subagentLite.approveRoleTrust({ roleName: 'board-role', fingerprint: role.fingerprint, projectRoot: host.projectRoot, approvedBy: 'user' })
+  const receipt = await host.callTool('Agent', {
+    role: 'board-role',
+    lifetime: 'temporary',
+    task: 'Bound role work.',
+    task_id: 'task-1',
+    name: 'bound-role-worker',
+  }, host.root)
+  return { host, receipt, child: host.activations[0].child }
+}
+
 test('a bound member completes its authorized task natively, which unlocks downstream without Lead acceptance', async () => {
   const host = await loadedHost({ teams: true, capacityLimit: 2 })
   const root = host.root
@@ -182,4 +202,38 @@ test('a task completed or made unverifiable while the member runs blocks busines
   await expectDenied(disabled.callTool('read', {}, child2), 'TASK_AUTHORIZATION_UNVERIFIED', /verif|team/i)
   await disabled.waitFor(() => disabled.notifications.length === 1)
   assert.equal(disabled.sideEffects.businessCalls, 0)
+})
+
+test('a deleted, invalid or untrusted role denies the bound member its board completion', async () => {
+  const cases = [
+    {
+      name: 'deleted',
+      invalidate: (host) => host.deleteRoleFile('project', 'board-role.md'),
+      pattern: /no longer available|deleted|invalid|untrusted/i,
+    },
+    {
+      name: 'invalid',
+      invalidate: (host) => host.setRoleFile('project', 'board-role.md', roleFile({ name: 'board-role', tools: ['telepathy'] })),
+      pattern: /no longer available|invalid|not available/i,
+    },
+    {
+      name: 'untrusted',
+      invalidate: (host) => host.ctx.subagentLite.revokeRoleTrust({ roleName: 'board-role', projectRoot: host.projectRoot }),
+      pattern: /no longer available|untrusted|trust/i,
+    },
+  ]
+  for (const entry of cases) {
+    const { host, child } = await boundRoleHost()
+    assert.equal(host.visibleToolNames(child).includes('team_task_update'), true)
+    await host.callTool('read', {}, child)
+    entry.invalidate(host)
+    const args = { task_id: 'task-1', expected_revision: 2, action: 'complete' }
+    await expectDenied(host.callTool('team_task_update', args, child), 'ROLE_TOOL_DENIED', entry.pattern)
+    await expectDenied(host.callToolBypassingMask('team_task_update', args, child), 'ROLE_TOOL_DENIED', entry.pattern)
+    assert.equal(host.getTask('task-1').status, 'in_progress', `${entry.name}: the task was not completed`)
+    assert.equal(host.getTask('task-1').revision, 2, `${entry.name}: no board write happened`)
+    assert.equal(host.getTask('task-1').ownerId, child.id)
+    assert.equal(host.taskUpdates.filter(update => update.action === 'complete').length, 0)
+    await expectDenied(host.callToolBypassingMask('read', {}, child), 'ROLE_TOOL_DENIED', /role|no longer available/i)
+  }
 })

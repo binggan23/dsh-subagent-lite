@@ -65,6 +65,18 @@ function terminalFailureKindOf(stopReason) {
 const TASK_RETURN_REASON_MAX = 240
 const TASK_RETURNS_KEEP = 60
 const TASK_BLOCKS_KEEP = 20
+/** Bounds for in-memory one-shot bookkeeping (oldest entries are evicted). */
+const RECONCILED_TOKEN_LIMIT = 600
+const BLOCKED_REPORT_LIMIT = 300
+
+function rememberBoundedToken(set, token, limit) {
+  if (set.has(token)) return
+  set.add(token)
+  while (set.size > limit) {
+    const oldest = set.values().next().value
+    set.delete(oldest)
+  }
+}
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -100,6 +112,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
   /** Latest native `subagent/start` per member session, in start order. */
   const memberRunStarts = new Map()
   let runSeq = 0
+  let retrySeq = 0
   /** Reconciliation attempts already started, keyed by run/execution/member. */
   const reconciledTokens = new Set()
   /** One-shot blocked-old-work reports, keyed by tree/member/task/code. */
@@ -792,6 +805,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     starting.role = roleSnapshot(plan.role, plan.projectRoot)
     starting.waitReason = null
     starting.frozen = null
+    starting.openTasks = []
     starting.delivery = { ...starting.delivery, state: 'pending-delivery', messageId: null, updatedAt: at }
     starting.updatedAt = at
     try {
@@ -1010,6 +1024,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     }
     starting.waitReason = null
     starting.frozen = null
+    starting.openTasks = []
     starting.resumeBaseStatus = null
     starting.resumeBaseDelivery = null
     starting.delivery = { ...base.delivery, state: 'pending-delivery', messageId: null, updatedAt: at }
@@ -1996,6 +2011,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     const failedAt = now()
     const code = typeof taskClaim?.code === 'string' && taskClaim.code !== '' ? taskClaim.code : 'TASK_CLAIM_FAILED'
     const detail = sanitizeText(taskClaim?.detail ?? 'the native task claim was not confirmed', LIMITS.RESULT_DIAGNOSTIC_MAX)
+    const claimUncertain = taskClaim?.uncertain === true
     try {
       if (activation?.result !== undefined && activation?.result !== null) Promise.resolve(activation.result).catch(() => {})
     } catch {
@@ -2008,7 +2024,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       callerScope: 'lite',
       evidence: { kind: 'task-claim-failed', ref: code },
     })
-    const failed = transitioned.record
+    let failed = transitioned.record
     failed.member = { name: activation.name ?? starting.member.name ?? null }
     failed.childSessionId = activation.childId ?? starting.childSessionId ?? null
     failed.execution = {
@@ -2047,10 +2063,11 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       evidenceId: transitioned.evidenceId,
     }
     failed.taskClaim = {
-      state: 'failed',
+      state: claimUncertain ? 'unverified' : 'failed',
       at: failedAt,
       code,
       detail,
+      ...(claimUncertain ? { uncertain: true } : {}),
       ...(taskClaim?.observed === undefined || taskClaim?.observed === null ? {} : { observed: { ...taskClaim.observed } }),
     }
     failed.task = { ...failed.task, text: null }
@@ -2073,11 +2090,44 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     } catch (error) {
       log('warn', `subagent-lite: could not record the task claim failure for ${delegationId}`, error)
     }
+    if (claimUncertain && failed.childSessionId !== null && failed.childSessionId !== undefined) {
+      // The native claim write outcome is unknown, so the child may actually
+      // own the bound task. Do not retry the claim; run the safe return path,
+      // which re-reads the board and only releases provable ownership.
+      const failedRunId = failed.execution.nativeRunId
+        ?? latestMemberRun(failed.childSessionId)?.runId
+        ?? null
+      const reconciled = await runReconciliation({
+        treeId: failed.treeId,
+        caller,
+        memberSessionId: failed.childSessionId,
+        memberName: failed.member.name,
+        failedRunId,
+        executionId: failed.execution.id,
+        failureKind: 'task-claim-unverified',
+        stopReason: code,
+        source: 'lite',
+        record: failed,
+        notify: false,
+      })
+      if (reconciled !== undefined && reconciled !== null && reconciled.record !== undefined && reconciled.record !== null) {
+        failed = reconciled.record
+        const unresolved = (failed.taskReturns ?? []).some(item => item.outcome === 'unverified')
+        if (failed.taskClaim !== undefined && failed.taskClaim !== null) {
+          failed.taskClaim.returnPending = unresolved
+        }
+        try {
+          await store.write(TABLES.delegations, key, failed)
+        } catch (error) {
+          log('warn', `subagent-lite: could not record the uncertain-claim return attempt for ${delegationId}`, error)
+        }
+      }
+    }
     let delivered = failed
     if (notify && caller !== undefined && delivered.result.notification === 'pending-delivery') {
       delivered = await deliverNotification(failed, key, caller)
     }
-    const message = `Delegation ${delegationId} could not start business work: the native team task claim was not confirmed (${code}). No business tool was allowed; the execution was ended safely. ${detail}${stopError !== null ? ` The stop request also failed: ${stopError}` : ''}`
+    const message = `Delegation ${delegationId} could not start business work: the native team task claim was not confirmed (${code}). No business tool was allowed; the execution was ended safely. ${detail}${claimUncertain ? ' The claim write outcome was unknown, so the task return path re-read the board instead of retrying the claim.' : ''}${stopError !== null ? ` The stop request also failed: ${stopError}` : ''}`
     return {
       record: delivered,
       receipt: {
@@ -2094,6 +2144,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         error_code: code,
         error: detail,
         task_claim: taskClaimView(failed),
+        ...(taskReturnsView(failed).length > 0 ? { task_returns: taskReturnsView(failed) } : {}),
         message,
       },
     }
@@ -2368,29 +2419,30 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     let settled = next
     if (succeeded && stopReason === 'completed') {
       // A normal end never completes or returns tasks: remind the Lead once
-      // about anything still in progress for this member.
+      // about anything still in progress for this member. Always replace the
+      // reminder with the current scan (including an empty list) so a previous
+      // execution's open tasks never leak into a later result.
       const board = await readBoardTasks(caller)
       if (board.available === true && board.enabled === true) {
         const open = board.tasks
           .filter(task => task.ownerId === settled.childSessionId && task.status === 'in_progress')
           .map(task => ({ taskId: task.id, revision: task.revision ?? null, status: task.status }))
-        if (open.length > 0) {
-          settled = {
-            ...structuredClone(settled),
-            openTasks: open,
-            updatedAt: now(),
-            evidence: [
-              ...settled.evidence,
-              {
-                id: `e-${settled.evidence.length + 1}`,
-                kind: 'normal-end-open-tasks',
-                at: now(),
-                reason: 'normal-end-with-in-progress-tasks',
-                callerScope: 'lite',
-                ref: open.map(task => task.taskId).join(','),
-              },
-            ],
+        const previous = Array.isArray(settled.openTasks) ? settled.openTasks : []
+        if (open.length > 0 || previous.length > 0) {
+          const nextSettled = structuredClone(settled)
+          nextSettled.openTasks = open
+          nextSettled.updatedAt = now()
+          if (open.length > 0) {
+            nextSettled.evidence.push({
+              id: `e-${nextSettled.evidence.length + 1}`,
+              kind: 'normal-end-open-tasks',
+              at: now(),
+              reason: 'normal-end-with-in-progress-tasks',
+              callerScope: 'lite',
+              ref: open.map(task => task.taskId).join(','),
+            })
           }
+          settled = nextSettled
           try {
             await store.write(TABLES.delegations, key, settled)
           } catch (error) {
@@ -2511,8 +2563,11 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     lines.push(`Role: ${record.role.name}; lifetime: ${record.lifetime}; member: ${record.member.name ?? 'unknown'}; child session: ${record.childSessionId ?? 'unknown'}; execution: ${record.execution.id ?? 'unknown'}.`)
     if (record.result.summary !== null) lines.push('Result:', record.result.summary)
     if (record.result.diagnostic !== null) lines.push('Diagnostic:', record.result.diagnostic)
-    if (record.taskClaim?.state === 'failed') {
-      lines.push(`Task claim not confirmed (${record.taskClaim.code ?? 'unknown'}): ${record.taskClaim.detail ?? 'the bound team task could not be claimed'}. No business tool was allowed for this execution and it was ended safely.`)
+    if (record.taskClaim?.state === 'failed' || record.taskClaim?.state === 'unverified') {
+      const unverified = record.taskClaim.state === 'unverified'
+      lines.push(unverified
+        ? `Task claim outcome unverified (${record.taskClaim.code ?? 'unknown'}): ${record.taskClaim.detail ?? 'the bound team task claim write was not confirmed'}. No business tool was allowed for this execution and it was ended safely; the claim was not retried, and the task return path re-read the board.`
+        : `Task claim not confirmed (${record.taskClaim.code ?? 'unknown'}): ${record.taskClaim.detail ?? 'the bound team task could not be claimed'}. No business tool was allowed for this execution and it was ended safely.`)
     }
     const taskReturns = Array.isArray(record.taskReturns) ? record.taskReturns : []
     if (taskReturns.length > 0) {
@@ -2651,15 +2706,21 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
    * only releases tasks whose every condition is provable. Returns the report
    * and the record with itemized taskReturns appended.
    */
-  async function runReconciliation({ treeId, caller, memberSessionId, memberName, failedRunId, executionId, failureKind, stopReason, source, record, snapshot = null, notify = false }) {
+  async function runReconciliation({ treeId, caller, memberSessionId, memberName, failedRunId, executionId, failureKind, stopReason, source, record, snapshot = null, retryTag = null, notify = false }) {
     const tokens = []
-    if (typeof failedRunId === 'string' && failedRunId !== '') tokens.push(`run|${treeId}|${memberSessionId}|${failedRunId}`)
-    if (typeof executionId === 'string' && executionId !== '') tokens.push(`exec|${treeId}|${memberSessionId}|${executionId}`)
-    if (tokens.length === 0) tokens.push(`member|${treeId}|${memberSessionId}|${failureKind}|${stopReason}`)
+    if (typeof retryTag === 'string' && retryTag !== '') {
+      // An explicit retry (for example a claim-unknown return pending a
+      // readable board) is a fresh attempt and is allowed past prior tokens.
+      tokens.push(`retry|${retryTag}`)
+    } else {
+      if (typeof failedRunId === 'string' && failedRunId !== '') tokens.push(`run|${treeId}|${memberSessionId}|${failedRunId}`)
+      if (typeof executionId === 'string' && executionId !== '') tokens.push(`exec|${treeId}|${memberSessionId}|${executionId}`)
+      if (tokens.length === 0) tokens.push(`member|${treeId}|${memberSessionId}|${failureKind}|${stopReason}`)
+    }
     if (tokens.some(token => reconciledTokens.has(token))) {
       return { deduped: true, report: null, record }
     }
-    for (const token of tokens) reconciledTokens.add(token)
+    for (const token of tokens) rememberBoundedToken(reconciledTokens, token, RECONCILED_TOKEN_LIMIT)
     const at = now()
     const report = {
       treeId,
@@ -4198,7 +4259,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       if (open.length === 0) return
       const token = `normal|${treeId}|${info.id}|${info.runId}`
       if (blockedWorkReports.has(token)) return
-      blockedWorkReports.add(token)
+      rememberBoundedToken(blockedWorkReports, token, BLOCKED_REPORT_LIMIT)
       const detail = open.map(task => `${task.id}@r${task.revision ?? '?'}`).join(', ')
       const text = boundText(
         `[subagent-lite] Member ${memberName ?? info.id} (session ${info.id}) ended normally, but still owns in-progress task(s): ${detail}. Nothing was auto-completed or returned; review the board and complete, reassign or resume explicitly.`,
@@ -4297,7 +4358,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     }
     const token = `blocked|${treeId ?? 'unknown'}|${memberSessionId}|${info.taskId ?? 'unknown'}|${code}`
     if (blockedWorkReports.has(token)) return { recorded: recordFor !== null, notified: false }
-    blockedWorkReports.add(token)
+    rememberBoundedToken(blockedWorkReports, token, BLOCKED_REPORT_LIMIT)
     let caller = treeId !== null ? callersByTree.get(treeId) : undefined
     if (caller === undefined && treeId !== null && typeof host.treeCaller === 'function') {
       try {
@@ -4395,6 +4456,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       const record = executionId !== null
         ? records.find(item => item.execution?.id === executionId) ?? null
         : records[0] ?? null
+      const pendingClaimReturn = record !== null && record.taskClaim?.returnPending === true
       const result = await runReconciliation({
         treeId,
         caller,
@@ -4406,14 +4468,24 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         stopReason,
         source: typeof request.source === 'string' && request.source !== '' ? request.source : 'watchdog',
         record: record ?? undefined,
+        retryTag: pendingClaimReturn
+          ? `claim|${treeId}|${record.delegationId}|${executionId ?? runId ?? 'x'}|${++retrySeq}`
+          : null,
         notify: true,
       })
       if (result.deduped) {
         return { triggered: false, deduped: true, treeId, memberSessionId, failureKind }
       }
-      if (record !== null && result.record !== undefined && result.record !== null && result.record !== record) {
+      let nextRecord = result.record
+      if (pendingClaimReturn && nextRecord !== undefined && nextRecord !== null && nextRecord.taskClaim !== undefined && nextRecord.taskClaim !== null) {
+        const replay = structuredClone(nextRecord)
+        replay.taskClaim.returnPending = (result.report?.items ?? []).some(item => item.outcome === 'unverified')
+        replay.updatedAt = now()
+        nextRecord = replay
+      }
+      if (record !== null && nextRecord !== undefined && nextRecord !== null && nextRecord !== record) {
         try {
-          await store.write(TABLES.delegations, delegationKey(treeId, record.delegationId), result.record)
+          await store.write(TABLES.delegations, delegationKey(treeId, record.delegationId), nextRecord)
         } catch (error) {
           log('warn', `subagent-lite: could not record the task return details for ${record.delegationId}`, error)
         }
@@ -4653,6 +4725,8 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       ...(record.taskClaim.revision === undefined || record.taskClaim.revision === null ? {} : { revision: record.taskClaim.revision }),
       ...(record.taskClaim.ownerId === undefined || record.taskClaim.ownerId === null ? {} : { ownerId: record.taskClaim.ownerId }),
       ...(record.taskClaim.persistence === undefined ? {} : { persistence: record.taskClaim.persistence }),
+      ...(record.taskClaim.uncertain === true ? { uncertain: true } : {}),
+      ...(record.taskClaim.returnPending === true ? { returnPending: true } : {}),
     }
   }
 

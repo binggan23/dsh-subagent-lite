@@ -121,6 +121,7 @@ export function createFakeHost(options = {}) {
   const boards = new Map()
   const taskUpdates = []
   const taskUpdateRules = []
+  const taskReadRules = []
   let pendingTaskUpdateHold = null
   let pendingBeforeTaskUpdate = null
   let pendingAfterTaskList = null
@@ -1086,6 +1087,14 @@ export function createFakeHost(options = {}) {
     })
   }
 
+  function takeTaskReadRule() {
+    const rule = taskReadRules[0]
+    if (rule === undefined) return undefined
+    rule.remaining -= 1
+    if (rule.remaining <= 0) taskReadRules.shift()
+    return rule
+  }
+
   const agentTeams = {
     isEnabled(caller) {
       const root = rootOfAgent(caller)
@@ -1094,6 +1103,11 @@ export function createFakeHost(options = {}) {
     },
     getTask(caller, id) {
       const root = rootOfAgent(caller)
+      const readRule = takeTaskReadRule()
+      if (readRule !== undefined) {
+        const code = readRule.code ?? 'TEAM_STATE_CORRUPT'
+        throw hostError('TeamError', code, `simulated team task read failure (${code})`)
+      }
       const task = findTask(root, id)
       if (task === undefined) throw hostError('TeamError', 'TEAM_TASK_NOT_FOUND', `team task ${id} not found`)
       return taskView(root, task)
@@ -1546,6 +1560,11 @@ export function createFakeHost(options = {}) {
         ...(rule.action === undefined ? {} : { action: rule.action }),
         remaining: rule.times ?? 1,
       })
+      return host
+    },
+    /** Test hook: force the next native team task read (getTask) to fail. */
+    failNextTaskRead(rule = {}) {
+      taskReadRules.push({ code: rule.code ?? 'TEAM_STATE_CORRUPT', remaining: rule.times ?? 1 })
       return host
     },
     /** Test hook: pause the next native task update (claim) until released. */
