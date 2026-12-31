@@ -138,6 +138,26 @@ test('narrowing a role or revoking project trust mid-run removes access immediat
   assert.equal(host.visibleToolNames(child).includes('send_message'), true, 'collaboration stays available')
 })
 
+test('withdrawing project trust mid-run never falls back to a wider user role', async () => {
+  const host = await loadedHost()
+  host.setRoleFile('user', 'reviewer.md', roleFile({ name: 'reviewer', tools: ['read', 'write'], body: 'USER BODY.' }))
+  host.setRoleFile('project', 'reviewer.md', roleFile({ name: 'reviewer', tools: ['read'], body: 'PROJECT BODY.' }))
+  const project = (await host.callTool('AgentControl', { action: 'roles' }, host.root)).roles.find(role => role.name === 'reviewer' && role.source === 'project')
+  await host.ctx.subagentLite.approveRoleTrust({ roleName: 'reviewer', fingerprint: project.fingerprint, projectRoot: host.projectRoot, approvedBy: 'user' })
+  await host.callTool('Agent', { ...AGENT_ARGS, role: 'reviewer', name: 'switch-worker' }, host.root)
+  const child = host.activations[0].child
+  assert.equal((await host.callTool('read', {}, child)).ok, true)
+  assert.equal(host.visibleToolNames(child).includes('write'), false)
+
+  await host.ctx.subagentLite.revokeRoleTrust({ roleName: 'reviewer', projectRoot: host.projectRoot })
+  // New delegations resolve the user role...
+  await host.callTool('Agent', { ...AGENT_ARGS, role: 'reviewer', name: 'new-worker' }, host.root)
+  assert.equal(host.visibleToolNames(host.activations[1].child).includes('write'), true)
+  // ...but the running project-role execution is not silently switched to it.
+  await assert.rejects(host.callTool('read', {}, child), error => error.code === 'ROLE_TOOL_DENIED')
+  await assert.rejects(host.callToolBypassingMask('write', {}, child), error => error.code === 'ROLE_TOOL_DENIED')
+})
+
 test('a start-time recheck rejects a deleted role before any creation', async () => {
   const host = await loadedHost()
   await reviewedHost(host, { tools: ['read'] })
