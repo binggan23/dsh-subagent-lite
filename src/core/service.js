@@ -1,36 +1,61 @@
 /**
  * The managed delegation service: the public boundary the Agent and
  * AgentControl tool handlers call. Owns acceptance, persistence-before-dispatch,
- * background result settlement, notification, and the bounded views. All host
- * access goes through injected ports (`clock`, `store`, `host`, `roles`).
+ * the per-tree ready FIFO, dependency/capacity waiting, freeze/unfreeze,
+ * reminders, background result settlement, notification, and the bounded views.
+ * All host access goes through injected ports (`clock`, `store`, `host`,
+ * `roles`, `scheduler`).
  */
 import { describeError, errorCodeOf, LiteError } from './errors.js'
 import {
   applyTransition,
   createDelegationRecord,
+  createSettingsRecord,
   createTreeRecord,
+  DEFAULT_SETTINGS,
   delegationKey,
   delegationNumber,
   executionIdFor,
   nextActorOf,
   nextDelegationNumber,
   nextStepOf,
+  SETTINGS_KEY,
   STATUS,
   TABLES,
   TERMINAL_STATUSES,
 } from './model.js'
+import {
+  enqueueReady,
+  holdsTaskActivity,
+  isUnstartedStatus,
+  readyQueueOf,
+  removeReady,
+  startFrozen,
+  startWait,
+  taskSnapshotOf,
+  unstartedCount,
+} from './queue.js'
 import { buildContinuationPrompt, buildPromptText } from './prompt.js'
 import { roleView } from './roles.js'
 import { intersectPermission } from './authority.js'
 import { IMPLEMENTED_CONTROL_ACTIONS, validateAgentArgs } from './validation.js'
 import { boundText, LIMITS, sanitizeText, textFromContentBlocks } from '../shared/text.js'
 
+const PUMP_TICK_MS = 5 * 60 * 1000
+const FORK_QUEUE_WARNING = 'This Fork inherits the Lead conversation history at its actual start; messages added while it waits in the queue may be included. The currently unfinished step and its tool batch are excluded; the role hard constraints are re-checked at start.'
+const MAX_UNSTARTED_CEILING = 1000
+const MAX_REMINDER_MS = 30 * 24 * 60 * 60 * 1000
+
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
 /**
  * Create the Lite service over injected ports.
- * @param {object} ports - `clock`, `store`, `host`, `roles`, optional `log`.
+ * @param {object} ports - `clock`, `store`, `host`, `roles`, `scheduler`, optional `log`.
  * @returns the managed delegation API.
  */
-export function createLiteService({ clock, store, host, roles, log = () => {} }) {
+export function createLiteService({ clock, store, host, roles, scheduler, log = () => {} }) {
   const chains = new Map()
   const notified = new Set()
   /** Foreground waiters keyed by tree/delegation/execution. */
@@ -41,25 +66,66 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
   const watched = new Set()
   /** Native `subagent/end` facts for watched executions, merged into settlement. */
   const nativeEnds = new Map()
+  /** Run ids bound to a Lite execution token from a native `subagent/start`. */
+  const boundRuns = new Map()
+  /** Child sessions whose next native start belongs to the pending execution token. */
+  const pendingRunBind = new Map()
   const handoffNotified = new Set()
-  /** Latest Lead caller per tree, used for end-evidence notifications. */
+  /** Latest Lead caller per tree, used for notifications and dispatch. */
   const callersByTree = new Map()
+  /** Reminder timers keyed `tree|delegation|kind|since`. */
+  const reminderTimers = new Map()
+  let tickCancel = null
+  let disposed = false
+  let settingsCache = null
+  const startSignal = new AbortController().signal
+  const timers = scheduler ?? { setTimeout: () => () => {} }
   const now = () => clock.now()
+  const schedule = (fn, delay) => timers.setTimeout(fn, Math.max(0, delay))
 
   function tokenOf(treeId, delegationId, executionId) {
     return `${treeId}|${delegationId}|${executionId ?? ''}`
   }
 
-  function createWaiter(token) {
+  function createWaiter(token, signal) {
     let resolve
     const promise = new Promise((done) => { resolve = done })
-    const waiter = { promise, resolved: false, resolve: (record) => {
-      if (waiter.resolved) return
-      waiter.resolved = true
-      waiters.delete(token)
-      resolve(record)
-    } }
+    const waiter = {
+      promise,
+      resolved: false,
+      aborted: false,
+      resolve: (record) => {
+        if (waiter.resolved) return
+        waiter.resolved = true
+        if (waiter.offAbort !== undefined) waiter.offAbort()
+        waiters.delete(token)
+        resolve(record)
+      },
+      abort: () => {
+        if (waiter.resolved) return
+        waiter.resolved = true
+        waiter.aborted = true
+        waiter.offAbort = undefined
+        waiters.delete(token)
+        resolve({ aborted: true })
+      },
+    }
     waiters.set(token, waiter)
+    if (signal !== undefined && signal !== null && typeof signal.addEventListener === 'function') {
+      if (signal.aborted === true) {
+        waiter.abort()
+      } else {
+        const onAbort = () => waiter.abort()
+        signal.addEventListener('abort', onAbort, { once: true })
+        waiter.offAbort = () => {
+          try {
+            signal.removeEventListener('abort', onAbort)
+          } catch {
+            // A signal implementation without removeEventListener is ignored.
+          }
+        }
+      }
+    }
     return waiter
   }
 
@@ -69,7 +135,12 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
   }
 
   function dropWaiter(token) {
-    waiters.delete(token)
+    const waiter = waiters.get(token)
+    if (waiter !== undefined) {
+      waiter.resolved = true
+      if (waiter.offAbort !== undefined) waiter.offAbort()
+      waiters.delete(token)
+    }
   }
 
   function rememberNativeStart(info) {
@@ -104,17 +175,1212 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
     }
   }
 
-  // ---- Agent: accept and dispatch ---------------------------------------
+  // ---- settings -----------------------------------------------------------
+
+  function publicSettings(record) {
+    return {
+      revision: record.revision ?? 0,
+      max_unstarted_per_tree: record.maxUnstartedPerTree,
+      capacity_wait_reminder_ms: record.capacityWaitReminderMs,
+      dependency_wait_reminder_ms: record.dependencyWaitReminderMs,
+      maxUnstartedPerTree: record.maxUnstartedPerTree,
+      capacityWaitReminderMs: record.capacityWaitReminderMs,
+      dependencyWaitReminderMs: record.dependencyWaitReminderMs,
+      updated_by: record.updatedBy ?? 'default',
+      updated_at: record.updatedAt ?? null,
+      defaults: {
+        max_unstarted_per_tree: DEFAULT_SETTINGS.maxUnstartedPerTree,
+        capacity_wait_reminder_ms: DEFAULT_SETTINGS.capacityWaitReminderMs,
+        dependency_wait_reminder_ms: DEFAULT_SETTINGS.dependencyWaitReminderMs,
+      },
+    }
+  }
+
+  function defaultSettingsRecord() {
+    return {
+      schemaVersion: 1,
+      ...DEFAULT_SETTINGS,
+      revision: 0,
+      updatedBy: 'default',
+      updatedAt: null,
+    }
+  }
+
+  async function readSettings() {
+    if (settingsCache !== null) return settingsCache
+    let stored
+    try {
+      stored = await store.read(TABLES.settings, SETTINGS_KEY)
+    } catch (error) {
+      log('warn', 'subagent-lite: could not read Lite settings; using defaults', error)
+      stored = undefined
+    }
+    settingsCache = stored === undefined || stored === null ? defaultSettingsRecord() : { ...stored }
+    return settingsCache
+  }
+
+  async function getSettings() {
+    return publicSettings(await readSettings())
+  }
+
+  async function updateSettings(patch) {
+    if (!isRecord(patch)) {
+      throw new LiteError('INVALID_SETTINGS', 'Settings must be an object with max_unstarted_per_tree, capacity_wait_reminder_ms, and/or dependency_wait_reminder_ms.')
+    }
+    const allowed = new Set([
+      'revision',
+      'max_unstarted_per_tree', 'maxUnstartedPerTree',
+      'capacity_wait_reminder_ms', 'capacityWaitReminderMs',
+      'dependency_wait_reminder_ms', 'dependencyWaitReminderMs',
+    ])
+    for (const key of Object.keys(patch)) {
+      if (!allowed.has(key)) {
+        throw new LiteError('INVALID_SETTINGS', `Unknown settings field ${JSON.stringify(key)}. Supported: ${[...allowed].join(', ')}.`)
+      }
+    }
+    const fields = {}
+    const maxUnstarted = patch.max_unstarted_per_tree ?? patch.maxUnstartedPerTree
+    if (maxUnstarted !== undefined) {
+      if (!Number.isInteger(maxUnstarted) || maxUnstarted < 1 || maxUnstarted > MAX_UNSTARTED_CEILING) {
+        throw new LiteError('INVALID_SETTINGS', `max_unstarted_per_tree must be an integer between 1 and ${MAX_UNSTARTED_CEILING}.`)
+      }
+      fields.maxUnstartedPerTree = maxUnstarted
+    }
+    for (const [snake, camel, key] of [
+      ['capacity_wait_reminder_ms', 'capacityWaitReminderMs', 'capacityWaitReminderMs'],
+      ['dependency_wait_reminder_ms', 'dependencyWaitReminderMs', 'dependencyWaitReminderMs'],
+    ]) {
+      const value = patch[snake] ?? patch[camel]
+      if (value !== undefined) {
+        if (!Number.isInteger(value) || value < 1 || value > MAX_REMINDER_MS) {
+          throw new LiteError('INVALID_SETTINGS', `${snake} must be a positive integer of milliseconds up to ${MAX_REMINDER_MS}.`)
+        }
+        fields[key] = value
+      }
+    }
+    const current = await readSettings()
+    if (patch.revision !== undefined && (!Number.isInteger(patch.revision) || patch.revision < 0)) {
+      throw new LiteError('INVALID_SETTINGS', 'revision must be a non-negative integer when supplied.')
+    }
+    if (patch.revision !== undefined && patch.revision !== current.revision) {
+      throw new LiteError('SETTINGS_CONFLICT', `Settings are at revision ${current.revision}; revision ${patch.revision} is stale. Re-read the settings and retry. Nothing changed.`)
+    }
+    const at = now()
+    const next = createSettingsRecord({
+      maxUnstartedPerTree: fields.maxUnstartedPerTree ?? current.maxUnstartedPerTree,
+      capacityWaitReminderMs: fields.capacityWaitReminderMs ?? current.capacityWaitReminderMs,
+      dependencyWaitReminderMs: fields.dependencyWaitReminderMs ?? current.dependencyWaitReminderMs,
+      revision: (current.revision ?? 0) + 1,
+      updatedBy: 'user',
+      at,
+    })
+    try {
+      await store.write(TABLES.settings, SETTINGS_KEY, next)
+    } catch (error) {
+      throw new LiteError('STORAGE_WRITE_FAILED', `Could not persist Lite settings (${describeError(error)}); nothing changed.`, { cause: error })
+    }
+    settingsCache = next
+    await rescheduleWaitingReminders(next)
+    // A config change is a pump trigger: reminder timers are re-armed with the
+    // new threshold and queued requests may dispatch under a changed limit.
+    schedulePumpAll()
+    return publicSettings(next)
+  }
+
+  async function rescheduleWaitingReminders(settings) {
+    let all
+    try {
+      all = await store.list(TABLES.delegations)
+    } catch {
+      return
+    }
+    for (const record of all) {
+      if (record.status === STATUS.WAITING_CAPACITY || record.status === STATUS.WAITING_DEPENDENCY) ensureReminder(record, settings)
+    }
+  }
+
+  // ---- timers -------------------------------------------------------------
+
+  function scheduleTick() {
+    if (disposed || tickCancel !== null) return
+    tickCancel = schedule(() => {
+      tickCancel = null
+      if (disposed) return
+      Promise.resolve()
+        .then(async () => {
+          await pumpAll()
+          if (await anyWaitingWork()) scheduleTick()
+        })
+        .catch(error => log('error', 'subagent-lite: pump tick failed', error))
+    }, PUMP_TICK_MS)
+  }
+
+  async function anyWaitingWork() {
+    let all
+    try {
+      all = await store.list(TABLES.delegations)
+    } catch {
+      return false
+    }
+    return all.some(record => record.status === STATUS.WAITING_CAPACITY || record.status === STATUS.WAITING_DEPENDENCY)
+  }
+
+  function clearReminders(treeId, delegationId) {
+    const prefix = `${treeId}|${delegationId}|`
+    for (const [token, timer] of [...reminderTimers.entries()]) {
+      if (!token.startsWith(prefix)) continue
+      reminderTimers.delete(token)
+      try {
+        timer.cancel?.()
+      } catch {
+        // A cancelled timer may already have fired.
+      }
+    }
+  }
+
+  function ensureReminder(record, settings) {
+    if (disposed) return
+    const waitReason = record?.waitReason
+    if (waitReason === null || waitReason === undefined) return
+    if (waitReason.kind !== 'capacity' && waitReason.kind !== 'dependency') return
+    if (waitReason.reminderSentAt !== null && waitReason.reminderSentAt !== undefined) return
+    const since = typeof waitReason.since === 'number' ? waitReason.since : record.updatedAt
+    const threshold = waitReason.kind === 'capacity' ? settings.capacityWaitReminderMs : settings.dependencyWaitReminderMs
+    const dueAt = since + threshold
+    const token = `${record.treeId}|${record.delegationId}|${waitReason.kind}|${since}`
+    const existing = reminderTimers.get(token)
+    if (existing !== undefined) {
+      if (existing.dueAt === dueAt && existing.threshold === threshold) return
+      try {
+        existing.cancel?.()
+      } catch {
+        // ignored
+      }
+      reminderTimers.delete(token)
+    }
+    const treeId = record.treeId
+    const delegationId = record.delegationId
+    const cancel = schedule(() => {
+      reminderTimers.delete(token)
+      Promise.resolve()
+        .then(() => fireReminder(treeId, delegationId, token))
+        .catch(error => log('error', `subagent-lite: reminder for ${delegationId} failed`, error))
+    }, dueAt - now())
+    reminderTimers.set(token, { cancel, dueAt, threshold })
+    scheduleTick()
+  }
+
+  async function fireReminder(treeId, delegationId, token) {
+    if (disposed) return
+    await withTreeLock(treeId, async () => {
+      const key = delegationKey(treeId, delegationId)
+      let record
+      try {
+        record = await store.read(TABLES.delegations, key)
+      } catch {
+        return
+      }
+      if (record === undefined || record === null) return
+      const waitReason = record.waitReason
+      if (waitReason === null || waitReason === undefined) return
+      if (waitReason.kind !== 'capacity' && waitReason.kind !== 'dependency') return
+      if (waitReason.reminderSentAt !== null && waitReason.reminderSentAt !== undefined) return
+      const expected = `${treeId}|${delegationId}|${waitReason.kind}|${waitReason.since}`
+      if (expected !== token) return
+      const at = now()
+      const next = structuredClone(record)
+      next.waitReason = { ...waitReason, reminderSentAt: at, reminder: 'sent' }
+      next.updatedAt = at
+      try {
+        await store.write(TABLES.delegations, key, next)
+      } catch (error) {
+        log('warn', `subagent-lite: could not record the wait reminder for ${delegationId}`, error)
+        return
+      }
+      const caller = callersByTree.get(treeId)
+      if (caller !== undefined) {
+        try {
+          await host.notifyLead(caller, buildReminderNotice(next, at))
+        } catch (error) {
+          log('warn', `subagent-lite: could not deliver the wait reminder for ${delegationId}`, error)
+        }
+      }
+      schedulePump(treeId)
+    })
+  }
+
+  function buildReminderNotice(record, at) {
+    const kind = record.waitReason.kind
+    const minutes = Math.max(1, Math.round((at - record.waitReason.since) / 60000))
+    const lines = []
+    if (kind === 'capacity') {
+      lines.push(`[subagent-lite] Delegation ${record.delegationId} has been waiting for a free subagent slot for about ${minutes} minute(s).`)
+      lines.push(`Role: ${record.role.name}; lifetime: ${record.lifetime}; child session: ${record.childSessionId ?? 'none yet'}.`)
+      lines.push('It is still queued in this tree\'s ready FIFO; nothing was dropped and no member is claimed. Next: the scheduler (Lite) starts it when a slot frees, or the Lead can cancel the queued request.')
+    } else {
+      lines.push(`[subagent-lite] Delegation ${record.delegationId} has been waiting for its team task dependencies for about ${minutes} minute(s).`)
+      lines.push(`Role: ${record.role.name}; task: ${record.task.teamTaskId ?? 'unknown'}; no capacity is used and no member exists yet.`)
+      lines.push('It is still waiting; nothing was dropped. Next: the blocked upstream task must complete (or the Lead can cancel the queued request).')
+    }
+    return boundText(lines.join('\n'), LIMITS.NOTIFICATION_MAX)
+  }
+
+  function dispose() {
+    disposed = true
+    for (const timer of reminderTimers.values()) {
+      try {
+        timer.cancel?.()
+      } catch {
+        // ignored
+      }
+    }
+    reminderTimers.clear()
+    if (tickCancel !== null) {
+      try {
+        tickCancel()
+      } catch {
+        // ignored
+      }
+      tickCancel = null
+    }
+  }
+
+  // ---- tree helpers -------------------------------------------------------
+
+  async function readTree(treeId) {
+    try {
+      return await store.read(TABLES.trees, treeId)
+    } catch (error) {
+      log('warn', `subagent-lite: could not read tree ${treeId}`, error)
+      return undefined
+    }
+  }
+
+  async function readDelegations(treeId) {
+    let all
+    try {
+      all = await store.list(TABLES.delegations)
+    } catch (error) {
+      log('warn', `subagent-lite: could not list delegations for tree ${treeId}`, error)
+      return []
+    }
+    return all.filter(record => record.treeId === treeId)
+  }
+
+  async function addQueueEntry(treeId, entry) {
+    const tree = (await readTree(treeId)) ?? createTreeRecord(treeId, now())
+    const added = enqueueReady(tree, entry)
+    if (!added.added) return tree
+    try {
+      await store.write(TABLES.trees, treeId, added.tree)
+    } catch (error) {
+      log('warn', `subagent-lite: could not persist the ready queue entry for ${entry.delegationId}`, error)
+      return tree
+    }
+    return added.tree
+  }
+
+  async function removeQueueEntry(treeId, delegationId) {
+    const tree = await readTree(treeId)
+    if (tree === undefined || tree === null) return false
+    const removed = removeReady(tree, delegationId)
+    if (!removed.removed) return false
+    try {
+      await store.write(TABLES.trees, treeId, { ...removed.tree, updatedAt: now() })
+      return true
+    } catch (error) {
+      log('warn', `subagent-lite: could not remove ${delegationId} from the tree queue`, error)
+      return false
+    }
+  }
+
+  async function removeFromTreeQueue(treeId, delegationId) {
+    return removeQueueEntry(treeId, delegationId)
+  }
+
+  async function persistRecord(key, record) {
+    await store.write(TABLES.delegations, key, record)
+  }
+
+  // ---- task facts ---------------------------------------------------------
+
+  async function readTaskFacts(caller, taskId) {
+    try {
+      const facts = await host.taskFacts(caller, taskId)
+      if (facts === undefined || facts === null) return { available: false, enabled: false, reason: 'TEAMS_UNAVAILABLE' }
+      return facts
+    } catch (error) {
+      return { available: false, enabled: false, reason: errorCodeOf(error) ?? 'TASK_LOOKUP_FAILED', detail: describeError(error) }
+    }
+  }
+
+  /**
+   * Check the native board facts of a task-bound delegation at dispatch time.
+   * A task whose owner/status/revision changed while the request waited is
+   * never claimed over a new owner: the request is frozen for Lead review.
+   */
+  async function checkTaskForDispatch(caller, record) {
+    const taskId = record.task.teamTaskId
+    if (taskId === null || taskId === undefined) return { ok: true }
+    const facts = await readTaskFacts(caller, taskId)
+    if (facts.available !== true) {
+      return { ok: false, freeze: { reason: 'teams-disabled', detail: facts.reason ?? 'TEAMS_UNAVAILABLE', code: 'TEAMS_UNAVAILABLE' } }
+    }
+    if (facts.enabled !== true) {
+      return { ok: false, freeze: { reason: 'teams-disabled', detail: 'the native Teams board is disabled for this tree', code: 'TEAMS_DISABLED' } }
+    }
+    const task = facts.task
+    if (task === undefined || task === null) {
+      return { ok: false, freeze: { reason: 'task-changed', detail: `task ${taskId} was not found on the native board`, code: 'TASK_NOT_FOUND' } }
+    }
+    if (task.status === 'deleted') {
+      return { ok: false, freeze: { reason: 'task-changed', detail: `task ${taskId} was deleted`, code: 'TASK_DELETED' } }
+    }
+    const own = record.childSessionId !== null && record.childSessionId !== undefined && task.ownerId === record.childSessionId
+    if (task.ownerId !== undefined && task.ownerId !== null && !own) {
+      return { ok: false, freeze: { reason: 'task-changed', detail: `task ${taskId} is now owned by another member`, code: 'TASK_ALREADY_CLAIMED' } }
+    }
+    if (record.task.revision !== null && record.task.revision !== undefined && task.revision !== record.task.revision) {
+      return { ok: false, freeze: { reason: 'task-changed', detail: `task ${taskId} changed from revision ${record.task.revision} to ${task.revision}`, code: 'TASK_CHANGED' } }
+    }
+    if (task.status === 'completed') {
+      return { ok: false, freeze: { reason: 'task-changed', detail: `task ${taskId} is already completed`, code: 'TASK_COMPLETED' } }
+    }
+    if (task.status === 'in_progress' && !own) {
+      return { ok: false, freeze: { reason: 'task-changed', detail: `task ${taskId} is in progress under another owner`, code: 'TASK_CHANGED' } }
+    }
+    if (task.status !== 'pending' && !own) {
+      return { ok: false, freeze: { reason: 'task-changed', detail: `task ${taskId} is ${task.status}`, code: 'TASK_NOT_READY' } }
+    }
+    if (task.ready !== true && !own) {
+      return { ok: false, freeze: { reason: 'task-changed', detail: `task ${taskId} is no longer ready`, code: 'TASK_NOT_READY' } }
+    }
+    return { ok: true, task }
+  }
+
+  /** Evaluate a dependency-waiting request against the native board. */
+  async function evaluateDependency(caller, record) {
+    const taskId = record.task.teamTaskId
+    if (taskId === null || taskId === undefined) return { kind: 'stay' }
+    const hasChild = record.childSessionId !== null && record.childSessionId !== undefined
+    try {
+      if (hasChild) await planContinuation({ caller, record, signal: undefined })
+      else await resolveNewPlan(caller, record, undefined)
+    } catch (error) {
+      return { kind: 'freeze', ...freezeFromPlanError(error) }
+    }
+    const facts = await readTaskFacts(caller, taskId)
+    if (facts.available !== true) {
+      return { kind: 'freeze', reason: 'teams-disabled', detail: facts.reason ?? 'TEAMS_UNAVAILABLE', code: 'TEAMS_UNAVAILABLE' }
+    }
+    if (facts.enabled !== true) {
+      return { kind: 'freeze', reason: 'teams-disabled', detail: 'the native Teams board is disabled for this tree', code: 'TEAMS_DISABLED' }
+    }
+    const task = facts.task
+    if (task === undefined || task === null) {
+      return { kind: 'freeze', reason: 'task-changed', detail: `task ${taskId} was not found on the native board`, code: 'TASK_NOT_FOUND' }
+    }
+    if (task.status === 'deleted') {
+      return { kind: 'freeze', reason: 'task-changed', detail: `task ${taskId} was deleted`, code: 'TASK_DELETED' }
+    }
+    const own = record.childSessionId !== null && record.childSessionId !== undefined && task.ownerId === record.childSessionId
+    if (task.ownerId !== undefined && task.ownerId !== null && !own) {
+      return { kind: 'freeze', reason: 'task-changed', detail: `task ${taskId} is now owned by another member`, code: 'TASK_ALREADY_CLAIMED' }
+    }
+    if (record.task.revision !== null && record.task.revision !== undefined && task.revision !== record.task.revision) {
+      return { kind: 'freeze', reason: 'task-changed', detail: `task ${taskId} changed from revision ${record.task.revision} to ${task.revision}`, code: 'TASK_CHANGED' }
+    }
+    if (task.status === 'completed') {
+      return { kind: 'freeze', reason: 'task-changed', detail: `task ${taskId} is already completed`, code: 'TASK_COMPLETED' }
+    }
+    if (task.ready === true && (task.status === 'pending' || own)) {
+      return { kind: 'ready', task }
+    }
+    return { kind: 'stay' }
+  }
+
+  // ---- plan helpers -------------------------------------------------------
+
+  function roleSnapshot(role, projectRoot) {
+    return {
+      name: role.name,
+      source: role.source,
+      description: role.description ?? null,
+      trust: { state: role.trust?.state ?? role.trust ?? 'builtin', ref: role.trust?.ref ?? null },
+      projectRoot,
+      ...(role.scope === undefined || role.scope === null ? {} : { scope: role.scope }),
+      ...(role.fingerprint === undefined || role.fingerprint === null ? {} : { fingerprint: role.fingerprint }),
+      ...(role.bodyDigest === undefined || role.bodyDigest === null ? {} : { bodyDigest: role.bodyDigest }),
+    }
+  }
+
+  function minimumStepBudget(a, b) {
+    const values = [a, b].filter(value => Number.isInteger(value))
+    return values.length === 0 ? null : Math.min(...values)
+  }
+
+  /**
+   * Re-read the latest role/trust/model/capability facts for a new (never
+   * started) delegation at the actual start boundary. The effective grant is
+   * the intersection of the accepted scope and the latest definition.
+   */
+  async function resolveNewPlan(caller, record, signal) {
+    let currentRoot
+    try {
+      currentRoot = await host.projectRoot(caller, signal)
+    } catch (error) {
+      throw new LiteError('PROJECT_CHANGED', `The current project could not be resolved at start: ${describeError(error)}`, { cause: error })
+    }
+    if (typeof record.role.projectRoot === 'string' && record.role.projectRoot !== '' && currentRoot !== record.role.projectRoot) {
+      throw new LiteError('PROJECT_CHANGED', `This delegation was granted in project ${JSON.stringify(record.role.projectRoot)} but the tree now runs in ${JSON.stringify(currentRoot)}. It cannot start with the old grant.`)
+    }
+    const projectRoot = record.role.projectRoot ?? currentRoot
+    let facts
+    let reread
+    try {
+      facts = await host.roleFacts(caller, projectRoot, signal)
+      reread = await roles.get(record.role.name, {
+        caller,
+        projectRoot,
+        signal,
+        knownTools: facts.knownTools,
+        knownSkills: facts.knownSkills,
+      })
+    } catch (error) {
+      throw new LiteError('ROLE_LOOKUP_FAILED', `The role could not be re-read at start: ${describeError(error)}`, { cause: error })
+    }
+    const latest = reread.role
+    if (latest === undefined || latest.available === false) {
+      throw new LiteError('ROLE_UNAVAILABLE', `Role ${JSON.stringify(record.role.name)} is no longer available at start (deleted, invalid, or trust withdrawn). Nothing was started; the system does not fall back to a wider role.`)
+    }
+    const acceptedScope = record.role.scope ?? latest.scope
+    const grant = {
+      tools: intersectPermission(acceptedScope.tools, latest.scope.tools),
+      skills: intersectPermission(acceptedScope.skills, latest.scope.skills),
+      maxSteps: minimumStepBudget(record.role.scope?.maxSteps ?? latest.max_steps, latest.max_steps),
+      preloadSkills: latest.preload_skills.filter(name => (record.role.scope?.preload ?? latest.preload_skills).includes(name)),
+    }
+    const preload = []
+    for (const name of grant.preloadSkills) {
+      let skill
+      try {
+        skill = await host.readSkill(name, caller, signal, projectRoot)
+      } catch (error) {
+        throw new LiteError('ROLE_SKILL_UNAVAILABLE', `Preload skill ${JSON.stringify(name)} could not be read at start: ${describeError(error)}`, { cause: error })
+      }
+      if (skill === undefined) {
+        throw new LiteError('ROLE_SKILL_UNAVAILABLE', `Preload skill ${JSON.stringify(name)} is not available at start. Nothing was started.`)
+      }
+      preload.push({ name, content: skill.content })
+    }
+    let modelPlan
+    try {
+      modelPlan = await host.resolveModel({
+        caller,
+        role: latest,
+        model: record.request.model,
+        thinking: record.request.thinking,
+        signal,
+      })
+    } catch (error) {
+      if (error instanceof LiteError) throw error
+      throw new LiteError('MODEL_UNAVAILABLE', `Could not validate the model selection at start: ${describeError(error)}`, { cause: error })
+    }
+    const provider = record.request.inheritContext === true ? 'fork' : 'spawn'
+    const capability = host.checkStart({ provider, inheritContext: provider === 'fork', needsAgentOptions: modelPlan.agentOptions !== undefined })
+    if (capability !== null && capability.ok === false) {
+      throw new LiteError(capability.code ?? 'CAPABILITY_UNAVAILABLE', capability.message ?? 'This host cannot start the requested delegation safely.')
+    }
+    return { role: latest, projectRoot, provider, modelPlan, grant, preload, knownSkills: facts.knownSkills }
+  }
+
+  /** Map a plan failure to the freeze reason the Lead sees. */
+  function freezeFromPlanError(error) {
+    const code = errorCodeOf(error) ?? 'PLAN_FAILED'
+    if (code === 'PROJECT_CHANGED') {
+      return { reason: 'project-changed', detail: describeError(error), code }
+    }
+    if (code === 'FORK_UNAVAILABLE') {
+      return { reason: 'fork-unavailable', detail: describeError(error), code }
+    }
+    return { reason: 'authorization-lost', detail: describeError(error), code }
+  }
+
+  // ---- dispatch attempts --------------------------------------------------
+
+  function forkWarningFor(record) {
+    return record.request?.inheritContext === true ? FORK_QUEUE_WARNING : undefined
+  }
+
+  function taskFieldsOf(record) {
+    const fields = {}
+    if (record.task?.teamTaskId !== null && record.task?.teamTaskId !== undefined) {
+      fields.task_id = record.task.teamTaskId
+      if (record.task.revision !== null && record.task.revision !== undefined) fields.task_revision = record.task.revision
+    }
+    return fields
+  }
+
+  async function startNewAttempt({ caller, record, key, plan, direct = false, foreground = false, notifyOnFailure = false, queueEntryAdded = false }) {
+    const treeId = record.treeId
+    const delegationId = record.delegationId
+    const executionId = executionIdFor(delegationId, 1)
+    const at = now()
+    const transitioned = applyTransition(record, {
+      to: STATUS.STARTING,
+      at,
+      reason: 'dispatch-starting',
+      callerScope: 'lite',
+      evidence: { kind: 'start-attempt', ref: executionId },
+    })
+    const starting = transitioned.record
+    starting.execution = {
+      ...starting.execution,
+      id: executionId,
+      attempt: 1,
+      nativeRunId: null,
+      startedAt: null,
+      endedAt: null,
+      history: starting.execution.history ?? [],
+    }
+    starting.role = roleSnapshot(plan.role, plan.projectRoot)
+    starting.waitReason = null
+    starting.frozen = null
+    starting.delivery = { ...starting.delivery, state: 'pending-delivery', messageId: null, updatedAt: at }
+    starting.updatedAt = at
+    try {
+      await persistRecord(key, starting)
+    } catch (error) {
+      if (direct) {
+        return { kind: 'verification', receipt: verificationReceipt(record, `the start attempt could not be recorded: ${describeError(error)}`, foreground) }
+      }
+      log('warn', `subagent-lite: could not record the start attempt for ${delegationId}; leaving it queued`, error)
+      return { kind: 'deferred', record }
+    }
+    const promptText = buildPromptText(plan.role, record.task)
+    let activation
+    try {
+      activation = await host.startActivation(caller, {
+        provider: plan.provider,
+        label: `subagent-lite ${delegationId}`,
+        name: record.request.name ?? undefined,
+        prompt: [{ type: 'text', text: promptText }],
+        inheritContext: record.request.inheritContext === true,
+        delivery: 'caller',
+        signal: startSignal,
+        role: plan.role,
+        grant: plan.grant,
+        acceptedScope: record.role.scope,
+        acceptedFingerprint: record.role.fingerprint,
+        projectId: plan.projectRoot,
+        agentOptions: plan.modelPlan.agentOptions,
+        preload: plan.preload,
+        knownSkills: plan.knownSkills,
+      })
+    } catch (error) {
+      if (errorCodeOf(error) === 'ACTIVATION_LIMIT_REACHED') {
+        const queued = await requeueAfterCapacity({ record, starting, key, treeId, delegationId, executionId, queueEntryAdded, kind: 'new' })
+        return { kind: 'capacity', record: queued }
+      }
+      const failure = await recordStartFailure({ key, delegationId, starting, error, notify: notifyOnFailure, foreground, caller, treeId })
+      return { kind: 'failed', record: failure.record, receipt: failure.receipt }
+    }
+    const runningAt = now()
+    const running = applyTransition(starting, {
+      to: STATUS.RUNNING,
+      at: runningAt,
+      reason: 'activation-accepted',
+      callerScope: 'lite',
+      evidence: { kind: 'activation-accepted', ref: activation.childId },
+    }).record
+    running.member = { name: activation.name }
+    running.childSessionId = activation.childId
+    const nativeStart = claimNativeStart(activation.childId)
+    running.execution = { ...running.execution, nativeRunId: nativeStart?.runId ?? null, startedAt: runningAt }
+    running.delivery = { state: 'received', messageId: activation.messageId ?? null, updatedAt: runningAt }
+    running.task = { ...running.task, text: null }
+    running.waitReason = null
+    running.frozen = null
+    running.updatedAt = runningAt
+    if (running.execution.nativeRunId === null) pendingRunBind.set(activation.childId, tokenOf(treeId, delegationId, executionId))
+    else pendingRunBind.delete(activation.childId)
+    try {
+      await persistRecord(key, running)
+    } catch (error) {
+      log('warn', `subagent-lite: the subagent started but its running state could not be recorded for ${delegationId}`, error)
+    }
+    clearReminders(treeId, delegationId)
+    watchActivation({ treeId, key, delegationId, executionId, fallback: running, activation, caller })
+    return { kind: 'started', record: running }
+  }
+
+  /**
+   * A host admission rejection is a queue, not a failure: restore the request
+   * to `waiting-capacity` (keeping its ready-queue place when it already had
+   * one) and retry on the next pump.
+   */
+  async function requeueAfterCapacity({ record, starting, key, treeId, delegationId, executionId, queueEntryAdded, kind, resumeEntry }) {
+    const at = now()
+    const transitioned = applyTransition(starting, {
+      to: STATUS.WAITING_CAPACITY,
+      at,
+      reason: kind === 'resume' ? 'resume-capacity-wait' : 'capacity-wait',
+      callerScope: 'lite',
+      evidence: { kind: kind === 'resume' ? 'resume-queued' : 'capacity-wait', ref: executionId },
+    }).record
+    const back = structuredClone(record)
+    back.status = STATUS.WAITING_CAPACITY
+    back.transitions = transitioned.transitions
+    back.evidence = transitioned.evidence
+    back.role = starting.role
+    back.execution = record.execution
+    back.frozen = null
+    back.task = { ...record.task }
+    back.updatedAt = at
+    if (record.status === STATUS.WAITING_CAPACITY) {
+      back.waitReason = record.waitReason
+    } else {
+      back.waitReason = startWait('capacity', at, { readyAt: at })
+    }
+    if (kind === 'resume') {
+      back.member = record.member
+      back.childSessionId = record.childSessionId
+      back.handoff = record.handoff
+      back.resumeQueue = record.status === STATUS.WAITING_CAPACITY
+        ? record.resumeQueue
+        : [...(record.resumeQueue ?? []), resumeEntry]
+      back.resumeBaseStatus = record.status === STATUS.WAITING_CAPACITY ? record.resumeBaseStatus : record.status
+      back.resumeBaseDelivery = record.status === STATUS.WAITING_CAPACITY ? record.resumeBaseDelivery : record.delivery
+      back.delivery = { ...record.delivery, state: 'pending-delivery', messageId: null, updatedAt: at }
+    } else {
+      back.delivery = { ...record.delivery, state: 'pending-delivery', messageId: null, updatedAt: at }
+    }
+    try {
+      await persistRecord(key, back)
+    } catch (error) {
+      log('warn', `subagent-lite: could not record the capacity wait for ${delegationId}`, error)
+    }
+    if (!queueEntryAdded && record.status !== STATUS.WAITING_CAPACITY) {
+      await addQueueEntry(treeId, {
+        delegationId,
+        kind: kind === 'resume' ? 'resume' : 'new',
+        readyAt: back.waitReason?.readyAt ?? at,
+        ...(kind === 'resume' && resumeEntry !== undefined ? { requestId: resumeEntry.requestId } : {}),
+        at,
+      })
+    }
+    const settings = await readSettings()
+    ensureReminder(back, settings)
+    return back
+  }
+
+  async function startResumeAttempt({ caller, record, key, plan, message, requestId, queued = false, direct = false, notifyOnFailure = false }) {
+    const treeId = record.treeId
+    const delegationId = record.delegationId
+    const attempt = (record.execution.attempt ?? 0) + 1
+    const executionId = executionIdFor(delegationId, attempt)
+    const at = now()
+    const entry = { requestId, message, at }
+    const base = structuredClone(record)
+    // The pending message text stays stored while the host call is in flight
+    // and is cleared only after inbox acceptance (running) or on a terminal
+    // failure/cancellation, so an interrupted send keeps what cannot be
+    // reconstructed.
+    const queue = base.resumeQueue ?? []
+    if (!queue.some(item => item.requestId === requestId)) base.resumeQueue = [...queue, entry]
+    const transitioned = applyTransition(base, {
+      to: STATUS.STARTING,
+      at,
+      reason: 'resume-starting',
+      callerScope: 'lead',
+      evidence: { kind: 'resume-attempt', ref: executionId },
+    })
+    const starting = transitioned.record
+    starting.execution = {
+      ...starting.execution,
+      id: executionId,
+      attempt,
+      nativeRunId: null,
+      startedAt: null,
+      endedAt: null,
+      history: starting.execution.history ?? [],
+    }
+    if (starting.handoff !== null && starting.handoff !== undefined) {
+      starting.handoff = { ...starting.handoff, answeredAt: at }
+    }
+    starting.waitReason = null
+    starting.frozen = null
+    starting.resumeBaseStatus = null
+    starting.resumeBaseDelivery = null
+    starting.delivery = { ...base.delivery, state: 'pending-delivery', messageId: null, updatedAt: at }
+    starting.role = roleSnapshot(plan.role, plan.projectRoot)
+    starting.updatedAt = at
+    try {
+      await persistRecord(key, starting)
+    } catch (error) {
+      if (store.isUnknownOutcome(error)) {
+        return { kind: 'verification', receipt: verificationReceipt(record, `the resume attempt could not be recorded: ${describeError(error)}`, false) }
+      }
+      if (direct) throw new LiteError('STORAGE_WRITE_FAILED', `Could not record the resume attempt for ${delegationId} (${describeError(error)}); nothing was started.`, { cause: error })
+      log('warn', `subagent-lite: could not record the resume attempt for ${delegationId}; leaving it queued`, error)
+      return { kind: 'deferred', record }
+    }
+    const token = tokenOf(treeId, delegationId, executionId)
+    pendingRunBind.set(record.childSessionId, token)
+    let sent
+    try {
+      sent = await host.continueActivation(caller, {
+        childSessionId: record.childSessionId,
+        prompt: [{
+          type: 'text',
+          text: buildContinuationPrompt(plan.role, {
+            delegationId,
+            executionId,
+            question: record.handoff?.question ?? null,
+          }, message),
+        }],
+        role: plan.role,
+        grant: plan.grant,
+        projectId: plan.projectRoot,
+        agentOptions: plan.modelPlan.agentOptions,
+        preload: plan.preload,
+        knownSkills: plan.knownSkills,
+        signal: startSignal,
+      })
+    } catch (error) {
+      if (pendingRunBind.get(record.childSessionId) === token) pendingRunBind.delete(record.childSessionId)
+      if (errorCodeOf(error) === 'ACTIVATION_LIMIT_REACHED') {
+        const queuedRecord = await requeueAfterCapacity({
+          record,
+          starting,
+          key,
+          treeId,
+          delegationId,
+          executionId,
+          queueEntryAdded: queued || record.status === STATUS.WAITING_CAPACITY,
+          kind: 'resume',
+          resumeEntry: entry,
+        })
+        return { kind: 'capacity', record: queuedRecord }
+      }
+      const failure = await recordResumeFailure({ record, starting, key, error, notify: notifyOnFailure, caller, treeId, foreground: false })
+      return { kind: 'failed', record: failure.record, receipt: failure.receipt }
+    }
+    const runningAt = now()
+    const nativeStart = claimNativeStart(record.childSessionId)
+    const boundRun = boundRuns.get(token)
+    const running = applyTransition(starting, {
+      to: STATUS.RUNNING,
+      at: runningAt,
+      reason: 'resume-accepted',
+      callerScope: 'lite',
+      evidence: { kind: 'resume-accepted', ref: record.childSessionId },
+    }).record
+    running.member = { name: record.member.name }
+    running.childSessionId = record.childSessionId
+    running.execution = {
+      ...running.execution,
+      nativeRunId: nativeStart?.runId ?? boundRun ?? null,
+      startedAt: runningAt,
+    }
+    running.delivery = { state: 'received', messageId: sent?.messageId ?? null, updatedAt: runningAt }
+    running.resumeQueue = (starting.resumeQueue ?? []).filter(item => item.requestId !== requestId)
+    running.task = { ...running.task, text: null }
+    running.waitReason = null
+    running.frozen = null
+    running.updatedAt = runningAt
+    if (running.execution.nativeRunId !== null) {
+      boundRuns.delete(token)
+      if (pendingRunBind.get(record.childSessionId) === token) pendingRunBind.delete(record.childSessionId)
+    } else {
+      pendingRunBind.set(record.childSessionId, token)
+    }
+    try {
+      await persistRecord(key, running)
+    } catch (error) {
+      log('warn', `subagent-lite: the resumed execution started but its running state could not be recorded for ${delegationId}`, error)
+    }
+    clearReminders(treeId, delegationId)
+    return { kind: 'started', record: running, receipt: resumeRunningReceipt(running, executionId) }
+  }
+
+  // ---- pump ---------------------------------------------------------------
+
+  function schedulePump(treeId) {
+    if (disposed) return
+    Promise.resolve()
+      .then(() => pump(treeId))
+      .catch(error => log('error', `subagent-lite: pump for tree ${treeId} failed`, error))
+  }
+
+  function schedulePumpAll() {
+    Promise.resolve()
+      .then(() => pumpAll())
+      .catch(error => log('error', 'subagent-lite: pumpAll failed', error))
+  }
+
+  async function pump(treeId) {
+    if (disposed) return
+    if (typeof treeId !== 'string' || treeId === '') return
+    return withTreeLock(treeId, () => pumpLocked(treeId, {}))
+  }
+
+  async function pumpAll() {
+    if (disposed) return
+    let all
+    try {
+      all = await store.list(TABLES.delegations)
+    } catch {
+      return
+    }
+    const treeIds = new Set()
+    for (const record of all) {
+      if (record.status === STATUS.WAITING_CAPACITY || record.status === STATUS.WAITING_DEPENDENCY) treeIds.add(record.treeId)
+      else if ((record.resumeQueue ?? []).length > 0 && !isExecutionActive(record)) treeIds.add(record.treeId)
+    }
+    for (const treeId of treeIds) {
+      try {
+        await pump(treeId)
+      } catch (error) {
+        log('error', `subagent-lite: pumpAll failed for tree ${treeId}`, error)
+      }
+    }
+  }
+
+  async function freezeRecord(record, freeze, key) {
+    const at = now()
+    const transitioned = applyTransition(record, {
+      to: STATUS.FROZEN,
+      at,
+      reason: `frozen-${freeze.reason}`,
+      callerScope: 'lite',
+      evidence: { kind: 'frozen', ref: freeze.code ?? freeze.reason },
+    }).record
+    const next = {
+      ...transitioned,
+      frozen: startFrozen(freeze.reason, freeze.detail ?? null, freeze.code ?? freeze.reason, at),
+      waitReason: { kind: 'frozen', detail: freeze.detail ?? null, since: at },
+      updatedAt: at,
+    }
+    try {
+      await persistRecord(key, next)
+    } catch (error) {
+      log('warn', `subagent-lite: could not record the freeze of ${record.delegationId}`, error)
+    }
+    clearReminders(record.treeId, record.delegationId)
+    await removeQueueEntry(record.treeId, record.delegationId)
+    return next
+  }
+
+  async function failFromRevalidation(record, freeze, key, { foreground = false } = {}) {
+    const at = now()
+    const transitioned = applyTransition(record, {
+      to: STATUS.FAILED,
+      at,
+      reason: 'dequeue-revalidation-failed',
+      callerScope: 'lite',
+      evidence: { kind: 'dequeue-revalidation-failed', ref: freeze.code ?? freeze.reason },
+    })
+    const failed = transitioned.record
+    failed.execution = { ...failed.execution, endedAt: at }
+    failed.frozen = null
+    failed.waitReason = null
+    failed.delivery = { state: 'failed', messageId: null, updatedAt: at }
+    failed.resumeQueue = []
+    failed.resumeBaseStatus = null
+    failed.resumeBaseDelivery = null
+    const diagnostic = sanitizeText(freeze.detail ?? freeze.reason, LIMITS.RESULT_DIAGNOSTIC_MAX)
+    failed.result = {
+      ...failed.result,
+      version: failed.result.version + 1,
+      outcome: 'failure',
+      stopReason: freeze.code ?? 'REVALIDATION_FAILED',
+      summary: null,
+      diagnostic,
+      returnedAt: at,
+      notification: 'none',
+      notifiedAt: null,
+      evidenceId: transitioned.evidenceId,
+    }
+    failed.task = { ...failed.task, text: null }
+    try {
+      await persistRecord(key, failed)
+    } catch (error) {
+      log('warn', `subagent-lite: could not record the dequeue rejection of ${record.delegationId}`, error)
+    }
+    clearReminders(record.treeId, record.delegationId)
+    return {
+      record: failed,
+      receipt: {
+        delegation_id: record.delegationId,
+        status: STATUS.FAILED,
+        role: record.role.name,
+        lifetime: record.lifetime,
+        background: !foreground,
+        next_actor: nextActorOf(STATUS.FAILED),
+        error_code: freeze.code ?? 'REVALIDATION_FAILED',
+        error: diagnostic,
+        message: `Delegation ${record.delegationId} was not started (${freeze.code ?? 'REVALIDATION_FAILED'}). ${diagnostic}`,
+      },
+    }
+  }
+
+  async function revalidateNewAtDequeue(caller, record) {
+    let currentRoot
+    try {
+      currentRoot = await host.projectRoot(caller)
+    } catch (error) {
+      return { ok: false, freeze: { reason: 'project-changed', detail: `the project could not be resolved (${describeError(error)})`, code: 'PROJECT_CHANGED' } }
+    }
+    if (typeof record.role.projectRoot === 'string' && record.role.projectRoot !== '' && currentRoot !== record.role.projectRoot) {
+      return { ok: false, freeze: { reason: 'project-changed', detail: `the tree now runs in ${JSON.stringify(currentRoot)} but the delegation was granted in ${JSON.stringify(record.role.projectRoot)}`, code: 'PROJECT_CHANGED' } }
+    }
+    const taskCheck = await checkTaskForDispatch(caller, record)
+    if (!taskCheck.ok) return taskCheck
+    try {
+      const plan = await resolveNewPlan(caller, record, undefined)
+      return { ok: true, plan }
+    } catch (error) {
+      return { ok: false, freeze: freezeFromPlanError(error) }
+    }
+  }
+
+  async function revalidateResumeAtDequeue(caller, record) {
+    let currentRoot
+    try {
+      currentRoot = await host.projectRoot(caller)
+    } catch (error) {
+      return { ok: false, freeze: { reason: 'project-changed', detail: `the project could not be resolved (${describeError(error)})`, code: 'PROJECT_CHANGED' } }
+    }
+    if (typeof record.role.projectRoot === 'string' && record.role.projectRoot !== '' && currentRoot !== record.role.projectRoot) {
+      return { ok: false, freeze: { reason: 'project-changed', detail: `the tree now runs in ${JSON.stringify(currentRoot)} but the delegation was granted in ${JSON.stringify(record.role.projectRoot)}`, code: 'PROJECT_CHANGED' } }
+    }
+    const taskCheck = await checkTaskForDispatch(caller, record)
+    if (!taskCheck.ok) return taskCheck
+    try {
+      const plan = await planContinuation({ caller, record, signal: undefined })
+      return { ok: true, plan }
+    } catch (error) {
+      return { ok: false, freeze: freezeFromPlanError(error) }
+    }
+  }
+
+  /**
+   * One pump pass for a tree: move dependency-ready requests into the ready
+   * queue, move ended-execution resume requests into the ready queue, then
+   * dispatch the FIFO head while the host admits executions. The host's
+   * ACTIVATION_LIMIT_REACHED is the admission authority; nothing is reserved
+   * by hand. Revalidation happens before every dispatch.
+   */
+  async function pumpLocked(treeId, context = {}) {
+    if (disposed) return
+    const caller = callersByTree.get(treeId)
+    if (caller === undefined) return
+    const settings = await readSettings()
+    let records = await readDelegations(treeId)
+    const replace = (next) => {
+      records = records.map(item => item.delegationId === next.delegationId ? next : item)
+    }
+
+    // Phase A: dependency waits become ready; queued resumes behind ended
+    // executions enter the same ready FIFO with a new ready time.
+    for (const original of [...records]) {
+      const record = records.find(item => item.delegationId === original.delegationId) ?? original
+      if (record.status === STATUS.WAITING_DEPENDENCY) {
+        const verdict = await evaluateDependency(caller, record)
+        if (verdict.kind === 'ready') {
+          const at = now()
+          const transitioned = applyTransition(record, {
+            to: STATUS.WAITING_CAPACITY,
+            at,
+            reason: 'dependency-ready',
+            callerScope: 'lite',
+            evidence: { kind: 'dependency-ready', ref: record.task.teamTaskId },
+          }).record
+          const next = {
+            ...transitioned,
+            waitReason: startWait('capacity', at, { readyAt: at }),
+            task: { ...transitioned.task, ...taskSnapshotOf(verdict.task, at) },
+            delivery: { ...transitioned.delivery, state: 'pending-delivery', messageId: null, updatedAt: at },
+            ...(record.childSessionId !== null && record.childSessionId !== undefined
+              ? {
+                resumeBaseStatus: record.resumeBaseStatus ?? record.status,
+                resumeBaseDelivery: record.resumeBaseDelivery ?? record.delivery,
+              }
+              : {}),
+            updatedAt: at,
+          }
+          try {
+            await persistRecord(delegationKey(treeId, next.delegationId), next)
+          } catch (error) {
+            log('warn', `subagent-lite: could not move ${next.delegationId} to the ready queue`, error)
+            continue
+          }
+          replace(next)
+          await addQueueEntry(treeId, {
+            delegationId: next.delegationId,
+            kind: record.childSessionId !== null && record.childSessionId !== undefined ? 'resume' : 'new',
+            readyAt: at,
+            ...(record.childSessionId !== null && record.childSessionId !== undefined && (next.resumeQueue ?? []).length > 0
+              ? { requestId: next.resumeQueue[0].requestId }
+              : {}),
+            at,
+          })
+          clearReminders(treeId, next.delegationId)
+        } else if (verdict.kind === 'freeze') {
+          const frozen = await freezeRecord(record, verdict, delegationKey(treeId, record.delegationId))
+          replace(frozen)
+        }
+        continue
+      }
+      if (record.childSessionId === null || record.childSessionId === undefined) continue
+      if ((record.resumeQueue ?? []).length === 0) continue
+      if (record.status === STATUS.WAITING_CAPACITY || record.status === STATUS.FROZEN || record.status === STATUS.WAITING_DEPENDENCY) continue
+      if (isUnstartedStatus(record.status) || record.status === STATUS.NEEDS_VERIFICATION || record.status === STATUS.CLOSED || record.status === STATUS.RECLAIMED) continue
+      if (isExecutionActive(record)) continue
+      const at = now()
+      const head = record.resumeQueue[0]
+      const transitioned = applyTransition(record, {
+        to: STATUS.WAITING_CAPACITY,
+        at,
+        reason: 'resume-ready-queue',
+        callerScope: 'lite',
+        evidence: { kind: 'resume-queued', ref: head.requestId },
+      }).record
+      const next = {
+        ...transitioned,
+        waitReason: startWait('capacity', at, { readyAt: at }),
+        resumeBaseStatus: record.resumeBaseStatus ?? record.status,
+        resumeBaseDelivery: record.resumeBaseDelivery ?? record.delivery,
+        delivery: { ...record.delivery, state: 'pending-delivery', messageId: null, updatedAt: at },
+        updatedAt: at,
+      }
+      try {
+        await persistRecord(delegationKey(treeId, next.delegationId), next)
+      } catch (error) {
+        log('warn', `subagent-lite: could not queue the pending resume of ${next.delegationId}`, error)
+        continue
+      }
+      replace(next)
+      await addQueueEntry(treeId, { delegationId: next.delegationId, kind: 'resume', readyAt: at, requestId: head.requestId, at })
+      clearReminders(treeId, next.delegationId)
+    }
+
+    // Phase B: dispatch the ready FIFO head(s).
+    let guard = 0
+    while (guard < 200) {
+      guard += 1
+      const tree = (await readTree(treeId)) ?? createTreeRecord(treeId, now())
+      const queue = readyQueueOf(tree)
+      if (queue.length === 0) break
+      const head = queue[0]
+      const key = delegationKey(treeId, head.delegationId)
+      let record
+      try {
+        record = await store.read(TABLES.delegations, key)
+      } catch {
+        break
+      }
+      if (record === undefined || record === null || record.status !== STATUS.WAITING_CAPACITY) {
+        await removeQueueEntry(treeId, head.delegationId)
+        continue
+      }
+      const isResume = record.childSessionId !== null && record.childSessionId !== undefined
+      if (isResume && (record.resumeQueue ?? []).length === 0) {
+        await removeQueueEntry(treeId, head.delegationId)
+        continue
+      }
+      if (isResume && isExecutionActive(record)) {
+        await removeQueueEntry(treeId, head.delegationId)
+        continue
+      }
+      const direct = context.direct !== undefined && context.direct.delegationId === record.delegationId ? context.direct : undefined
+      const verdict = isResume
+        ? await revalidateResumeAtDequeue(caller, record)
+        : await revalidateNewAtDequeue(caller, record)
+      if (verdict.ok !== true) {
+        if (direct !== undefined) {
+          context.directOutcome = { kind: 'failed', ...(await failFromRevalidation(record, verdict.freeze, key, { foreground: direct.foreground === true })) }
+          await removeQueueEntry(treeId, head.delegationId)
+          replace((await store.read(TABLES.delegations, key)) ?? record)
+          continue
+        }
+        const frozen = await freezeRecord(record, verdict.freeze, key)
+        replace(frozen)
+        continue
+      }
+      let result
+      if (isResume) {
+        const entry = record.resumeQueue[0]
+        result = await startResumeAttempt({
+          caller,
+          record,
+          key,
+          plan: verdict.plan,
+          message: entry.message,
+          requestId: entry.requestId,
+          queued: true,
+          direct: direct !== undefined,
+          notifyOnFailure: direct === undefined,
+        })
+      } else {
+        result = await startNewAttempt({
+          caller,
+          record,
+          key,
+          plan: verdict.plan,
+          direct: direct !== undefined,
+          foreground: direct?.foreground === true,
+          notifyOnFailure: direct === undefined,
+          queueEntryAdded: true,
+        })
+      }
+      if (result.kind === 'capacity') {
+        if (direct !== undefined) context.directOutcome = { kind: 'queued', record: result.record }
+        // The host is full: keep the head in place and stop this pass.
+        break
+      }
+      if (result.kind === 'deferred') break
+      await removeQueueEntry(treeId, head.delegationId)
+      if (result.kind === 'started') {
+        replace(result.record)
+        if (direct !== undefined) context.directOutcome = { kind: 'started', record: result.record }
+        continue
+      }
+      if (result.kind === 'failed') {
+        replace(result.record)
+        if (direct !== undefined) context.directOutcome = { kind: 'failed', record: result.record, receipt: result.receipt }
+        continue
+      }
+      if (result.kind === 'verification') {
+        if (direct !== undefined) context.directOutcome = { kind: 'verification', receipt: result.receipt }
+        break
+      }
+    }
+
+    // Phase C: make sure every waiting record has its one-shot reminder armed.
+    const finalRecords = await readDelegations(treeId)
+    let waitingAny = false
+    for (const record of finalRecords) {
+      if (record.status === STATUS.WAITING_CAPACITY || record.status === STATUS.WAITING_DEPENDENCY) {
+        waitingAny = true
+        ensureReminder(record, settings)
+      }
+    }
+    if (waitingAny) scheduleTick()
+  }
+
+  // ---- Agent: accept and dispatch ----------------------------------------
 
   async function createDelegation(rawArgs, caller, signal) {
     assertLead(caller, 'create delegations')
-      const args = validateAgentArgs(rawArgs)
-      const provider = args.inheritContext ? 'fork' : 'spawn'
-      const capability = host.checkStart({
-        provider,
-        inheritContext: args.inheritContext,
-        needsAgentOptions: args.model !== null || args.thinking !== null,
-      })
+    const args = validateAgentArgs(rawArgs)
+    const provider = args.inheritContext ? 'fork' : 'spawn'
+    const capability = host.checkStart({
+      provider,
+      inheritContext: args.inheritContext,
+      needsAgentOptions: args.model !== null || args.thinking !== null,
+    })
     if (capability !== null && capability.ok === false) {
       throw new LiteError(capability.code ?? 'CAPABILITY_UNAVAILABLE', capability.message ?? 'Managed subagent delegation is unavailable on this host. Nothing was started; the native entry is unchanged.')
     }
@@ -158,22 +1424,47 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
       }
     }
 
-    if (!args.runInBackground) {
-      // Foreground must start immediately. Dependencies and capacity queues are
-      // T04/T05; until then the boundary is explicit and structured (no record,
-      // no child, no hang) instead of silently converting to background.
-      if (args.task.teamTaskId !== null) {
-        throw new LiteError('DEPENDENCY_UNAVAILABLE', 'A foreground delegation cannot wait for team-task dependencies in this build (task dependencies are not evaluated yet). Nothing was started; submit it in the background (the default) or omit task_id for an immediate foreground run.')
+    // A task-bound request requires the native Teams board and a task that is
+    // still claimable by this new member. Without Teams the request is
+    // rejected; it never silently becomes a plain delegation.
+    let task = null
+    if (args.task.teamTaskId !== null) {
+      const facts = await readTaskFacts(caller, args.task.teamTaskId)
+      if (facts.available !== true) {
+        const reason = facts.reason ?? 'TEAMS_UNAVAILABLE'
+        if (reason === 'TEAMS_UNAVAILABLE') {
+          throw new LiteError('TEAMS_UNAVAILABLE', `task_id ${JSON.stringify(args.task.teamTaskId)} requires the native Agent Teams board, which is not available in this host. Nothing was started; the request is not converted into plain work.`)
+        }
+        throw new LiteError('TASK_LOOKUP_FAILED', `Could not read team task ${JSON.stringify(args.task.teamTaskId)} from the native board (${facts.detail ?? reason}). Nothing was started.`)
       }
-      const capacity = host.capacity?.(caller)
-      if (capacity !== undefined && capacity !== null && capacity.running >= capacity.limit) {
-        throw new LiteError('CAPACITY_UNAVAILABLE', `Foreground delegation cannot start immediately: the tree is using ${capacity.running} of ${capacity.limit} subagent slot(s). Nothing was started. Submit it in the background (the default) or wait for a slot to free.`)
+      if (facts.enabled !== true) {
+        throw new LiteError('TEAMS_DISABLED', `The native Teams board is disabled for this tree, so task_id ${JSON.stringify(args.task.teamTaskId)} cannot be delegated. Nothing was started; it is not converted into plain work.`)
       }
+      const boundTask = facts.task
+      if (boundTask === undefined || boundTask === null) {
+        throw new LiteError('TASK_NOT_FOUND', `No team task ${JSON.stringify(args.task.teamTaskId)} exists in this tree. Create it on the native board first; nothing was started.`)
+      }
+      if (boundTask.status === 'deleted') {
+        throw new LiteError('TASK_DELETED', `Team task ${boundTask.id} was deleted; nothing was started.`)
+      }
+      if (boundTask.status === 'completed') {
+        throw new LiteError('TASK_COMPLETED', `Team task ${boundTask.id} is already completed; a new delegation cannot claim it. Nothing was started.`)
+      }
+      if (boundTask.ownerId !== undefined && boundTask.ownerId !== null) {
+        throw new LiteError('TASK_ALREADY_CLAIMED', `Team task ${boundTask.id} is already owned by another member; a new delegation will not claim over it. Nothing was started.`)
+      }
+      if (boundTask.status !== 'pending') {
+        throw new LiteError('TASK_NOT_READY', `Team task ${boundTask.id} is ${boundTask.status}; it is not claimable by a new member. Nothing was started.`)
+      }
+      task = boundTask
     }
 
     const treeId = caller.rootId
     callersByTree.set(treeId, caller)
-    const dispatched = await withTreeLock(treeId, async () => {
+    const foreground = args.runInBackground === false
+    const settings = await readSettings()
+
+    const outcome = await withTreeLock(treeId, async () => {
       let allDelegations
       let tree
       try {
@@ -185,14 +1476,20 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
         throw new LiteError('STORAGE_READ_FAILED', `Could not read Lite storage before accepting the delegation (${describeError(error)}). Nothing was started.`, { cause: error })
       }
       const existing = allDelegations.filter(record => record.treeId === treeId)
+      const unstarted = unstartedCount(existing)
+      if (unstarted >= settings.maxUnstartedPerTree) {
+        throw new LiteError('QUEUE_LIMIT_REACHED', `This tree already has ${unstarted} accepted but unstarted request(s), which is the configured limit (${settings.maxUnstartedPerTree}). Nothing was accepted, queued, or changed; wait for a request to start or cancel one.`)
+      }
+      if (task !== null && existing.some(record => record.task.teamTaskId === task.id && holdsTaskActivity(record))) {
+        throw new LiteError('TASK_ALREADY_DELEGATED', `Team task ${task.id} already has an active delegation in this tree. Duplicate concurrent delegations for the same task are rejected; use AgentControl status to find it. Nothing was started.`)
+      }
       const number = nextDelegationNumber(existing, tree)
       const delegationId = `d-${number}`
       const key = delegationKey(treeId, delegationId)
       const at = now()
+      const snapshot = task === null ? null : taskSnapshotOf(task, at)
 
-      // Phase 1: persist an explicit unknown-acceptance marker. If this write
-      // is interrupted, an existing record already says "needs-verification"
-      // instead of looking accepted or not existing at all.
+      // Phase 1: persist an explicit unknown-acceptance marker.
       let record = createDelegationRecord({
         delegationId,
         treeId,
@@ -205,9 +1502,16 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
           model: args.model,
           thinking: args.thinking,
         },
-        task: { text: args.task.text, teamTaskId: args.task.teamTaskId, revision: null },
+        task: {
+          text: args.task.text,
+          teamTaskId: args.task.teamTaskId,
+          ...(snapshot === null ? {} : { revision: snapshot.revision }),
+        },
         at,
       })
+      if (snapshot !== null) {
+        record.task = { ...record.task, ...snapshot }
+      }
       record = applyTransition(record, {
         to: STATUS.NEEDS_VERIFICATION,
         at,
@@ -218,12 +1522,11 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
       try {
         await store.write(TABLES.delegations, key, record)
       } catch (error) {
-        if (store.isUnknownOutcome(error)) return verificationReceipt(record, 'the acceptance write outcome is unknown', args.runInBackground === false)
+        if (store.isUnknownOutcome(error)) return { kind: 'receipt', receipt: verificationReceipt(record, 'the acceptance write outcome is unknown', foreground) }
         throw new LiteError('STORAGE_WRITE_FAILED', `Could not write the delegation to Lite storage before starting it (${describeError(error)}). Nothing was started; fix storage and try again.`, { cause: error })
       }
 
-      // Phase 2: commit acceptance. Only after this write succeeds may the
-      // host be asked to create anything.
+      // Phase 2: commit acceptance.
       const acceptedAt = now()
       let accepted = applyTransition(record, {
         to: STATUS.ACCEPTED,
@@ -236,11 +1539,10 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
       try {
         await store.write(TABLES.delegations, key, accepted)
       } catch (error) {
-        return verificationReceipt(record, `the acceptance commit was not confirmed: ${describeError(error)}`, args.runInBackground === false)
+        return { kind: 'receipt', receipt: verificationReceipt(record, `the acceptance commit was not confirmed: ${describeError(error)}`, foreground) }
       }
 
-      // Tree counter is a hint that prevents id reuse after cleanup; ids stay
-      // derivable from stored records, so a failed hint does not block dispatch.
+      // Tree counter is a hint that prevents id reuse after cleanup.
       try {
         const nextTree = tree === undefined || tree === null ? createTreeRecord(treeId, now()) : structuredClone(tree)
         nextTree.nextDelegationNumber = Math.max(nextTree.nextDelegationNumber ?? 0, number)
@@ -250,160 +1552,212 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
         log('warn', `subagent-lite: could not update the tree counter for ${treeId}`, error)
       }
 
-      const executionId = executionIdFor(delegationId, 1)
-      const preStart = { ...accepted, execution: { ...accepted.execution, id: executionId, attempt: 1 } }
-      const foreground = accepted.request.runInBackground === false
-      const waiterToken = tokenOf(treeId, delegationId, executionId)
-      if (foreground) createWaiter(waiterToken)
-      const rejectStart = async (details) => {
-        if (foreground) dropWaiter(waiterToken)
-        const receipt = await recordRejection(details)
-        return foreground ? { ...receipt, background: false } : receipt
-      }
-
-      // Re-read the latest role and host authorization at the actual start
-      // boundary, before the start attempt is recorded and before the host
-      // creates anything. A deleted, invalidated or untrusted role rejects.
-      let latest
-      let startFacts
-      try {
-        startFacts = await host.roleFacts(caller, projectRoot, signal)
-        const reread = await roles.get(args.role, { caller, projectRoot, signal, knownTools: startFacts.knownTools, knownSkills: startFacts.knownSkills })
-        latest = reread.role
-      } catch (error) {
-        return await rejectStart({ key, delegationId, starting: preStart, code: 'ROLE_LOOKUP_FAILED', message: `The role could not be re-read at start: ${describeError(error)}` })
-      }
-      if (latest === undefined || latest.available === false) {
-        return await rejectStart({ key, delegationId, starting: preStart, code: 'ROLE_UNAVAILABLE', message: `Role ${JSON.stringify(args.role)} is no longer available at start (deleted, invalid, or trust withdrawn). Nothing was started; the system does not fall back to a wider role.` })
-      }
-      // Effective permission is the intersection of what was accepted and the
-      // latest definition; a change between acceptance and start never widens
-      // the grant, and the latest body/model still has to pass host checks.
-      const grant = {
-        tools: intersectPermission(role.scope.tools, latest.scope.tools),
-        skills: intersectPermission(role.scope.skills, latest.scope.skills),
-        maxSteps: minimumStepBudget(role.max_steps, latest.max_steps),
-        preloadSkills: latest.preload_skills.filter(name => role.preload_skills.includes(name)),
-      }
-      const preload = []
-      for (const name of grant.preloadSkills) {
-        let skill
+      // Dependency wait: no capacity, no ready-queue entry, no task owner.
+      if (task !== null && task.ready !== true) {
+        const waitAt = now()
+        const transitioned = applyTransition(accepted, {
+          to: STATUS.WAITING_DEPENDENCY,
+          at: waitAt,
+          reason: 'dependency-wait',
+          callerScope: 'lead',
+          evidence: { kind: 'dependency-wait', ref: task.id },
+        }).record
+        const waiting = {
+          ...transitioned,
+          waitReason: startWait('dependency', waitAt, { detail: `task ${task.id} is blocked by incomplete dependencies` }),
+          task: { ...transitioned.task, ...taskSnapshotOf(task, waitAt) },
+          delivery: { state: 'pending-delivery', messageId: null, updatedAt: waitAt },
+          updatedAt: waitAt,
+        }
         try {
-          skill = await host.readSkill(name, caller, signal, projectRoot)
+          await persistRecord(key, waiting)
         } catch (error) {
-          return await rejectStart({ key, delegationId, starting: preStart, code: 'ROLE_SKILL_UNAVAILABLE', message: `Preload skill ${JSON.stringify(name)} could not be read at start: ${describeError(error)}` })
+          if (store.isUnknownOutcome(error)) return { kind: 'receipt', receipt: verificationReceipt(accepted, `the dependency wait could not be recorded: ${describeError(error)}`, foreground) }
+          throw new LiteError('STORAGE_WRITE_FAILED', `Could not record the dependency wait for ${delegationId} (${describeError(error)}).`, { cause: error })
         }
-        if (skill === undefined) {
-          return await rejectStart({ key, delegationId, starting: preStart, code: 'ROLE_SKILL_UNAVAILABLE', message: `Preload skill ${JSON.stringify(name)} is not available at start. Nothing was started.` })
+        ensureReminder(waiting, settings)
+        if (foreground) {
+          const converted = await convertForeground(waiting, key, 'waiting-dependency')
+          return { kind: 'receipt', receipt: queuedReceipt(converted, { converted: true, queueReason: 'waiting-dependency' }) }
         }
-        preload.push({ name, content: skill.content })
-      }
-      try {
-        modelPlan = await host.resolveModel({ caller, role: latest, model: args.model, thinking: args.thinking, signal })
-      } catch (error) {
-        return await rejectStart({ key, delegationId, starting: preStart, code: errorCodeOf(error) ?? 'MODEL_UNAVAILABLE', message: `The model selection is no longer valid at start: ${describeError(error)}` })
-      }
-      const modelCapability = host.checkStart({ provider, inheritContext: args.inheritContext, needsAgentOptions: modelPlan.agentOptions !== undefined })
-      if (modelCapability !== null && modelCapability.ok === false) {
-        return await rejectStart({ key, delegationId, starting: preStart, code: modelCapability.code ?? 'CAPABILITY_UNAVAILABLE', message: modelCapability.message ?? 'This host cannot apply the requested model or thinking override.' })
+        return { kind: 'receipt', receipt: queuedReceipt(waiting, { queueReason: 'waiting-dependency' }) }
       }
 
-      // Phase 3: record the start attempt before the external creation. A
-      // restored record in `starting` can always be reconciled with the host.
-      const startingAt = now()
-      const starting = applyTransition(accepted, {
-        to: STATUS.STARTING,
-        at: startingAt,
-        reason: 'dispatch-starting',
+      if (task !== null) accepted.task = { ...accepted.task, ...taskSnapshotOf(task, now()) }
+
+      const executionId = executionIdFor(delegationId, 1)
+      const waiterToken = tokenOf(treeId, delegationId, executionId)
+      const waiter = foreground ? createWaiter(waiterToken, signal) : null
+
+      const queue = readyQueueOf(tree)
+      if (queue.length === 0) {
+        // Nothing ahead in this tree's ready FIFO: attempt the start now and
+        // let the host's admission result decide between running and queued.
+        const taskCheck = await checkTaskForDispatch(caller, accepted)
+        if (taskCheck.ok !== true) {
+          if (foreground) dropWaiter(waiterToken)
+          const failure = await failFromRevalidation(accepted, taskCheck.freeze, key, { foreground })
+          return { kind: 'receipt', receipt: failure.receipt }
+        }
+        let plan
+        try {
+          plan = await resolveNewPlan(caller, accepted, signal)
+        } catch (error) {
+          if (foreground) dropWaiter(waiterToken)
+          const receipt = await recordRejection({
+            key,
+            delegationId,
+            starting: accepted,
+            code: errorCodeOf(error) ?? 'ROLE_UNAVAILABLE',
+            message: describeError(error),
+            foreground,
+          })
+          return { kind: 'receipt', receipt }
+        }
+        const result = await startNewAttempt({ caller, record: accepted, key, plan, direct: true, foreground })
+        if (result.kind === 'started') {
+          if (foreground) return { kind: 'await', waiter, delegationId, treeId }
+          return { kind: 'receipt', receipt: receiptFromRecord(result.record) }
+        }
+        if (result.kind === 'capacity') {
+          if (foreground) {
+            dropWaiter(waiterToken)
+            const converted = await convertForeground(result.record, key, 'waiting-capacity')
+            return { kind: 'receipt', receipt: queuedReceipt(converted, { converted: true, queueReason: 'waiting-capacity' }) }
+          }
+          return { kind: 'receipt', receipt: receiptFromRecord(result.record) }
+        }
+        if (result.kind === 'failed') {
+          if (foreground) dropWaiter(waiterToken)
+          return { kind: 'receipt', receipt: result.receipt }
+        }
+        if (result.kind === 'verification') {
+          if (foreground) dropWaiter(waiterToken)
+          return { kind: 'receipt', receipt: result.receipt }
+        }
+        if (foreground) dropWaiter(waiterToken)
+        return { kind: 'receipt', receipt: queuedReceipt(result.record ?? accepted, { queueReason: 'waiting-capacity' }) }
+      }
+
+      // Older ready requests exist in this tree: join the FIFO behind them.
+      const queueAt = now()
+      const transitioned = applyTransition(accepted, {
+        to: STATUS.WAITING_CAPACITY,
+        at: queueAt,
+        reason: 'ready-queued',
         callerScope: 'lite',
-        evidence: { kind: 'start-attempt', ref: executionId },
+        evidence: { kind: 'ready-queued', ref: delegationId },
       }).record
-      starting.execution = { ...starting.execution, id: executionId, attempt: 1 }
-      starting.role = {
-        name: latest.name,
-        source: latest.source,
-        description: latest.description ?? null,
-        trust: { state: latest.trust?.state ?? latest.trust ?? 'builtin', ref: latest.trust?.ref ?? null },
-        projectRoot,
-        ...(latest.scope === undefined || latest.scope === null ? {} : { scope: latest.scope }),
-        ...(latest.fingerprint === undefined || latest.fingerprint === null ? {} : { fingerprint: latest.fingerprint }),
-        ...(latest.bodyDigest === undefined || latest.bodyDigest === null ? {} : { bodyDigest: latest.bodyDigest }),
+      const queued = {
+        ...transitioned,
+        waitReason: startWait('capacity', queueAt, { readyAt: queueAt }),
+        delivery: { state: 'pending-delivery', messageId: null, updatedAt: queueAt },
+        updatedAt: queueAt,
       }
       try {
-        await store.write(TABLES.delegations, key, starting)
+        await persistRecord(key, queued)
       } catch (error) {
         if (foreground) dropWaiter(waiterToken)
-        return verificationReceipt(accepted, `the start attempt could not be recorded: ${describeError(error)}`, foreground)
+        if (store.isUnknownOutcome(error)) return { kind: 'receipt', receipt: verificationReceipt(accepted, `the ready queue entry could not be recorded: ${describeError(error)}`, foreground) }
+        throw new LiteError('STORAGE_WRITE_FAILED', `Could not record the ready queue entry for ${delegationId} (${describeError(error)}).`, { cause: error })
       }
-
-      let activation
-      try {
-        activation = await host.startActivation(caller, {
-          provider,
-          label: `subagent-lite ${delegationId}`,
-          name: args.name ?? undefined,
-          prompt: [{ type: 'text', text: buildPromptText(latest, args.task) }],
-          inheritContext: args.inheritContext,
-          delivery: 'caller',
-          signal,
-          role: latest,
-          grant,
-          acceptedScope: role.scope,
-          acceptedFingerprint: role.fingerprint,
-          projectId: projectRoot,
-          agentOptions: modelPlan.agentOptions,
-          preload,
-          knownSkills: startFacts.knownSkills,
-        })
-      } catch (error) {
-        if (foreground) dropWaiter(waiterToken)
-        const receipt = await recordStartFailure({ key, delegationId, starting, error })
-        return foreground ? { ...receipt, background: false } : receipt
-      }
-
-      const runningAt = now()
-      let running = applyTransition(starting, {
-        to: STATUS.RUNNING,
-        at: runningAt,
-        reason: 'activation-accepted',
-        callerScope: 'lite',
-        evidence: { kind: 'activation-accepted', ref: activation.childId },
-      }).record
-      running.member = { name: activation.name }
-      running.childSessionId = activation.childId
-      const nativeStart = claimNativeStart(activation.childId)
-      running.execution = { ...running.execution, nativeRunId: nativeStart?.runId ?? null, startedAt: runningAt }
-      running.delivery = {
-        state: 'received',
-        messageId: activation.messageId ?? null,
-        updatedAt: runningAt,
-      }
-      // The prompt text is no longer needed once the host accepted it.
-      running.task.text = null
-      try {
-        await store.write(TABLES.delegations, key, running)
-      } catch (error) {
-        // The child is real and the activation result is still watched; keep
-        // the in-memory record as the settlement fallback.
-        log('warn', `subagent-lite: the subagent started but its running state could not be recorded for ${delegationId}`, error)
-      }
-      watchActivation({ treeId, key, delegationId, executionId, fallback: running, activation, caller })
-      if (!foreground) return receiptFromRecord(running)
-      return { foregroundWaiter: waiters.get(waiterToken) }
+      await addQueueEntry(treeId, { delegationId, kind: 'new', readyAt: queueAt, at: queueAt })
+      ensureReminder(queued, settings)
+      const pumpContext = { direct: { delegationId, foreground } }
+      await pumpLocked(treeId, pumpContext)
+      const current = (await store.read(TABLES.delegations, key)) ?? queued
+      return settleDirectOutcome({ current, foreground, key, treeId, waiterToken, waiter, pumpContext })
     })
-    if (dispatched !== undefined && dispatched !== null && dispatched.foregroundWaiter !== undefined) {
-      const settled = await dispatched.foregroundWaiter.promise
+    if (outcome.kind === 'await') {
+      const settled = await outcome.waiter.promise
+      if (settled !== null && typeof settled === 'object' && settled.aborted === true) {
+        const current = await store.read(TABLES.delegations, delegationKey(outcome.treeId, outcome.delegationId)) ?? null
+        return current === null
+          ? { delegation_id: outcome.delegationId, status: 'starting', background: true, next_actor: 'lite', message: 'The foreground wait was interrupted; the delegation continues and its result will be delivered once as a background notification.' }
+          : foregroundAbortedReceipt(current)
+      }
       return foregroundReceipt(settled)
     }
-    return dispatched
+    return outcome.receipt
   }
 
-  function minimumStepBudget(a, b) {
-    const values = [a, b].filter(value => Number.isInteger(value))
-    return values.length === 0 ? null : Math.min(...values)
+  async function settleDirectOutcome({ current, foreground, key, treeId, waiterToken, waiter, pumpContext }) {
+    const directOutcome = pumpContext?.directOutcome
+    if (directOutcome?.kind === 'failed') {
+      if (foreground) dropWaiter(waiterToken)
+      return { kind: 'receipt', receipt: directOutcome.receipt }
+    }
+    if (directOutcome?.kind === 'verification') {
+      if (foreground) dropWaiter(waiterToken)
+      return { kind: 'receipt', receipt: directOutcome.receipt }
+    }
+    if (current.status === STATUS.STARTING || current.status === STATUS.RUNNING) {
+      if (foreground) return { kind: 'await', waiter, delegationId: current.delegationId, treeId: current.treeId }
+      return { kind: 'receipt', receipt: receiptFromRecord(current) }
+    }
+    if (current.status === STATUS.FAILED) {
+      if (foreground) dropWaiter(waiterToken)
+      return { kind: 'receipt', receipt: failureReceiptFromRecord(current, { background: !foreground }) }
+    }
+    if (current.status === STATUS.WAITING_DEPENDENCY) {
+      if (foreground) {
+        dropWaiter(waiterToken)
+        const converted = await convertForeground(current, key, 'waiting-dependency')
+        return { kind: 'receipt', receipt: queuedReceipt(converted, { converted: true, queueReason: 'waiting-dependency' }) }
+      }
+      return { kind: 'receipt', receipt: queuedReceipt(current, { queueReason: 'waiting-dependency' }) }
+    }
+    if (current.status === STATUS.WAITING_CAPACITY) {
+      if (foreground) {
+        dropWaiter(waiterToken)
+        const converted = await convertForeground(current, key, 'waiting-capacity')
+        return { kind: 'receipt', receipt: queuedReceipt(converted, { converted: true, queueReason: 'waiting-capacity' }) }
+      }
+      return { kind: 'receipt', receipt: queuedReceipt(current, { queueReason: 'waiting-capacity' }) }
+    }
+    if (current.status === STATUS.FROZEN) {
+      if (foreground) {
+        dropWaiter(waiterToken)
+        const converted = await convertForeground(current, key, 'frozen')
+        return { kind: 'receipt', receipt: queuedReceipt(converted, { converted: true, queueReason: 'frozen' }) }
+      }
+      return { kind: 'receipt', receipt: queuedReceipt(current, { queueReason: 'frozen' }) }
+    }
+    if (foreground) dropWaiter(waiterToken)
+    return { kind: 'receipt', receipt: receiptFromRecord(current) }
   }
 
-  async function recordRejection({ key, delegationId, starting, code, message }) {
+  async function convertForeground(record, key, reason) {
+    const at = now()
+    const next = structuredClone(record)
+    next.request = {
+      ...next.request,
+      runInBackground: true,
+      foregroundConverted: { at, reason },
+    }
+    next.evidence = [
+      ...next.evidence,
+      {
+        id: `e-${next.evidence.length + 1}`,
+        kind: 'foreground-converted',
+        at,
+        reason: `foreground-converted-${reason}`,
+        callerScope: 'lite',
+        ref: reason,
+      },
+    ]
+    next.updatedAt = at
+    try {
+      await persistRecord(key, next)
+    } catch (error) {
+      log('warn', `subagent-lite: could not record the foreground conversion of ${record.delegationId}`, error)
+    }
+    return next
+  }
+
+  // ---- failure recording --------------------------------------------------
+
+  async function recordRejection({ key, delegationId, starting, code, message, foreground = false }) {
     const failedAt = now()
     const diagnostic = sanitizeText(message, LIMITS.RESULT_DIAGNOSTIC_MAX)
     const transitioned = applyTransition(starting, {
@@ -415,6 +1769,12 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
     })
     const failed = transitioned.record
     failed.execution = { ...failed.execution, endedAt: failedAt }
+    failed.waitReason = null
+    failed.frozen = null
+    failed.delivery = { state: 'failed', messageId: null, updatedAt: failedAt }
+    failed.resumeQueue = []
+    failed.resumeBaseStatus = null
+    failed.resumeBaseDelivery = null
     failed.result = {
       ...failed.result,
       version: failed.result.version + 1,
@@ -427,7 +1787,7 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
       notifiedAt: null,
       evidenceId: transitioned.evidenceId,
     }
-    failed.task.text = null
+    failed.task = { ...failed.task, text: null }
     try {
       await store.write(TABLES.delegations, key, failed)
     } catch (writeError) {
@@ -438,7 +1798,7 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
       status: STATUS.FAILED,
       role: failed.role.name,
       lifetime: failed.lifetime,
-      background: true,
+      background: !foreground,
       next_actor: nextActorOf(STATUS.FAILED),
       error_code: code,
       error: diagnostic,
@@ -446,7 +1806,7 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
     }
   }
 
-  async function recordStartFailure({ key, delegationId, starting, error }) {
+  async function recordStartFailure({ key, delegationId, starting, error, notify = false, foreground = false, caller, treeId }) {
     const failedAt = now()
     const diagnostic = sanitizeText(describeError(error), LIMITS.RESULT_DIAGNOSTIC_MAX)
     const transitioned = applyTransition(starting, {
@@ -458,6 +1818,8 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
     })
     const failed = transitioned.record
     failed.execution = { ...failed.execution, endedAt: failedAt }
+    failed.waitReason = null
+    failed.frozen = null
     failed.delivery = { state: 'failed', messageId: null, updatedAt: failedAt }
     failed.result = {
       ...failed.result,
@@ -467,31 +1829,139 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
       summary: null,
       diagnostic,
       returnedAt: failedAt,
-      notification: 'none',
+      notification: notify ? 'pending-delivery' : 'none',
       notifiedAt: null,
       evidenceId: transitioned.evidenceId,
     }
-    failed.task.text = null
+    failed.task = { ...failed.task, text: null }
     try {
       await store.write(TABLES.delegations, key, failed)
     } catch (writeError) {
       log('warn', `subagent-lite: could not record the start failure for ${delegationId}`, writeError)
     }
     const code = errorCodeOf(error) ?? 'START_FAILED'
+    let delivered = failed
+    if (notify && caller !== undefined) {
+      delivered = await deliverNotification(failed, key, caller)
+    }
     return {
-      delegation_id: delegationId,
-      status: STATUS.FAILED,
-      role: failed.role.name,
-      lifetime: failed.lifetime,
-      background: true,
-      next_actor: nextActorOf(STATUS.FAILED),
-      error_code: code,
-      error: diagnostic,
-      message: `Delegation ${delegationId} failed to start (${code}); nothing is running. ${diagnostic} Fix the host cause and submit a new delegation.`,
+      record: delivered,
+      receipt: {
+        delegation_id: delegationId,
+        status: STATUS.FAILED,
+        role: failed.role.name,
+        lifetime: failed.lifetime,
+        background: !foreground,
+        next_actor: nextActorOf(STATUS.FAILED),
+        error_code: code,
+        error: diagnostic,
+        message: `Delegation ${delegationId} failed to start (${code}); nothing is running. ${diagnostic} Fix the host cause and submit a new delegation.`,
+      },
+    }
+  }
+
+  async function recordResumeFailure({ record, starting, key, error, notify = false, caller, foreground = false }) {
+    const failedAt = now()
+    const failed = applyTransition(starting, {
+      to: STATUS.FAILED,
+      at: failedAt,
+      reason: 'resume-failed',
+      callerScope: 'lead',
+      evidence: { kind: 'resume-failed', ref: errorCodeOf(error) },
+    }).record
+    failed.execution = { ...failed.execution, endedAt: failedAt }
+    failed.waitReason = null
+    failed.frozen = null
+    failed.delivery = { state: 'failed', messageId: null, updatedAt: failedAt }
+    failed.resumeQueue = []
+    failed.resumeBaseStatus = null
+    failed.resumeBaseDelivery = null
+    const diagnostic = sanitizeText(describeError(error), LIMITS.RESULT_DIAGNOSTIC_MAX)
+    failed.result = {
+      ...failed.result,
+      version: failed.result.version + 1,
+      outcome: 'failure',
+      stopReason: 'resume-failed',
+      summary: null,
+      diagnostic,
+      returnedAt: failedAt,
+      notification: notify ? 'pending-delivery' : 'none',
+      notifiedAt: null,
+      evidenceId: failed.evidence.at(-1)?.id ?? null,
+    }
+    failed.task = { ...failed.task, text: null }
+    try {
+      await store.write(TABLES.delegations, key, failed)
+    } catch {
+      // Storage unavailable; the start was not confirmed.
+    }
+    let delivered = failed
+    if (notify && caller !== undefined) {
+      delivered = await deliverNotification(failed, key, caller)
+    }
+    return {
+      record: delivered,
+      receipt: {
+        action: 'resume',
+        state: 'failed',
+        delegation_id: record.delegationId,
+        status: STATUS.FAILED,
+        outcome: 'failure',
+        result_version: failed.result.version,
+        stop_reason: 'resume-failed',
+        diagnostic,
+        background: !foreground,
+        next_actor: 'lead',
+        role: record.role.name,
+        lifetime: record.lifetime,
+        message: `Delegation ${record.delegationId} could not be resumed (${errorCodeOf(error) ?? 'RESUME_FAILED'}): ${diagnostic}`,
+      },
     }
   }
 
   // ---- Background result settlement --------------------------------------
+
+  function notificationToken(record) {
+    return `${record.treeId}|${record.delegationId}|${record.execution.id}|${record.result.version}`
+  }
+
+  async function deliverNotification(record, key, caller) {
+    if (record.result.notification !== 'pending-delivery') return record
+    if (caller === undefined || caller === null) return record
+    const token = notificationToken(record)
+    if (notified.has(token)) return record
+    notified.add(token)
+    let text
+    try {
+      text = buildNotification(record)
+      await host.notifyLead(caller, text)
+    } catch (error) {
+      log('warn', `subagent-lite: could not deliver the result notification for ${record.delegationId}`, error)
+      const failed = {
+        ...record,
+        result: { ...record.result, notification: 'failed', notifiedAt: now() },
+        updatedAt: now(),
+      }
+      try {
+        await store.write(TABLES.delegations, key, failed)
+      } catch {
+        // The delivery outcome stays whatever was persisted; no automatic retry.
+      }
+      return failed
+    }
+    const delivered = {
+      ...record,
+      result: { ...record.result, notification: 'received', notifiedAt: now() },
+      updatedAt: now(),
+    }
+    try {
+      await store.write(TABLES.delegations, key, delivered)
+    } catch (error) {
+      // The Lead already has the notice; never deliver it twice.
+      log('warn', `subagent-lite: result notification for ${record.delegationId} was delivered but not acknowledged in storage`, error)
+    }
+    return delivered
+  }
 
   function watchActivation({ treeId, key, delegationId, executionId, fallback, activation, caller }) {
     let settled = false
@@ -510,7 +1980,7 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
         .then((record) => {
           watched.delete(token)
           if (record !== null && record !== undefined) resolveWaiter(token, record)
-          scheduleResumeDrain(treeId, key, delegationId)
+          schedulePump(treeId)
         })
         .catch(error => log('error', `subagent-lite: settlement of ${delegationId} failed`, error))
     }
@@ -522,20 +1992,12 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
 
   function pickBase(stored, fallback) {
     if (stored === undefined || stored === null) return fallback
-    // A record whose current execution is already a different (newer) one is
-    // authoritative over this execution's fallback. Only a stale `starting`
-    // record for the *same* execution is older than the in-memory running
-    // record (the running write may have failed after creation).
     if (stored.execution.id !== null && stored.execution.id !== undefined
       && fallback !== undefined && fallback !== null
       && stored.execution.id !== fallback.execution.id) {
       return stored
     }
-    if (stored.result.version > 0) {
-      // A newer execution in progress is always the newer record, even when
-      // its result version is still the previous one.
-      return stored
-    }
+    if (stored.result.version > 0) return stored
     if (stored.status === STATUS.RUNNING
       || stored.status === STATUS.STOPPING
       || stored.status === STATUS.WAITING_LEAD
@@ -545,8 +2007,6 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
       || stored.status === STATUS.NEEDS_VERIFICATION) {
       return stored
     }
-    // `starting`/`accepted` in storage is older than the running record held
-    // by this process (the running write may have failed after creation).
     return fallback
   }
 
@@ -558,7 +2018,6 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
       log('warn', `subagent-lite: could not re-read ${delegationId} before recording its result`, error)
     }
     const base = pickBase(stored, fallback)
-    // A signal from an older execution must never change a newer execution.
     if (executionId !== undefined && executionId !== null && base.execution.id !== executionId) return null
     const handoffForThisExecution = base.handoff !== null
       && base.handoff !== undefined
@@ -566,8 +2025,6 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
     if (base.status === STATUS.WAITING_LEAD && handoffForThisExecution) {
       return finishHandoffExecution({ key, base, outcome })
     }
-    // A final result is delivered at most once; a duplicate settlement of the
-    // same activation must not notify again.
     if (base.result.version > 0
       && (base.status === STATUS.PENDING_ACCEPTANCE || base.status === STATUS.FAILED
         || base.status === STATUS.ACCEPTED_RESULT || base.status === STATUS.CLOSED
@@ -579,8 +2036,9 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
     let summary
     let diagnostic
     let succeeded
-    const endInfo = nativeEnds.get(tokenOf(base.treeId, base.delegationId, base.execution.id))
-    nativeEnds.delete(tokenOf(base.treeId, base.delegationId, base.execution.id))
+    const endToken = tokenOf(base.treeId, base.delegationId, base.execution.id)
+    const endInfo = nativeEnds.get(endToken)
+    nativeEnds.delete(endToken)
     if (outcome.ok) {
       const result = outcome.result ?? {}
       stopReason = typeof result.stopReason === 'string' && result.stopReason !== '' ? result.stopReason : 'error'
@@ -599,14 +2057,11 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
       succeeded = false
     }
     if (outcome.ok && endInfo !== undefined && stopReason === 'completed') {
-      // Prefer the end evidence's last assistant text when the activation
-      // result carries none (e.g. a cold resume settled by native events).
       if (summary === '') summary = sanitizeText(textFromContentBlocks(endInfo.lastAssistantMessage), LIMITS.RESULT_SUMMARY_MAX)
     }
 
-    const token = `${base.treeId}/${base.delegationId}/${base.execution.id}/${base.result.version + 1}`
     const settledAt = now()
-    const foreground = waiters.has(tokenOf(base.treeId, base.delegationId, base.execution.id))
+    const foreground = waiters.has(endToken)
     const transitioned = applyTransition(base, {
       to: succeeded ? STATUS.PENDING_ACCEPTANCE : STATUS.FAILED,
       at: settledAt,
@@ -635,6 +2090,8 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
       ],
     }
     next.stop = null
+    next.waitReason = null
+    next.frozen = null
     next.result = {
       ...next.result,
       version: next.result.version + 1,
@@ -648,12 +2105,10 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
       evidenceId: transitioned.evidenceId,
     }
     next.retention = { ...next.retention, resultReturnedAt: settledAt }
-    next.task.text = null
+    next.task = { ...next.task, text: null }
     try {
       await store.write(TABLES.delegations, key, next)
     } catch (error) {
-      // Never notify from an unpersisted result: the Lead could act on a fact
-      // the next restart cannot see. Mark the write outcome as unknown.
       log('error', `subagent-lite: could not persist the result for ${delegationId}; no notification was sent`, error)
       const blocked = applyTransition(base, {
         to: STATUS.NEEDS_VERIFICATION,
@@ -671,45 +2126,9 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
     }
 
     if (foreground) return next
-    if (notified.has(token)) return next
-    notified.add(token)
-    const text = buildNotification(next)
-    try {
-      await host.notifyLead(caller, text)
-    } catch (error) {
-      log('warn', `subagent-lite: could not deliver the result notification for ${delegationId}`, error)
-      const failed = {
-        ...next,
-        result: { ...next.result, notification: 'failed', notifiedAt: now() },
-        updatedAt: now(),
-      }
-      try {
-        await store.write(TABLES.delegations, key, failed)
-      } catch {
-        // The delivery outcome stays whatever was persisted; no automatic retry.
-      }
-      return next
-    }
-    const delivered = {
-      ...next,
-      result: { ...next.result, notification: 'received', notifiedAt: now() },
-      updatedAt: now(),
-    }
-    try {
-      await store.write(TABLES.delegations, key, delivered)
-    } catch (error) {
-      // The Lead already has the notice; never deliver it twice because the
-      // acknowledgement write failed.
-      log('warn', `subagent-lite: result notification for ${delegationId} was delivered but not acknowledged in storage`, error)
-    }
-    return delivered
+    return deliverNotification(next, key, caller)
   }
 
-  /**
-   * The host confirmed that an execution ended after the subagent handed
-   * control back. The handoff is not a result: keep `waiting-lead`, record the
-   * ended execution in history, do not version a result or notify again.
-   */
   async function finishHandoffExecution({ key, base, outcome }) {
     if (base.execution.endedAt !== null && base.execution.endedAt !== undefined) return base
     if (base.handoff?.endedAt !== undefined && base.handoff.endedAt !== null) return base
@@ -786,8 +2205,6 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
     return closeDelegation(input, caller)
   }
 
-  // ---- T03 lifecycle actions ---------------------------------------------
-
   async function loadRecord(treeId, delegationId, action) {
     if (delegationId === undefined || delegationId === null || delegationId === '') {
       throw new LiteError('INVALID_ARGUMENT', `${action} requires delegation_id, for example {"action":"${action}","delegation_id":"d-1"}.`)
@@ -807,13 +2224,8 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
     return record
   }
 
-  /**
-   * A subagent may hand back only its own current work: the child session of
-   * its live agent must be the delegation's child session, and the delegation
-   * must have a live execution. It records the pending question, ends the
-   * execution (host fact), moves to `waiting-lead` and releases the slot only
-   * after the host confirms the end.
-   */
+  // ---- T03/T04 lifecycle actions -----------------------------------------
+
   async function handoff(input, caller, exec) {
     if (caller === undefined || caller === null) {
       throw new LiteError('CALLER_REQUIRED', 'AgentControl handoff requires a calling agent (exec.agent was undefined).')
@@ -879,20 +2291,14 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
         notifiedAt: null,
         answeredAt: null,
       }
-      next.waitReason = { kind: 'lead-decision' }
+      next.waitReason = { kind: 'lead-decision', since: at }
       next.updatedAt = at
       try {
         await store.write(TABLES.delegations, key, next)
       } catch (error) {
         throw new LiteError('STORAGE_WRITE_FAILED', `Could not record the handoff before ending the execution (${describeError(error)}). The execution was not ended; try again.`, { cause: error })
       }
-      // End this turn through the host fact (`concludesTurn`). The host
-      // releases the slot only when the activation actually settles; capacity
-      // is never released from the tool receipt.
       exec.concludeTurn()
-      // A live foreground wait receives the question as its tool return; every
-      // other execution (background, or a resumed one with no waiting Agent
-      // call) notifies the Lead exactly once.
       const waitingForeground = waiters.has(tokenOf(treeId, record.delegationId, executionId))
       if (!waitingForeground) {
         const noticeToken = `handoff|${treeId}|${record.delegationId}|${executionId}`
@@ -917,8 +2323,6 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
           }
         }
       } else {
-        // A foreground Agent call is waiting on this execution: it receives the
-        // handoff receipt/question as its single terminal delivery.
         resolveWaiter(tokenOf(treeId, record.delegationId, executionId), next)
       }
       return handoffReceipt(next)
@@ -937,9 +2341,8 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
   }
 
   /**
-   * Lead-only explicit continuation of the same delegation and child session.
-   * Revalidates role/trust/model through the T02 seam, records a NEW execution
-   * id, serializes per delegation, and keeps the delegation id.
+   * Lead-only explicit continuation of the same delegation and child session,
+   * and the Lead's explicit confirmation for a frozen delegation.
    */
   async function resume(input, caller) {
     assertLead(caller, 'resume delegations')
@@ -947,35 +2350,294 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
     callersByTree.set(treeId, caller)
     return withTreeLock(treeId, async () => {
       const record = await loadRecord(treeId, input.delegationId, 'resume')
-      assertResumable(record)
       const key = delegationKey(treeId, record.delegationId)
       const message = typeof input.message === 'string'
         ? input.message.trim()
         : (typeof input.question === 'string' ? input.question.trim() : '')
+      if (record.status === STATUS.FROZEN) {
+        return confirmFrozen({ caller, record, key, treeId, message })
+      }
+      if (record.status === STATUS.WAITING_DEPENDENCY && record.childSessionId !== null && record.childSessionId !== undefined) {
+        // A queued resume that is waiting for its bound task dependencies: a
+        // further Lead message stays queued behind it without using capacity.
+        return appendResumeMessage(record, key, message)
+      }
+      assertResumable(record)
       if (isExecutionActive(record)) {
-        // A busy member never runs two executions at once: serialize the
-        // request behind the current execution (drained on its end evidence).
-        return enqueueResume(record, key, message, 'execution-active')
+        return enqueueResumeBehindExecution(record, key, message)
       }
       if ((record.resumeQueue ?? []).length > 0) {
-        // A queued resume already exists (e.g. waiting for capacity): append
-        // this request and let the drain start them in order.
-        const receipt = await enqueueResume(record, key, message, 'queue')
-        scheduleResumeDrain(treeId, key, record.delegationId)
-        return receipt
+        const receipt = await enqueueResumeRequest(record, key, message, { reason: record.status === STATUS.WAITING_CAPACITY ? 'capacity' : 'queue' })
+        const requestId = receipt.requestId
+        delete receipt.requestId
+        await pumpLocked(treeId, {})
+        return resumeReceiptAfterPump(treeId, record.delegationId, requestId, receipt)
       }
+      // Direct request: revalidate before queueing/starting so a stale or
+      // unauthorized continuation fails with the actionable Lite error.
       const plan = await planContinuation({ caller, record, signal: undefined })
-      const capability = host.capacity?.(caller)
-      if (capability !== undefined && capability !== null && capability.running >= capability.limit) {
-        // T04 owns the per-tree FIFO; this build keeps an explicit, structured
-        // seam instead of failing blindly or running over capacity.
-        return enqueueResume(record, key, message, 'capacity', plan.role.name)
+      const taskCheck = await checkTaskForDispatch(caller, record)
+      if (taskCheck.ok !== true) {
+        throw new LiteError(taskCheck.freeze.code ?? 'TASK_CHANGED', `Delegation ${record.delegationId} cannot be resumed because its bound team task or Teams board changed: ${taskCheck.freeze.detail ?? taskCheck.freeze.reason}. Nothing was started; resubmit or cancel the delegation.`)
       }
-      const attempt = (record.execution.attempt ?? 0) + 1
-      const executionId = executionIdFor(record.delegationId, attempt)
-      const outcome = await startResume({ record, key, message, plan, executionId, attempt, caller })
-      return outcome.receipt
+      const tree = (await readTree(treeId)) ?? createTreeRecord(treeId, now())
+      if (readyQueueOf(tree).length > 0) {
+        const receipt = await enqueueResumeRequest(record, key, message, { reason: 'capacity' })
+        const requestId = receipt.requestId
+        delete receipt.requestId
+        const pumpContext = { direct: { delegationId: record.delegationId, foreground: false } }
+        await pumpLocked(treeId, pumpContext)
+        const current = (await store.read(TABLES.delegations, key)) ?? record
+        if (pumpContext.directOutcome?.kind === 'failed' || pumpContext.directOutcome?.kind === 'verification') return pumpContext.directOutcome.receipt
+        if (pumpContext.directOutcome?.kind === 'started') return resumeRunningReceipt(current, current.execution.id)
+        if (current.status === STATUS.FROZEN) return resumeStateReceipt(current, true)
+        if (current.status === STATUS.RUNNING || current.status === STATUS.STARTING) return resumeRunningReceipt(current, current.execution.id)
+        return resumeReceiptAfterPump(treeId, record.delegationId, requestId, receipt)
+      }
+      const requestId = `q-${(record.resumeQueue?.length ?? 0) + 1}`
+      const result = await startResumeAttempt({
+        caller,
+        record,
+        key,
+        plan,
+        message,
+        requestId,
+        queued: false,
+        direct: true,
+        notifyOnFailure: false,
+      })
+      if (result.kind === 'started') return result.receipt
+      if (result.kind === 'capacity') {
+        ensureReminder(result.record, await readSettings())
+        return resumeQueuedReceipt(result.record)
+      }
+      if (result.kind === 'verification') return result.receipt
+      if (result.kind === 'deferred') return resumeQueuedReceipt({ ...record, status: STATUS.WAITING_CAPACITY, waitReason: startWait('capacity', now(), { readyAt: now() }) })
+      return result.receipt
     })
+  }
+
+  /** Reuse AgentControl resume as the Lead's explicit confirmation of a frozen request. */
+  async function confirmFrozen({ caller, record, key, treeId, message }) {
+    const treeIdOfRecord = record.treeId
+    const hasChild = record.childSessionId !== null && record.childSessionId !== undefined
+    if (!hasChild && message !== '') {
+      throw new LiteError('INVALID_ARGUMENT', `Delegation ${record.delegationId} has no child session yet; resume confirms the frozen request without a message. Nothing was changed.`)
+    }
+    if (hasChild && (record.resumeQueue ?? []).length === 0 && message === '') {
+      throw new LiteError('NOT_RESUMABLE', `Delegation ${record.delegationId} has no queued resume request to confirm. Supply a message to resume the same child session, or cancel the frozen request. Nothing was changed.`)
+    }
+    let currentRoot
+    try {
+      currentRoot = await host.projectRoot(caller)
+    } catch (error) {
+      throw new LiteError('PROJECT_CHANGED', `The current project could not be resolved while confirming ${record.delegationId}: ${describeError(error)} No change was made; the delegation stays frozen.`, { cause: error })
+    }
+    if (typeof record.role.projectRoot === 'string' && record.role.projectRoot !== '' && currentRoot !== record.role.projectRoot) {
+      throw new LiteError('PROJECT_CHANGED', `Delegation ${record.delegationId} was granted in project ${JSON.stringify(record.role.projectRoot)} but the tree now runs in ${JSON.stringify(currentRoot)}. It stays frozen; return to the original project or cancel it.`)
+    }
+    // Task facts: the Lead's confirmation accepts a newer revision, but never
+    // claims over a new owner, a completed task, or disabled Teams.
+    let task = null
+    if (record.task.teamTaskId !== null && record.task.teamTaskId !== undefined) {
+      const facts = await readTaskFacts(caller, record.task.teamTaskId)
+      if (facts.available !== true) {
+        throw new LiteError(facts.reason === 'TEAMS_UNAVAILABLE' ? 'TEAMS_UNAVAILABLE' : 'TASK_LOOKUP_FAILED', `Team task ${record.task.teamTaskId} cannot be read (${facts.reason ?? 'unavailable'}); ${record.delegationId} stays frozen.`, { cause: undefined })
+      }
+      if (facts.enabled !== true) {
+        throw new LiteError('TEAMS_DISABLED', `The native Teams board is still disabled for this tree; ${record.delegationId} stays frozen.`)
+      }
+      const boundTask = facts.task
+      if (boundTask === undefined || boundTask === null) {
+        throw new LiteError('TASK_NOT_FOUND', `Team task ${record.task.teamTaskId} no longer exists; ${record.delegationId} stays frozen. Cancel it or bind new work to an existing task.`)
+      }
+      if (boundTask.status === 'deleted') {
+        throw new LiteError('TASK_DELETED', `Team task ${boundTask.id} was deleted; ${record.delegationId} stays frozen.`)
+      }
+      const own = hasChild && boundTask.ownerId === record.childSessionId
+      if (boundTask.ownerId !== undefined && boundTask.ownerId !== null && !own) {
+        throw new LiteError('TASK_ALREADY_CLAIMED', `Team task ${boundTask.id} is owned by another member; ${record.delegationId} will not claim over it and stays frozen.`)
+      }
+      if (boundTask.status === 'completed') {
+        throw new LiteError('TASK_COMPLETED', `Team task ${boundTask.id} is already completed; ${record.delegationId} stays frozen.`)
+      }
+      task = boundTask
+    }
+    // Role, trust, authorization and model must be valid again before the
+    // request re-enters the ready queue.
+    let plan
+    if (hasChild) {
+      plan = await planContinuation({ caller, record, signal: undefined })
+    } else {
+      plan = await resolveNewPlan(caller, record, undefined)
+    }
+    const at = now()
+    const taskReady = task === null || task.ready === true || (hasChild && task.ownerId === record.childSessionId)
+    const next = structuredClone(record)
+    let appendedRequestId = null
+    next.frozen = null
+    next.resumeBaseStatus = null
+    next.resumeBaseDelivery = null
+    next.updatedAt = at
+    next.role = roleSnapshot(plan.role, plan.projectRoot)
+    if (task !== null) next.task = { ...next.task, ...taskSnapshotOf(task, at) }
+    if (hasChild && message !== '') {
+      appendedRequestId = `q-${(next.resumeQueue?.length ?? 0) + 1}`
+      next.resumeQueue = [...(next.resumeQueue ?? []), { requestId: appendedRequestId, message, at }]
+      next.resumeBaseStatus = record.resumeBaseStatus ?? record.status
+      next.resumeBaseDelivery = record.resumeBaseDelivery ?? record.delivery
+      next.delivery = { ...record.delivery, state: 'pending-delivery', messageId: null, updatedAt: at }
+    }
+    const transitioned = applyTransition(next, {
+      to: taskReady ? STATUS.WAITING_CAPACITY : STATUS.WAITING_DEPENDENCY,
+      at,
+      reason: 'frozen-confirmed',
+      callerScope: 'lead',
+      evidence: { kind: 'frozen-confirmed', ref: record.frozen?.code ?? record.frozen?.reason ?? null },
+    }).record
+    Object.assign(next, transitioned)
+    if (taskReady) {
+      next.waitReason = startWait('capacity', at, { readyAt: at })
+      next.delivery = { ...next.delivery, state: 'pending-delivery', messageId: null, updatedAt: at }
+    } else {
+      next.waitReason = startWait('dependency', at, { detail: `task ${task.id} is blocked by incomplete dependencies` })
+      next.delivery = { ...next.delivery, state: 'pending-delivery', messageId: null, updatedAt: at }
+    }
+    try {
+      await persistRecord(key, next)
+    } catch (error) {
+      throw new LiteError('STORAGE_WRITE_FAILED', `Could not record the confirmation of ${record.delegationId} (${describeError(error)}); it stays frozen.`, { cause: error })
+    }
+    if (taskReady) {
+      await addQueueEntry(treeIdOfRecord, {
+        delegationId: record.delegationId,
+        kind: hasChild ? 'resume' : 'new',
+        readyAt: at,
+        ...(hasChild ? { requestId: next.resumeQueue[0]?.requestId } : {}),
+        at,
+      })
+      await pumpLocked(treeIdOfRecord, {})
+    }
+    ensureReminder(next, await readSettings())
+    const current = (await store.read(TABLES.delegations, key)) ?? next
+    schedulePump(treeIdOfRecord)
+    if (current.status === STATUS.FAILED) return failureReceiptFromRecord(current, { background: true })
+    if (appendedRequestId !== null && (current.status === STATUS.RUNNING || current.status === STATUS.STARTING)
+      && (current.resumeQueue ?? []).some(item => item.requestId === appendedRequestId)) {
+      return queuedResumeReceipt(current, 'execution-active', `Delegation ${current.delegationId} is running; the newly confirmed message stays queued behind this execution and starts only after its end evidence.`)
+    }
+    return resumeStateReceipt(current, hasChild)
+  }
+
+  function resumeStateReceipt(record, hasChild) {
+    const running = record.status === STATUS.RUNNING || record.status === STATUS.STARTING
+    const receipt = {
+      action: 'resume',
+      state: running ? 'running' : 'queued',
+      delegation_id: record.delegationId,
+      status: record.status,
+      ...taskFieldsOf(record),
+      ...(record.childSessionId === null || record.childSessionId === undefined ? {} : { child_session_id: record.childSessionId }),
+      wait_reason: record.waitReason?.kind ?? (record.status === STATUS.WAITING_CAPACITY ? 'capacity' : record.status === STATUS.WAITING_DEPENDENCY ? 'dependency' : 'frozen'),
+      background: true,
+      next_actor: nextActorOf(record.status),
+      lifetime: record.lifetime,
+      role: record.role.name,
+      message: running
+        ? `Delegation ${record.delegationId} was confirmed and started${hasChild ? ' a new execution of the same child session' : ''} as execution ${record.execution.id}. The result is delivered once when it ends.`
+        : `Delegation ${record.delegationId} was confirmed and re-queued with a new ready time. It is ${record.status}; no old queue position was kept.`,
+    }
+    if (record.execution.id !== null && record.execution.id !== undefined) receipt.execution_id = record.execution.id
+    if (record.status === STATUS.WAITING_DEPENDENCY) receipt.queue_reason = 'waiting-dependency'
+    else if (record.status === STATUS.WAITING_CAPACITY) receipt.queue_reason = 'waiting-capacity'
+    if (record.frozen !== null && record.frozen !== undefined) {
+      receipt.frozen_reason = record.frozen.reason
+      if (record.frozen.detail !== null && record.frozen.detail !== undefined) receipt.frozen_detail = record.frozen.detail
+    }
+    return receipt
+  }
+
+  async function enqueueResumeBehindExecution(record, key, message) {
+    const at = now()
+    const next = structuredClone(record)
+    next.resumeQueue = [...(next.resumeQueue ?? []), { requestId: `q-${(next.resumeQueue?.length ?? 0) + 1}`, message, at }]
+    next.delivery = { ...next.delivery, state: 'pending-delivery', messageId: null, updatedAt: at }
+    next.updatedAt = at
+    try {
+      await persistRecord(key, next)
+    } catch (error) {
+      throw new LiteError('STORAGE_WRITE_FAILED', `Could not record the queued resume (${describeError(error)}); nothing was started.`, { cause: error })
+    }
+    return queuedResumeReceipt(next, 'execution-active', `Delegation ${record.delegationId} is ${record.status}; the resume request is queued behind the current execution and starts only after its end evidence. No new execution started yet.`)
+  }
+
+  async function appendResumeMessage(record, key, message) {
+    const at = now()
+    const next = structuredClone(record)
+    next.resumeQueue = [...(next.resumeQueue ?? []), { requestId: `q-${(next.resumeQueue?.length ?? 0) + 1}`, message, at }]
+    next.delivery = { ...next.delivery, state: 'pending-delivery', messageId: null, updatedAt: at }
+    next.updatedAt = at
+    try {
+      await persistRecord(key, next)
+    } catch (error) {
+      throw new LiteError('STORAGE_WRITE_FAILED', `Could not record the queued resume (${describeError(error)}); nothing was started.`, { cause: error })
+    }
+    return queuedResumeReceipt(next, 'dependency', `Delegation ${record.delegationId} is waiting for its bound team task dependencies; the resume request is queued with pending delivery and uses no subagent slot.`)
+  }
+
+  async function enqueueResumeRequest(record, key, message, { reason }) {
+    const at = now()
+    const wasQueued = record.status === STATUS.WAITING_CAPACITY
+    const requestId = `q-${(record.resumeQueue?.length ?? 0) + 1}`
+    const next = structuredClone(record)
+    if (record.status !== STATUS.WAITING_CAPACITY) {
+      const transitioned = applyTransition(record, {
+        to: STATUS.WAITING_CAPACITY,
+        at,
+        reason: reason === 'capacity' ? 'resume-capacity-wait' : 'resume-queued',
+        callerScope: 'lead',
+        evidence: { kind: 'resume-queued', ref: requestId },
+      }).record
+      Object.assign(next, transitioned)
+      next.waitReason = startWait('capacity', at, { readyAt: at })
+      next.resumeBaseStatus = record.resumeBaseStatus ?? record.status
+      next.resumeBaseDelivery = record.resumeBaseDelivery ?? record.delivery
+    }
+    next.resumeQueue = [...(next.resumeQueue ?? []), { requestId, message, at }]
+    next.delivery = { ...next.delivery, state: 'pending-delivery', messageId: null, updatedAt: at }
+    next.frozen = null
+    next.updatedAt = at
+    try {
+      await persistRecord(key, next)
+    } catch (error) {
+      throw new LiteError('STORAGE_WRITE_FAILED', `Could not record the queued resume (${describeError(error)}); nothing was started.`, { cause: error })
+    }
+    if (!wasQueued) {
+      await addQueueEntry(record.treeId, {
+        delegationId: record.delegationId,
+        kind: 'resume',
+        readyAt: next.waitReason?.readyAt ?? at,
+        requestId: next.resumeQueue[0]?.requestId ?? requestId,
+        at,
+      })
+    }
+    ensureReminder(next, await readSettings())
+    return { ...resumeQueuedReceipt(next), requestId }
+  }
+
+  async function resumeReceiptAfterPump(treeId, delegationId, requestId, fallbackReceipt) {
+    const current = await store.read(TABLES.delegations, delegationKey(treeId, delegationId))
+    if (current === undefined || current === null) return fallbackReceipt
+    if (current.status === STATUS.RUNNING || current.status === STATUS.STARTING) {
+      const stillQueued = (current.resumeQueue ?? []).some(entry => entry.requestId === requestId)
+      if (stillQueued) return queuedResumeReceipt(current, 'execution-active', `Delegation ${current.delegationId} is running; the new resume request stays queued behind this execution and starts only after its end evidence.`)
+      return resumeRunningReceipt(current, current.execution.id)
+    }
+    if (current.status === STATUS.WAITING_CAPACITY) return queuedResumeReceipt(current, 'capacity', `Delegation ${current.delegationId} cannot start another execution now: it is queued in this tree's ready FIFO. No new execution started and no result version changed.`)
+    if (current.status === STATUS.WAITING_DEPENDENCY) return resumeQueuedReceipt(current, 'dependency', `Delegation ${current.delegationId} is waiting for its team task dependencies; no capacity is used.`)
+    if (current.status === STATUS.FROZEN) return resumeStateReceipt(current, true)
+    if (current.status === STATUS.FAILED) return failureReceiptFromRecord(current, { background: true })
+    return fallbackReceipt
   }
 
   function assertResumable(record) {
@@ -999,314 +2661,50 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
     return false
   }
 
-  async function enqueueResume(record, key, message, why, roleName) {
-    const at = now()
-    const next = structuredClone(record)
-    if (why === 'capacity') {
-      if (next.resumeBaseStatus === null || next.resumeBaseStatus === undefined) next.resumeBaseStatus = record.status
-      if (record.status !== STATUS.WAITING_CAPACITY) {
-        const transitioned = applyTransition(record, {
-          to: STATUS.WAITING_CAPACITY,
-          at,
-          reason: 'resume-capacity-wait',
-          callerScope: 'lead',
-          evidence: { kind: 'resume-queued', ref: `q-${(record.resumeQueue?.length ?? 0) + 1}` },
-        })
-        Object.assign(next, transitioned.record)
-      }
-      next.waitReason = { kind: 'capacity' }
-    }
-    next.resumeQueue = [...(next.resumeQueue ?? []), { requestId: `q-${(next.resumeQueue?.length ?? 0) + 1}`, message, at }]
-    next.updatedAt = at
-    try {
-      await store.write(TABLES.delegations, key, next)
-    } catch (error) {
-      throw new LiteError('STORAGE_WRITE_FAILED', `Could not record the queued resume (${describeError(error)}); nothing was started.`, { cause: error })
-    }
-    const receipt = {
+  function resumeRunningReceipt(record, executionId) {
+    return {
       action: 'resume',
-      state: 'queued',
+      state: 'running',
       delegation_id: record.delegationId,
-      status: next.status,
-      execution_id: record.execution.id,
-      child_session_id: record.childSessionId,
-      wait_reason: why === 'capacity' || why === 'queue' ? 'capacity' : 'execution-active',
-      background: true,
-      next_actor: nextActorOf(next.status),
+      status: STATUS.RUNNING,
+      role: record.role.name,
       lifetime: record.lifetime,
-      message: why === 'capacity' || why === 'queue'
-        ? `Delegation ${record.delegationId} cannot start another execution now: the tree is at capacity. Its resume request is queued; no new execution started and no result version changed.`
-        : `Delegation ${record.delegationId} is ${record.status}; the resume request is queued behind the current execution and starts only after its end evidence. No new execution started yet.`,
-    }
-    if (typeof roleName === 'string' && roleName !== '') receipt.role = roleName
-    return receipt
-  }
-
-  async function startResume({ record, key, message, plan, executionId, attempt, caller }) {
-    const at = now()
-    const base = { ...record, resumeQueue: record.resumeQueue ?? [] }
-    const transitioned = applyTransition(base, {
-      to: STATUS.STARTING,
-      at,
-      reason: 'resume-starting',
-      callerScope: 'lead',
-      evidence: { kind: 'resume-attempt', ref: executionId },
-    })
-    const starting = transitioned.record
-    starting.execution = {
-      ...starting.execution,
-      id: executionId,
-      attempt,
-      nativeRunId: null,
-      startedAt: null,
-      endedAt: null,
-      history: starting.execution.history ?? [],
-    }
-    if (starting.handoff !== null && starting.handoff !== undefined) {
-      starting.handoff = { ...starting.handoff, answeredAt: at }
-    }
-    starting.waitReason = null
-    starting.resumeBaseStatus = null
-    starting.role = {
-      ...starting.role,
-      name: plan.role.name,
-      source: plan.role.source,
-      description: plan.role.description ?? null,
-      ...(plan.role.fingerprint === undefined || plan.role.fingerprint === null ? {} : { fingerprint: plan.role.fingerprint }),
-      ...(plan.role.bodyDigest === undefined || plan.role.bodyDigest === null ? {} : { bodyDigest: plan.role.bodyDigest }),
-      ...(plan.role.scope === undefined || plan.role.scope === null ? {} : { scope: plan.role.scope }),
-    }
-    try {
-      await store.write(TABLES.delegations, key, starting)
-    } catch (error) {
-      throw new LiteError('STORAGE_WRITE_FAILED', `Could not record the resume attempt for ${record.delegationId} (${describeError(error)}); nothing was started.`, { cause: error })
-    }
-    let activation
-    try {
-      activation = await host.startActivation(caller, {
-        provider: plan.provider,
-        label: `subagent-lite ${record.delegationId} resume`,
-        childId: record.childSessionId,
-        prompt: [{ type: 'text', text: buildContinuationPrompt(plan.role, { delegationId: record.delegationId, executionId, question: record.handoff?.question ?? null }, message) }],
-        inheritContext: plan.provider === 'fork',
-        delivery: 'caller',
-        signal: undefined,
-        role: plan.role,
-        grant: plan.grant,
-        projectId: plan.projectRoot,
-        agentOptions: plan.modelPlan.agentOptions,
-        preload: plan.preload,
-        knownSkills: plan.knownSkills,
-        continuation: true,
-      })
-    } catch (error) {
-      if (errorCodeOf(error) === 'ACTIVATION_LIMIT_REACHED') {
-        // The capacity race is a queue, not a failure: restore the previous
-        // status and keep the resume request for T04's drain.
-        const requeued = structuredClone(record)
-        requeued.status = STATUS.WAITING_CAPACITY
-        requeued.waitReason = { kind: 'capacity' }
-        requeued.resumeBaseStatus = record.resumeBaseStatus ?? record.status
-        requeued.resumeQueue = [
-          ...(record.resumeQueue ?? []),
-          { requestId: `q-${(record.resumeQueue?.length ?? 0) + 1}`, message, at: now() },
-        ]
-        requeued.updatedAt = now()
-        try {
-          await store.write(TABLES.delegations, key, requeued)
-        } catch {
-          // Keep the starting record; T06 reconciles.
-        }
-        return { receipt: queuedCapacityReceipt(requeued) }
-      }
-      return { receipt: await recordResumeFailure(record, key, starting, error) }
-    }
-    const runningAt = now()
-    const nativeStart = claimNativeStart(activation.childId)
-    const running = applyTransition(starting, {
-      to: STATUS.RUNNING,
-      at: runningAt,
-      reason: 'resume-accepted',
-      callerScope: 'lite',
-      evidence: { kind: 'resume-accepted', ref: activation.childId },
-    }).record
-    running.member = { name: activation.name }
-    running.childSessionId = activation.childId
-    running.execution = { ...running.execution, nativeRunId: nativeStart?.runId ?? activation.runId ?? null, startedAt: runningAt }
-    running.delivery = { state: 'received', messageId: activation.messageId ?? null, updatedAt: runningAt }
-    running.task.text = null
-    try {
-      await store.write(TABLES.delegations, key, running)
-    } catch (error) {
-      log('warn', `subagent-lite: the resumed execution started but its running state could not be recorded for ${record.delegationId}`, error)
-    }
-    watchActivation({ treeId: record.treeId, key, delegationId: record.delegationId, executionId, fallback: running, activation, caller })
-    return {
-      receipt: {
-        action: 'resume',
-        state: 'running',
-        delegation_id: record.delegationId,
-        status: STATUS.RUNNING,
-        role: running.role.name,
-        lifetime: running.lifetime,
-        member_name: running.member.name,
-        child_session_id: running.childSessionId,
-        execution_id: executionId,
-        background: true,
-        next_actor: 'subagent',
-        message: `Delegation ${record.delegationId} resumed in the same child session ${running.childSessionId} as new execution ${executionId}. The result is delivered once when this execution ends.`,
-      },
+      ...taskFieldsOf(record),
+      member_name: record.member.name,
+      child_session_id: record.childSessionId,
+      execution_id: executionId ?? record.execution.id,
+      background: true,
+      next_actor: 'subagent',
+      message: `Delegation ${record.delegationId} resumed in the same child session ${record.childSessionId} as new execution ${executionId ?? record.execution.id}. The result is delivered once when this execution ends.`,
     }
   }
 
-  function queuedCapacityReceipt(record) {
-    return {
+  function queuedResumeReceipt(record, waitReason, message) {
+    const receipt = {
       action: 'resume',
       state: 'queued',
       delegation_id: record.delegationId,
       status: record.status,
       execution_id: record.execution.id,
       child_session_id: record.childSessionId,
-      wait_reason: 'capacity',
+      wait_reason: waitReason,
+      queue_reason: waitReason === 'capacity' ? 'waiting-capacity' : waitReason === 'dependency' ? 'waiting-dependency' : waitReason,
       background: true,
-      next_actor: 'lite',
+      next_actor: nextActorOf(record.status),
       lifetime: record.lifetime,
-      message: `Delegation ${record.delegationId} cannot start another execution now: the tree is at capacity. Its resume request is queued; no new execution started and no result version changed.`,
+      ...taskFieldsOf(record),
+      message,
     }
+    if (record.waitReason?.readyAt !== undefined && record.waitReason.readyAt !== null) receipt.ready_at = record.waitReason.readyAt
+    if (record.frozen !== null && record.frozen !== undefined) {
+      receipt.frozen_reason = record.frozen.reason
+      if (record.frozen.detail !== null && record.frozen.detail !== undefined) receipt.frozen_detail = record.frozen.detail
+    }
+    return receipt
   }
 
-  async function recordResumeFailure(record, key, starting, error) {
-    const failedAt = now()
-    const failed = applyTransition(starting, {
-      to: STATUS.FAILED,
-      at: failedAt,
-      reason: 'resume-failed',
-      callerScope: 'lead',
-      evidence: { kind: 'resume-failed', ref: errorCodeOf(error) },
-    }).record
-    failed.execution = { ...failed.execution, endedAt: failedAt }
-    const diagnostic = sanitizeText(describeError(error), LIMITS.RESULT_DIAGNOSTIC_MAX)
-    failed.result = {
-      ...failed.result,
-      version: failed.result.version + 1,
-      outcome: 'failure',
-      stopReason: 'resume-failed',
-      summary: null,
-      diagnostic,
-      returnedAt: failedAt,
-      notification: 'none',
-      notifiedAt: null,
-      evidenceId: failed.evidence.at(-1)?.id ?? null,
-    }
-    try {
-      await store.write(TABLES.delegations, key, failed)
-    } catch {
-      // Storage unavailable; the start was not confirmed.
-    }
-    return {
-      action: 'resume',
-      state: 'failed',
-      delegation_id: record.delegationId,
-      status: STATUS.FAILED,
-      outcome: 'failure',
-      result_version: failed.result.version,
-      stop_reason: 'resume-failed',
-      diagnostic,
-      background: false,
-      next_actor: 'lead',
-      role: record.role.name,
-      lifetime: record.lifetime,
-      message: `Delegation ${record.delegationId} could not be resumed (${errorCodeOf(error) ?? 'RESUME_FAILED'}): ${diagnostic}`,
-    }
-  }
-
-  /**
-   * Drain one per-delegation serialized resume request. Called after every
-   * execution end (activation settlement or native end evidence). T04's ready
-   * queue may call it too; the persisted `resumeQueue` is the seam.
-   */
-  async function drainResumes(treeId, key, delegationId) {
-    const caller = callersByTree.get(treeId)
-    if (caller === undefined) return
-    await withTreeLock(treeId, async () => {
-      let record
-      try {
-        record = await store.read(TABLES.delegations, key)
-      } catch {
-        return
-      }
-      if (record === undefined || record === null) return
-      const queue = record.resumeQueue ?? []
-      if (queue.length === 0) return
-      if (isExecutionActive(record)) return
-      if (record.status === STATUS.NEEDS_VERIFICATION || record.status === STATUS.CLOSED) return
-      if ([STATUS.PENDING_VALIDATION, STATUS.ACCEPTED, STATUS.WAITING_DEPENDENCY, STATUS.FROZEN, STATUS.RECLAIMED].includes(record.status)) return
-      const capability = host.capacity?.(caller)
-      if (capability !== undefined && capability !== null && capability.running >= capability.limit) {
-        if (record.status !== STATUS.WAITING_CAPACITY) {
-          const next = applyTransition(record, {
-            to: STATUS.WAITING_CAPACITY,
-            at: now(),
-            reason: 'resume-capacity-wait',
-            callerScope: 'lite',
-            evidence: { kind: 'resume-queued', ref: queue[0].requestId },
-          }).record
-          next.waitReason = { kind: 'capacity' }
-          next.resumeBaseStatus = record.resumeBaseStatus ?? record.status
-          try {
-            await store.write(TABLES.delegations, key, next)
-          } catch (error) {
-            log('warn', `subagent-lite: could not mark ${delegationId} waiting for capacity`, error)
-          }
-        }
-        return
-      }
-      const entry = queue[0]
-      const rest = queue.slice(1)
-      let plan
-      try {
-        plan = await planContinuation({ caller, record, signal: undefined })
-      } catch (error) {
-        // Role/trust/model revalidation failed for the queued continuation:
-        // reject it without starting anything or changing the record's result.
-        const rejected = structuredClone(record)
-        rejected.resumeQueue = rest
-        rejected.resumeBaseStatus = null
-        if (rejected.status === STATUS.WAITING_CAPACITY) {
-          rejected.status = record.resumeBaseStatus ?? STATUS.WAITING_LEAD
-          rejected.waitReason = null
-        }
-        rejected.evidence = [
-          ...rejected.evidence,
-          {
-            id: `e-${rejected.evidence.length + 1}`,
-            kind: 'resume-rejected',
-            at: now(),
-            reason: 'resume-revalidation-failed',
-            callerScope: 'lite',
-            ref: errorCodeOf(error),
-          },
-        ]
-        rejected.updatedAt = now()
-        try {
-          await store.write(TABLES.delegations, key, rejected)
-        } catch {
-          // Keep the queue entry; the next end evidence retries revalidation.
-        }
-        return
-      }
-      const attempt = (record.execution.attempt ?? 0) + 1
-      const executionId = executionIdFor(record.delegationId, attempt)
-      const base = structuredClone(record)
-      base.resumeQueue = rest
-      await startResume({ record: base, key, message: entry.message, plan, executionId, attempt, caller })
-    })
-  }
-
-  function scheduleResumeDrain(treeId, key, delegationId) {
-    Promise.resolve().then(() => drainResumes(treeId, key, delegationId)).catch(error => {
-      log('error', `subagent-lite: resume queue drain for ${delegationId} failed`, error)
-    })
+  function resumeQueuedReceipt(record) {
+    return queuedResumeReceipt(record, 'capacity', `Delegation ${record.delegationId} cannot start another execution now: the tree is at capacity. Its resume request is queued in the ready FIFO; the child session ${record.childSessionId ?? record.childSessionId} is kept and the queued message is pending delivery, not received. No new execution started and no result version changed.`)
   }
 
   // ---- cancel / stop / accept / close ------------------------------------
@@ -1314,9 +2712,7 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
   async function cancel(input, caller) {
     assertLead(caller, 'cancel delegations')
     const treeId = caller.rootId
-    // Lock-free status read: a start that is in progress holds the tree lock,
-    // and a cancel racing it must report the true current state immediately
-    // (never block, never turn into a stop, never write).
+    callersByTree.set(treeId, caller)
     const observed = await loadRecord(treeId, input.delegationId, 'cancel')
     const observedNotCancelled = (message) => ({
       action: 'cancel',
@@ -1349,7 +2745,7 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
     if (![STATUS.PENDING_VALIDATION, STATUS.ACCEPTED, STATUS.WAITING_DEPENDENCY, STATUS.WAITING_CAPACITY, STATUS.FROZEN].includes(observed.status)) {
       return observedNotCancelled(`Delegation ${observed.delegationId} is ${observed.status}; only a request that has not been dispatched can be cancelled. Nothing changed.`)
     }
-    return withTreeLock(treeId, async () => {
+    const cancelledResult = await withTreeLock(treeId, async () => {
       const record = await loadRecord(treeId, input.delegationId, 'cancel')
       const key = delegationKey(treeId, record.delegationId)
       const notCancelled = (message) => ({
@@ -1389,17 +2785,22 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
         // A queued resume behind an existing child session: withdraw the queued
         // request, not the delegation itself.
         const queue = record.resumeQueue ?? []
-        if (queue.length === 0) {
+        if (queue.length === 0 && record.status !== STATUS.FROZEN) {
           return notCancelled(`Delegation ${record.delegationId} already has a child session; only a request that has not been dispatched can be cancelled. Use stop for its execution. Nothing changed.`)
         }
         const next = structuredClone(record)
-        const baseStatus = next.resumeBaseStatus ?? STATUS.PENDING_ACCEPTANCE
+        const baseStatus = record.resumeBaseStatus ?? STATUS.PENDING_ACCEPTANCE
+        const baseDelivery = record.resumeBaseDelivery ?? null
         next.resumeQueue = []
         next.resumeBaseStatus = null
-        if (next.status === STATUS.WAITING_CAPACITY) next.status = baseStatus
+        next.resumeBaseDelivery = null
+        if (baseDelivery !== null && baseDelivery !== undefined) next.delivery = baseDelivery
+        if (record.status === STATUS.WAITING_CAPACITY || record.status === STATUS.FROZEN || record.status === STATUS.WAITING_DEPENDENCY) next.status = baseStatus
+        next.frozen = null
         next.waitReason = null
         next.updatedAt = now()
         await removeFromTreeQueue(treeId, record.delegationId)
+        clearReminders(treeId, record.delegationId)
         try {
           await store.write(TABLES.delegations, key, next)
         } catch (error) {
@@ -1413,11 +2814,10 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
           status: next.status,
           child_session_id: record.childSessionId,
           next_actor: nextActorOf(next.status),
-          message: `The queued resume request for delegation ${record.delegationId} was withdrawn. Its existing child session and previous result are unchanged.`,
+          message: `The queued resume request for delegation ${record.delegationId} was withdrawn and its extra stored message text was cleared. Its existing child session and previous result are unchanged; the queued message was never marked received.`,
         }
       }
-      // Not dispatched and no child session: revoke the record entirely so no
-      // queued record remains.
+      // Not dispatched and no child session: revoke the record entirely.
       const at = now()
       const cancelled = applyTransition(record, {
         to: STATUS.CLOSED,
@@ -1428,14 +2828,19 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
       }).record
       cancelled.cancelled = { at, by: 'lead' }
       cancelled.waitReason = null
+      cancelled.frozen = null
+      cancelled.delivery = { state: 'none', messageId: null, updatedAt: at }
       cancelled.resumeQueue = []
       cancelled.resumeBaseStatus = null
+      cancelled.resumeBaseDelivery = null
+      cancelled.task = { ...cancelled.task, text: null }
       try {
         await store.write(TABLES.delegations, key, cancelled)
       } catch (error) {
         throw new LiteError('STORAGE_WRITE_FAILED', `Could not record the cancellation of ${record.delegationId} (${describeError(error)}).`, { cause: error })
       }
       await removeFromTreeQueue(treeId, record.delegationId)
+      clearReminders(treeId, record.delegationId)
       return {
         action: 'cancel',
         state: 'cancelled',
@@ -1445,25 +2850,13 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
         next_actor: 'none',
         role: record.role.name,
         lifetime: record.lifetime,
-        message: `Delegation ${record.delegationId} was cancelled before dispatch. No child session was created and no queued record remains.`,
+        message: `Delegation ${record.delegationId} was cancelled before dispatch. No child session was created, no queued record remains, and the stored task text was cleared.`,
       }
     })
-  }
-
-  async function removeFromTreeQueue(treeId, delegationId) {
-    try {
-      const tree = await store.read(TABLES.trees, treeId)
-      if (tree === undefined || tree === null || !Array.isArray(tree.queue) || tree.queue.length === 0) return
-      const queue = tree.queue.filter(entry =>
-        entry?.delegationId !== delegationId
-        && entry?.delegation_id !== delegationId
-        && entry?.id !== delegationId)
-      if (queue.length === tree.queue.length) return
-      const next = { ...tree, queue, updatedAt: now() }
-      await store.write(TABLES.trees, treeId, next)
-    } catch (error) {
-      log('warn', `subagent-lite: could not remove ${delegationId} from the tree queue`, error)
-    }
+    // Removing a queued request is a local change: the next ready request may
+    // now be dispatchable (for example after cancelling the FIFO head).
+    schedulePump(treeId)
+    return cancelledResult
   }
 
   async function stop(input, caller) {
@@ -1493,7 +2886,7 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
         evidence: { kind: 'stop-requested', ref: input.executionId },
       }).record
       stopping.stop = { executionId: input.executionId, requestedAt: at, requestedBy: 'lead' }
-      stopping.waitReason = { kind: 'stop-pending' }
+      stopping.waitReason = { kind: 'stop-pending', since: at }
       try {
         await store.write(TABLES.delegations, key, stopping)
       } catch (error) {
@@ -1686,15 +3079,52 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
 
   // ---- Native evidence correlation ---------------------------------------
 
-  /** Record a native `subagent/start` fact; consumed when the execution is recorded. */
   function noteNativeStart(info) {
+    if (info === null || typeof info !== 'object' || typeof info.id !== 'string') return
     rememberNativeStart(info)
+    const token = pendingRunBind.get(info.id)
+    if (token !== undefined && typeof info.runId === 'string') {
+      pendingRunBind.delete(info.id)
+      boundRuns.set(token, info.runId)
+      Promise.resolve()
+        .then(() => persistRunBinding(token, info))
+        .catch(error => log('warn', 'subagent-lite: could not persist the native run binding', error))
+    }
+  }
+
+  async function persistRunBinding(token, info) {
+    const parts = token.split('|')
+    if (parts.length < 3) return
+    const treeId = parts[0]
+    const delegationId = parts[1]
+    const executionId = parts[2]
+    await withTreeLock(treeId, async () => {
+      const key = delegationKey(treeId, delegationId)
+      let record
+      try {
+        record = await store.read(TABLES.delegations, key)
+      } catch {
+        return
+      }
+      if (record === undefined || record === null) return
+      if (record.childSessionId !== info.id) return
+      if (record.execution.id !== executionId) return
+      if (record.execution.nativeRunId !== null && record.execution.nativeRunId !== undefined) return
+      const next = structuredClone(record)
+      next.execution = { ...next.execution, nativeRunId: info.runId }
+      next.updatedAt = now()
+      try {
+        await store.write(TABLES.delegations, key, next)
+      } catch (error) {
+        log('warn', `subagent-lite: could not record the native run id for ${delegationId}`, error)
+      }
+    })
   }
 
   /**
-   * Correlate native `subagent/end` evidence. It is end evidence only for the
-   * execution's own run (stale run ids are ignored), settles a stopping
-   * execution by its real outcome, and closes the open execution of a handoff.
+   * Correlate native `subagent/end` evidence. The run must match the current
+   * execution's bound run id (from start or `subagent/start`); an unmatched or
+   * stale end is ignored and can never settle a newer execution.
    */
   async function noteNativeEnd(info) {
     if (info === null || typeof info !== 'object' || typeof info.id !== 'string' || typeof info.runId !== 'string') return
@@ -1705,7 +3135,12 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
       return
     }
     const candidate = all.find(record => record.childSessionId === info.id)
-    if (candidate === undefined) return
+    if (candidate === undefined) {
+      // A native/third-party child released a slot in some tree; Lite never
+      // reserves capacity by hand, so re-check every tree that may be waiting.
+      schedulePumpAll()
+      return
+    }
     const treeId = candidate.treeId
     const key = delegationKey(treeId, candidate.delegationId)
     await withTreeLock(treeId, async () => {
@@ -1717,11 +3152,12 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
       }
       if (record === undefined || record === null) return
       if (record.childSessionId !== info.id) return
-      const runId = record.execution.nativeRunId
-      if (runId !== null && runId !== undefined && runId !== info.runId) return
-      if (record.execution.id === null) return
+      if (record.execution.id === null || record.execution.id === undefined) return
       const token = tokenOf(treeId, record.delegationId, record.execution.id)
+      const expectedRun = record.execution.nativeRunId ?? boundRuns.get(token) ?? null
+      if (expectedRun === null || expectedRun !== info.runId) return
       nativeEnds.set(token, info)
+      const settleOutcome = { ok: true, result: { stopReason: info.stopReason, output: info.lastAssistantMessage ?? [] } }
       if (record.status === STATUS.WAITING_LEAD && record.handoff !== null && record.handoff !== undefined && record.handoff.executionId === record.execution.id) {
         await settleExecution({
           treeId,
@@ -1730,9 +3166,9 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
           executionId: record.execution.id,
           fallback: record,
           caller: callersByTree.get(treeId),
-          outcome: { ok: true, result: { stopReason: info.stopReason, output: info.lastAssistantMessage ?? [] } },
+          outcome: settleOutcome,
         })
-        scheduleResumeDrain(treeId, key, record.delegationId)
+        boundRuns.delete(token)
         return
       }
       if (record.status === STATUS.STOPPING) {
@@ -1743,15 +3179,15 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
           executionId: record.execution.id,
           fallback: record,
           caller: callersByTree.get(treeId),
-          outcome: { ok: true, result: { stopReason: info.stopReason, output: info.lastAssistantMessage ?? [] } },
+          outcome: settleOutcome,
         })
         if (settled !== null) resolveWaiter(token, settled)
-        scheduleResumeDrain(treeId, key, record.delegationId)
+        boundRuns.delete(token)
         return
       }
       if ((record.status === STATUS.RUNNING || record.status === STATUS.STARTING) && !watched.has(token)) {
-        // No activation watcher owns this execution (for example after a
-        // process restart): the native end evidence is the settle path.
+        // No activation watcher owns this execution (cold resume via
+        // sendMessage, or a resumed process): the native end is the settle path.
         const settled = await settleExecution({
           treeId,
           key,
@@ -1759,17 +3195,40 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
           executionId: record.execution.id,
           fallback: record,
           caller: callersByTree.get(treeId),
-          outcome: { ok: true, result: { stopReason: info.stopReason, output: info.lastAssistantMessage ?? [] } },
+          outcome: settleOutcome,
         })
         if (settled !== null) resolveWaiter(token, settled)
-        scheduleResumeDrain(treeId, key, record.delegationId)
+        boundRuns.delete(token)
       }
-      // For a running execution the activation result settles; the recorded end
-      // evidence is merged if that settlement arrives without a diagnostic.
     })
+    schedulePump(treeId)
+  }
+
+  /**
+   * Native Teams board changes are appended as `team/task` / `team/mode`
+   * session events on the tree root's session. They are pump triggers, not
+   * delegation authority: Lite re-reads the board itself.
+   */
+  function noteSessionEvent(session, event) {
+    if (event === null || event === undefined || typeof event !== 'object') return
+    if (event.type !== 'team/task' && event.type !== 'team/mode') return
+    let treeId = session?.id ?? session?.header?.id
+    if (typeof treeId !== 'string' || treeId === '') return
+    if (!callersByTree.has(treeId)) {
+      // The event's session id is the board root's session; map it to the
+      // tree id (root agent id) when they differ on the host.
+      for (const [key, caller] of callersByTree) {
+        if (caller?.root?.id === treeId || caller?.root?.session?.id === treeId) {
+          treeId = key
+          break
+        }
+      }
+    }
+    schedulePump(treeId)
   }
 
   // ---- Views --------------------------------------------------------------
+
   async function listRoles(caller) {
     assertLead(caller, 'query roles')
     let resolved
@@ -1784,8 +3243,6 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
     const dedicated = all.filter(role => role.effective === true && role.source !== 'builtin')
     const builtin = all.filter(role => role.source === 'builtin')
     const unusable = all.filter(role => role.effective !== true && role.source !== 'builtin')
-    // Keep general-purpose inside the bound even when a large catalog of
-    // dedicated roles exists; the Lead must always be able to see it.
     const dedicatedLimit = Math.max(0, LIMITS.ROLE_LIST_MAX - builtin.length)
     const ordered = [
       ...dedicated.slice(0, dedicatedLimit),
@@ -1805,14 +3262,6 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
     }
   }
 
-  /**
-   * Continuation hook for T03: re-read the latest definition of the role's
-   * own source, re-check trust and host authorization, and re-resolve the
-   * model plan before a new execution starts. A deleted, invalidated or
-   * untrusted definition rejects; the role is never switched to a different
-   * source or to general-purpose.
-   * @param {{ caller: object, record: object, signal?: AbortSignal }} input
-   */
   async function planContinuation({ caller, record, signal }) {
     const roleName = record?.role?.name
     if (typeof roleName !== 'string' || roleName === '') {
@@ -1996,10 +3445,27 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
     if (record.member.name !== null) view.member_name = record.member.name
     if (record.childSessionId !== null) view.child_session_id = record.childSessionId
     if (record.execution.id !== null) view.execution_id = record.execution.id
-    if (record.waitReason !== null) view.wait_reason = record.waitReason.kind
+    if (record.waitReason !== null) {
+      view.wait_reason = record.waitReason.kind
+      if (typeof record.waitReason.since === 'number') view.waiting_since = record.waitReason.since
+      if (typeof record.waitReason.readyAt === 'number') view.ready_at = record.waitReason.readyAt
+      if (typeof record.waitReason.reminderSentAt === 'number') view.reminder_sent_at = record.waitReason.reminderSentAt
+    }
+    if (record.frozen !== null && record.frozen !== undefined) {
+      view.frozen_reason = record.frozen.reason
+      view.frozen_code = record.frozen.code ?? undefined
+      if (record.frozen.detail !== null && record.frozen.detail !== undefined) view.frozen_detail = record.frozen.detail
+      view.frozen_since = record.frozen.since
+    }
     if (record.task.teamTaskId !== null) view.task_id = record.task.teamTaskId
+    if (record.task.revision !== null && record.task.revision !== undefined) view.task_revision = record.task.revision
     if (record.result.version > 0) view.result_version = record.result.version
     if (record.result.notification !== 'none') view.notification = record.result.notification
+    if (record.delivery.state !== 'none') view.delivery_state = record.delivery.state
+    if (record.request.foregroundConverted !== null && record.request.foregroundConverted !== undefined) {
+      view.converted_to_background = true
+      view.conversion_reason = record.request.foregroundConverted.reason
+    }
     if (record.status === STATUS.WAITING_LEAD && record.handoff !== null && record.handoff !== undefined) {
       view.question = record.handoff.question
       view.handoff_execution_id = record.handoff.executionId
@@ -2042,6 +3508,14 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
       if (record.status === STATUS.STOPPING) {
         view.message = `Delegation ${record.delegationId} is stopping; the stop request is not end evidence and no final result exists yet.`
       }
+      if (record.status === STATUS.WAITING_CAPACITY || record.status === STATUS.WAITING_DEPENDENCY) {
+        view.wait_reason = record.waitReason?.kind
+        view.message = `Delegation ${record.delegationId} is ${record.status}; it is waiting and no final result exists yet.`
+      }
+      if (record.status === STATUS.FROZEN) {
+        view.frozen_reason = record.frozen?.reason
+        view.message = `Delegation ${record.delegationId} is frozen${record.frozen?.detail ? ` (${record.frozen.detail})` : ''}; the Lead must confirm with resume after the condition recovers. No final result exists.`
+      }
       if (record.result.version > 0) view.result_version = record.result.version
       if (record.acceptance !== null && record.acceptance !== undefined) {
         view.accepted = true
@@ -2077,9 +3551,7 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
         view.closed_version = record.closure.resultVersion
         view.closed_at = record.closure.closedAt
       }
-      if (record.result.version > 0) {
-        view.task_returns = (record.taskReturns ?? []).map(item => ({ ...item }))
-      }
+      view.task_returns = (record.taskReturns ?? []).map(item => ({ ...item }))
       view.message = record.result.outcome === 'success'
         ? `Delegation ${record.delegationId} finished with a final result (version ${record.result.version}).`
         : `Delegation ${record.delegationId} failed with a final result (version ${record.result.version}).`
@@ -2107,6 +3579,54 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
     }
   }
 
+  function queueMessageFor(record, queueReason) {
+    if (record.status === STATUS.WAITING_DEPENDENCY || queueReason === 'waiting-dependency') {
+      return `Delegation ${record.delegationId} is waiting for the bound team task${record.task.teamTaskId ? ` ${record.task.teamTaskId}` : ''} dependencies. It uses no subagent slot, does not reserve the task owner, and no member or child session exists yet. It enters the ready queue only after the upstream task completes; next: ${nextActorOf(record.status)}.`
+    }
+    if (record.status === STATUS.FROZEN || queueReason === 'frozen') {
+      const missing = record.frozen?.reason ?? 'a changed condition'
+      return `Delegation ${record.delegationId} is frozen because ${missing}. It was not started and not converted into plain work. Next: ${nextActorOf(record.status)} must recover the condition and confirm with AgentControl resume; it then gets a new ready time.`
+    }
+    if (record.childSessionId !== null && record.childSessionId !== undefined) {
+      return `Delegation ${record.delegationId} is queued for a free subagent slot in this tree. The existing child session ${record.childSessionId} is kept; its queued message is pending delivery (not received) until the host inbox accepts it. No new execution started and no result version changed. Next: lite.`
+    }
+    return `Delegation ${record.delegationId} is queued for a free subagent slot in this tree (FIFO by ready time). No member or child session exists yet, and the request is still stored. Next: lite.`
+  }
+
+  function queuedReceipt(record, { converted = false, queueReason } = {}) {
+    const reason = queueReason ?? (record.status === STATUS.WAITING_DEPENDENCY ? 'waiting-dependency' : record.status === STATUS.FROZEN ? 'frozen' : 'waiting-capacity')
+    const receipt = {
+      delegation_id: record.delegationId,
+      status: record.status,
+      role: record.role.name,
+      lifetime: record.lifetime,
+      background: true,
+      next_actor: nextActorOf(record.status),
+      wait_reason: record.waitReason?.kind ?? record.status,
+      queue_reason: reason,
+      ...taskFieldsOf(record),
+      message: queueMessageFor(record, reason),
+    }
+    if (converted) {
+      receipt.converted_to_background = true
+      receipt.message = `Delegation ${record.delegationId} was converted to background: ${reason === 'waiting-dependency' ? 'its team task dependencies are not complete yet' : reason === 'waiting-capacity' ? 'no subagent slot is available in this tree' : `it is ${record.status}`}. Queue reason: ${reason}; next: ${nextActorOf(record.status)}. It stays queued and its eventual result is delivered once as a background notification.`
+    }
+    if (pointerOf(record) !== null) receipt.ready_at = pointerOf(record)
+    const warning = forkWarningFor(record)
+    if (warning !== undefined) receipt.warning = warning
+    if (record.frozen !== null && record.frozen !== undefined) {
+      receipt.frozen_reason = record.frozen.reason
+      if (record.frozen.detail !== null && record.frozen.detail !== undefined) receipt.frozen_detail = record.frozen.detail
+    }
+    if (record.childSessionId !== null) receipt.child_session_id = record.childSessionId
+    if (record.execution.id !== null && record.execution.id !== undefined) receipt.execution_id = record.execution.id
+    return receipt
+  }
+
+  function pointerOf(record) {
+    return typeof record.waitReason?.readyAt === 'number' ? record.waitReason.readyAt : null
+  }
+
   function receiptFromRecord(record) {
     const receipt = {
       delegation_id: record.delegationId,
@@ -2115,15 +3635,51 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
       lifetime: record.lifetime,
       background: true,
       next_actor: nextActorOf(record.status),
+      ...taskFieldsOf(record),
       message: `Delegation ${record.delegationId} is ${record.status}; next: ${nextActorOf(record.status)}.`,
     }
     if (record.member.name !== null) receipt.member_name = record.member.name
     if (record.childSessionId !== null) receipt.child_session_id = record.childSessionId
     if (record.execution.id !== null) receipt.execution_id = record.execution.id
-    if (record.waitReason !== null) receipt.wait_reason = record.waitReason.kind
+    if (record.waitReason !== null) {
+      receipt.wait_reason = record.waitReason.kind
+      if (typeof record.waitReason.readyAt === 'number') receipt.ready_at = record.waitReason.readyAt
+    }
     if (record.status === STATUS.RUNNING) {
       receipt.message = `Delegation ${record.delegationId} started in the background with role ${record.role.name}. Member ${record.member.name} (child session ${record.childSessionId}, execution ${record.execution.id}); the final result is delivered to the Lead once.`
+    } else if (record.status === STATUS.WAITING_CAPACITY) {
+      receipt.queue_reason = 'waiting-capacity'
+      if (record.childSessionId !== null) receipt.child_session_id = record.childSessionId
+      receipt.message = queueMessageFor(record, 'waiting-capacity')
+    } else if (record.status === STATUS.WAITING_DEPENDENCY) {
+      receipt.queue_reason = 'waiting-dependency'
+      receipt.message = queueMessageFor(record, 'waiting-dependency')
+    } else if (record.status === STATUS.FROZEN) {
+      receipt.queue_reason = 'frozen'
+      receipt.frozen_reason = record.frozen?.reason ?? undefined
+      if (record.frozen?.detail !== null && record.frozen?.detail !== undefined) receipt.frozen_detail = record.frozen.detail
+      receipt.message = queueMessageFor(record, 'frozen')
     }
+    const warning = forkWarningFor(record)
+    if (warning !== undefined) receipt.warning = warning
+    return receipt
+  }
+
+  function failureReceiptFromRecord(record, { background = true } = {}) {
+    const receipt = {
+      delegation_id: record.delegationId,
+      status: STATUS.FAILED,
+      role: record.role.name,
+      lifetime: record.lifetime,
+      background,
+      next_actor: nextActorOf(STATUS.FAILED),
+      ...taskFieldsOf(record),
+      message: `Delegation ${record.delegationId} failed. ${record.result.diagnostic ?? ''}`.trim(),
+    }
+    if (record.result.stopReason !== null) receipt.error_code = record.result.stopReason
+    if (record.result.diagnostic !== null) receipt.error = record.result.diagnostic
+    if (record.member.name !== null) receipt.member_name = record.member.name
+    if (record.childSessionId !== null) receipt.child_session_id = record.childSessionId
     return receipt
   }
 
@@ -2139,6 +3695,23 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
       error_code: 'STORAGE_OUTCOME_UNKNOWN',
       message: `A storage write for delegation ${record.delegationId} had an unknown outcome, so nothing was started. Verify with the host before retrying; do not resubmit blindly (${safeDetail}).`,
     }
+  }
+
+  function foregroundAbortedReceipt(record) {
+    const receipt = {
+      delegation_id: record.delegationId,
+      status: record.status,
+      role: record.role.name,
+      lifetime: record.lifetime,
+      background: true,
+      next_actor: nextActorOf(record.status),
+      message: `The foreground wait for delegation ${record.delegationId} was interrupted; the delegation is still ${record.status} and will deliver its result once as a background notification.`,
+    }
+    if (record.member.name !== null) receipt.member_name = record.member.name
+    if (record.childSessionId !== null) receipt.child_session_id = record.childSessionId
+    if (record.execution.id !== null) receipt.execution_id = record.execution.id
+    if (record.waitReason !== null) receipt.wait_reason = record.waitReason.kind
+    return receipt
   }
 
   /** The single terminal delivery of a foreground wait (a result or a handoff). */
@@ -2178,7 +3751,7 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
   }
 
   function handoffReceipt(record) {
-    return {
+    const receipt = {
       action: 'handoff',
       state: 'waiting-lead',
       delegation_id: record.delegationId,
@@ -2187,10 +3760,36 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
       question: record.handoff.question,
       next_actor: 'lead',
       lifetime: record.lifetime,
-      member_name: record.member.name ?? undefined,
-      child_session_id: record.childSessionId ?? undefined,
       message: `Delegation ${record.delegationId} handed control back to the Lead and waits for a decision. This ends the current execution; the delegation, child session and task ownership stay with this work. It is not success or acceptance.`,
     }
+    if (record.member.name !== null && record.member.name !== undefined) receipt.member_name = record.member.name
+    if (record.childSessionId !== null && record.childSessionId !== undefined) receipt.child_session_id = record.childSessionId
+    return receipt
+  }
+
+  async function waitingStates(treeId) {
+    const records = await readDelegations(treeId)
+    return records
+      .filter(record => record.status === STATUS.WAITING_CAPACITY || record.status === STATUS.WAITING_DEPENDENCY || record.status === STATUS.FROZEN)
+      .map(record => ({
+        tree_id: record.treeId,
+        delegation_id: record.delegationId,
+        status: record.status,
+        wait_reason: record.waitReason?.kind ?? record.status,
+        since: record.waitReason?.since ?? null,
+        ready_at: record.waitReason?.readyAt ?? null,
+        reminder_sent_at: record.waitReason?.reminderSentAt ?? null,
+        frozen_reason: record.frozen?.reason ?? null,
+        frozen_detail: record.frozen?.detail ?? null,
+        child_session_id: record.childSessionId,
+      }))
+  }
+
+  /** T03 seam kept for compatibility: make sure pending resumes are queued and pumped. */
+  async function drainResumes(treeId) {
+    await withTreeLock(treeId, async () => {
+      await pumpLocked(treeId, {})
+    })
   }
 
   return {
@@ -2199,7 +3798,18 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
     planContinuation,
     noteNativeStart,
     noteNativeEnd,
+    noteSessionEvent,
     drainResumes,
+    pump,
+    pumpAll,
+    getSettings,
+    updateSettings,
+    waitingStates,
+    dispose,
+    /** Test/UI seam: the raw settings record (defaults when nothing is stored). */
+    async readSettings() {
+      return { ...(await readSettings()) }
+    },
     /** The host-side user trust action (never reachable from a model tool). */
     async approveRoleTrust({ roleName, fingerprint, projectRoot, approvedBy }) {
       if (approvedBy !== 'user') {

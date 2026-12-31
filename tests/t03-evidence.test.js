@@ -1,7 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { AGENT_ARGS, completed, expectLiteError, loadedHost, notificationText } from './support.js'
-import { delegationKey } from '../src/core/model.js'
 
 function records(host) {
   return host.storage.records('delegations')
@@ -125,7 +124,7 @@ test('handoff releases capacity only after the host confirms the execution ended
   assert.equal(receipt.delegation_id, 'd-1')
 })
 
-test('a resume at full capacity is queued as waiting-capacity instead of failing, and the T04 drain seam starts it', async () => {
+test('a resume at full capacity is queued as waiting-capacity, keeps its child session and drains on capacity release', async () => {
   const host = await loadedHost({ capacityLimit: 1 })
   const root = host.root
   const first = await host.callTool('Agent', { ...AGENT_ARGS, name: 'first-worker' }, root)
@@ -143,37 +142,44 @@ test('a resume at full capacity is queued as waiting-capacity instead of failing
   assert.equal(queued.state, 'queued')
   assert.equal(queued.status, 'waiting-capacity')
   assert.equal(queued.wait_reason, 'capacity')
-  assert.equal(host.startCalls.length, 2, 'no new execution started while the tree is at capacity')
+  assert.equal(host.messageCalls.length, 0, 'no message was sent while the tree is at capacity')
   const waiting = records(host).find(record => record.delegationId === first.delegation_id)
   assert.equal(waiting.status, 'waiting-capacity')
   assert.equal(waiting.resumeQueue.length, 1)
   assert.equal(waiting.execution.id, first.execution_id, 'no new execution id until it actually starts')
+  assert.equal(waiting.delivery.state, 'pending-delivery', 'queued is not received')
+  assert.equal(waiting.resumeQueue[0].message, 'Go ahead.', 'the queued message text is kept while pending')
 
   // A queued resume can be withdrawn without closing the delegation or losing
-  // the child session and its waiting-lead state.
+  // the child session and its waiting-lead state; the extra message text is cleared.
   const cancel = await host.callTool('AgentControl', { action: 'cancel', delegation_id: first.delegation_id }, root)
   assert.equal(cancel.state, 'cancelled')
   assert.equal(cancel.cancellation, 'queued-resume')
   const withdrawn = records(host).find(record => record.delegationId === first.delegation_id)
-  assert.equal(withdrawn.status, 'pending-acceptance')
+  assert.equal(withdrawn.status, 'waiting-lead')
   assert.equal(withdrawn.resumeQueue.length, 0)
   assert.equal(withdrawn.childSessionId, firstChild.id)
+  assert.equal(withdrawn.delivery.state, 'received', 'the previous delivery state is restored')
 
-  // Queue it again, free the slot, and let the T04 drain seam start it.
+  // Queue it again; freeing the slot pumps the ready FIFO and sends the message
+  // to the existing child session (cold resume through sendMessage).
   const again = await host.callTool('AgentControl', { action: 'resume', delegation_id: first.delegation_id, message: 'Now go.' }, root)
   assert.equal(again.state, 'queued')
   host.settleActivation(1, completed('blocker done'))
   await host.waitFor(() => records(host).find(record => record.delegationId === 'd-2').result.version === 1)
-  const { liteServiceOf } = await import('../src/host/plugin.js')
-  await liteServiceOf(host.ctx).drainResumes(root.id, delegationKey(root.id, first.delegation_id), first.delegation_id)
-  await host.waitFor(() => host.startCalls.length === 3)
-  const started = host.startCalls[2]
-  assert.equal(started.childId, firstChild.id)
-  assert.match(started.prompt[0].text, /Now go\./)
+  await host.waitFor(() => host.messageCalls.length === 1)
+  const sent = host.messageCalls[0]
+  assert.equal(sent.targetId, firstChild.id)
+  assert.equal(sent.coldResume, true)
+  assert.match(sent.content[0].text, /Now go\./)
   const running = records(host).find(record => record.delegationId === first.delegation_id)
   assert.equal(running.status, 'running')
   assert.equal(running.execution.attempt, 2)
   assert.equal(running.resumeQueue.length, 0)
+  assert.equal(running.delivery.state, 'received')
+  assert.equal(running.delivery.messageId, sent.messageId)
+  assert.equal(JSON.stringify(running).includes('Now go.'), false, 'the extra stored message text is cleared after acceptance')
+  assert.equal(running.execution.nativeRunId, host.activations[2].runId, 'the new native run is correlated')
 })
 
 test('resume revalidates the model authorization and rejects an unauthorized route', async () => {

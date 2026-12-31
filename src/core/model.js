@@ -23,15 +23,17 @@ export const SCHEMA_VERSION = 1
  * `subagent_lite` (see docs/IMPLEMENTATION.md).
  */
 export const DOMAIN_NAME = 'subagent_lite'
-// Version 2 adds the `trust` table (role trust approvals). The record schemas
+// Version 2 adds the `trust` table (role trust approvals); version 3 adds the
+// `settings` table (Lite-owned queue/reminder limits). The record schemas
 // themselves remain `schemaVersion: 1`, which every record carries.
-export const DOMAIN_VERSION = 2
+export const DOMAIN_VERSION = 3
 export const LAYOUT = 'per-record'
 
 export const TABLES = Object.freeze({
   delegations: 'delegations',
   trees: 'trees',
   trust: 'trust',
+  settings: 'settings',
 })
 
 /** Delegation status ids (English in code; Chinese labels live only in the UI). */
@@ -77,11 +79,37 @@ export const TERMINAL_STATUSES = Object.freeze([
   STATUS.RECLAIMED,
 ])
 
+/**
+ * Statuses of requests that have been accepted but not dispatched. They count
+ * against the per-tree unstarted limit and are the only requests a queue pump
+ * may move or dispatch.
+ */
+export const UNSTARTED_STATUSES = Object.freeze([
+  STATUS.PENDING_VALIDATION,
+  STATUS.ACCEPTED,
+  STATUS.WAITING_DEPENDENCY,
+  STATUS.WAITING_CAPACITY,
+  STATUS.FROZEN,
+])
+
+/** Statuses that hold a place in the per-tree ready queue. */
+export const READY_QUEUE_STATUSES = Object.freeze([STATUS.WAITING_CAPACITY])
+
+/** Lite-owned default queue/reminder settings (persisted in the settings table). */
+export const DEFAULT_SETTINGS = Object.freeze({
+  maxUnstartedPerTree: 100,
+  capacityWaitReminderMs: 30 * 60 * 1000,
+  dependencyWaitReminderMs: 120 * 60 * 1000,
+})
+
+/** Settings singleton key inside the settings table. */
+export const SETTINGS_KEY = 'lite'
+
 const GUIDANCE = Object.freeze({
   [STATUS.PENDING_VALIDATION]: ['lite', 'Lite is validating the delegation.'],
   [STATUS.ACCEPTED]: ['lite', 'The delegation is accepted and has not started; no member or session exists yet.'],
   [STATUS.WAITING_DEPENDENCY]: ['lead', 'Waiting for the bound team task dependencies; no capacity is used and no member exists yet.'],
-  [STATUS.WAITING_CAPACITY]: ['lite', 'Waiting for a free subagent slot in this tree; no member exists yet.'],
+  [STATUS.WAITING_CAPACITY]: ['lite', 'Waiting for a free subagent slot in this tree; the request is queued in the ready FIFO and no new execution has started.'],
   [STATUS.FROZEN]: ['lead', 'A condition changed; the Lead must confirm before this delegation continues.'],
   [STATUS.STARTING]: ['lite', 'Lite is starting the subagent with the host; no member name is confirmed yet.'],
   [STATUS.RUNNING]: ['subagent', 'The subagent is working. Use send_message to guide it or wait_agent to wait for it.'],
@@ -139,6 +167,11 @@ function assertBoolean(value, path) {
   return value
 }
 
+function assertNullableBoolean(value, path) {
+  if (value !== null && typeof value !== 'boolean') invalid(path, 'a boolean or null')
+  return value
+}
+
 function assertRecord(value, path) {
   if (!isPlainRecord(value)) invalid(path, 'an object')
   return value
@@ -181,17 +214,42 @@ export function parseDelegationRecord(value) {
   assertBoolean(request.runInBackground, 'request.runInBackground')
   assertNullableString(request.model, 'request.model')
   assertNullableString(request.thinking, 'request.thinking')
+  if (request.foregroundConverted !== undefined && request.foregroundConverted !== null) {
+    const converted = assertRecord(request.foregroundConverted, 'request.foregroundConverted')
+    assertNumber(converted.at, 'request.foregroundConverted.at')
+    assertString(converted.reason, 'request.foregroundConverted.reason')
+  }
 
   const task = assertRecord(value.task, 'task')
   assertNullableString(task.text, 'task.text')
   assertNullableString(task.teamTaskId, 'task.teamTaskId')
   assertNullableNumber(task.revision, 'task.revision')
+  if (task.status !== undefined) assertNullableString(task.status, 'task.status')
+  if (task.ownerId !== undefined) assertNullableString(task.ownerId, 'task.ownerId')
+  if (task.ownerName !== undefined) assertNullableString(task.ownerName, 'task.ownerName')
+  if (task.ready !== undefined) assertNullableBoolean(task.ready, 'task.ready')
+  if (task.blockedBy !== undefined) {
+    assertArray(task.blockedBy, 'task.blockedBy')
+    for (const id of task.blockedBy) assertString(id, 'task.blockedBy[]')
+  }
+  if (task.snapshotAt !== undefined) assertNullableNumber(task.snapshotAt, 'task.snapshotAt')
 
   assertOneOf(value.status, STATUS_IDS, 'status')
   if (value.waitReason !== null) {
     const waitReason = assertRecord(value.waitReason, 'waitReason')
     assertString(waitReason.kind, 'waitReason.kind')
     if (waitReason.detail !== undefined) assertString(waitReason.detail, 'waitReason.detail')
+    if (waitReason.since !== undefined) assertNumber(waitReason.since, 'waitReason.since')
+    if (waitReason.readyAt !== undefined) assertNullableNumber(waitReason.readyAt, 'waitReason.readyAt')
+    if (waitReason.reminderSentAt !== undefined) assertNullableNumber(waitReason.reminderSentAt, 'waitReason.reminderSentAt')
+    if (waitReason.reminder !== undefined) assertOneOf(waitReason.reminder, ['pending', 'sent'], 'waitReason.reminder')
+  }
+  if (value.frozen !== undefined && value.frozen !== null) {
+    const frozen = assertRecord(value.frozen, 'frozen')
+    assertString(frozen.reason, 'frozen.reason')
+    assertNullableString(frozen.detail, 'frozen.detail')
+    assertString(frozen.code, 'frozen.code')
+    assertNumber(frozen.since, 'frozen.since')
   }
 
   const member = assertRecord(value.member, 'member')
@@ -281,6 +339,12 @@ export function parseDelegationRecord(value) {
     }
   }
   if (value.resumeBaseStatus !== undefined) assertNullableString(value.resumeBaseStatus, 'resumeBaseStatus')
+  if (value.resumeBaseDelivery !== undefined && value.resumeBaseDelivery !== null) {
+    const base = assertRecord(value.resumeBaseDelivery, 'resumeBaseDelivery')
+    assertOneOf(base.state, DELIVERY_STATES, 'resumeBaseDelivery.state')
+    assertNullableString(base.messageId, 'resumeBaseDelivery.messageId')
+    assertNullableNumber(base.updatedAt, 'resumeBaseDelivery.updatedAt')
+  }
 
   assertArray(value.taskReturns, 'taskReturns')
 
@@ -313,7 +377,12 @@ export function parseDelegationRecord(value) {
   return value
 }
 
-/** Validate one tree record (ready queue owner; queue entries are added by T04). */
+/**
+ * Validate one tree record. `queue` is the per-tree ready FIFO: entries carry
+ * the delegation id, the ready time, the request kind and (for resumes) the
+ * queued resume request id. Order in the array is the insertion order and is
+ * the stable tie-break for equal ready times.
+ */
 export function parseTreeRecord(value) {
   assertRecord(value, 'tree record')
   if (value.schemaVersion !== SCHEMA_VERSION) invalid('schemaVersion', `${SCHEMA_VERSION}`)
@@ -322,9 +391,48 @@ export function parseTreeRecord(value) {
     invalid('nextDelegationNumber', 'a non-negative integer')
   }
   const queue = assertArray(value.queue, 'queue')
-  for (const [index, entry] of queue.entries()) assertRecord(entry, `queue[${index}]`)
+  for (const [index, entry] of queue.entries()) {
+    assertRecord(entry, `queue[${index}]`)
+    assertString(entry.delegationId, `queue[${index}].delegationId`)
+    assertNumber(entry.readyAt, `queue[${index}].readyAt`)
+    if (entry.kind !== undefined) assertOneOf(entry.kind, ['new', 'resume'], `queue[${index}].kind`)
+    if (entry.requestId !== undefined) assertString(entry.requestId, `queue[${index}].requestId`)
+    if (entry.at !== undefined) assertNumber(entry.at, `queue[${index}].at`)
+  }
   assertNumber(value.updatedAt, 'updatedAt')
   return value
+}
+
+/** Validate the Lite-owned settings singleton. */
+export function parseSettingsRecord(value) {
+  assertRecord(value, 'settings record')
+  if (value.schemaVersion !== SCHEMA_VERSION) invalid('schemaVersion', `${SCHEMA_VERSION}`)
+  if (!Number.isInteger(value.revision) || value.revision < 1) invalid('revision', 'a positive integer')
+  if (!Number.isInteger(value.maxUnstartedPerTree) || value.maxUnstartedPerTree < 1) {
+    invalid('maxUnstartedPerTree', 'a positive integer')
+  }
+  if (!Number.isInteger(value.capacityWaitReminderMs) || value.capacityWaitReminderMs < 1) {
+    invalid('capacityWaitReminderMs', 'a positive integer (milliseconds)')
+  }
+  if (!Number.isInteger(value.dependencyWaitReminderMs) || value.dependencyWaitReminderMs < 1) {
+    invalid('dependencyWaitReminderMs', 'a positive integer (milliseconds)')
+  }
+  assertString(value.updatedBy, 'updatedBy')
+  assertNumber(value.updatedAt, 'updatedAt')
+  return value
+}
+
+/** Build the settings record from a complete, validated settings value. */
+export function createSettingsRecord({ maxUnstartedPerTree, capacityWaitReminderMs, dependencyWaitReminderMs, revision = 1, updatedBy = 'default', at }) {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    maxUnstartedPerTree,
+    capacityWaitReminderMs,
+    dependencyWaitReminderMs,
+    revision,
+    updatedBy,
+    updatedAt: at,
+  }
 }
 
 /**
@@ -353,9 +461,9 @@ export function parseTrustRecord(value) {
 export const STORAGE_SPEC = Object.freeze({
   name: DOMAIN_NAME,
   version: DOMAIN_VERSION,
-  // Version 1 records (delegations/trees) are still valid under version 2;
-  // version 2 only adds the `trust` table.
-  compatibleVersions: Object.freeze([1]),
+  // Version 1 records (delegations/trees) are still valid under version 3;
+  // version 2 added `trust` and version 3 adds `settings`.
+  compatibleVersions: Object.freeze([1, 2]),
   layout: LAYOUT,
   tables: {
     [TABLES.delegations]: {
@@ -366,6 +474,9 @@ export const STORAGE_SPEC = Object.freeze({
     },
     [TABLES.trust]: {
       valueSchema: { parse: parseTrustRecord },
+    },
+    [TABLES.settings]: {
+      valueSchema: { parse: parseSettingsRecord },
     },
   },
 })
@@ -465,14 +576,22 @@ export function createDelegationRecord({ delegationId, treeId, role, lifetime, r
       runInBackground: request.runInBackground !== false,
       model: request.model ?? null,
       thinking: request.thinking ?? null,
+      foregroundConverted: null,
     },
     task: {
       text: task.text ?? null,
       teamTaskId: task.teamTaskId ?? null,
       revision: task.revision ?? null,
+      status: task.status ?? null,
+      ownerId: task.ownerId ?? null,
+      ownerName: task.ownerName ?? null,
+      ready: task.ready ?? null,
+      blockedBy: task.blockedBy ?? [],
+      snapshotAt: task.snapshotAt ?? null,
     },
     status: STATUS.PENDING_VALIDATION,
     waitReason: null,
+    frozen: null,
     member: { name: null },
     childSessionId: null,
     execution: {
@@ -502,6 +621,7 @@ export function createDelegationRecord({ delegationId, treeId, role, lifetime, r
     closure: null,
     resumeQueue: [],
     resumeBaseStatus: null,
+    resumeBaseDelivery: null,
     taskReturns: [],
     evidence: [],
     transitions: [],

@@ -165,7 +165,7 @@ test('a known host start failure is reported once with a stable id and no notifi
   const host = await loadedHost()
   host.failNextStart(Object.assign(new Error('subagent limit reached (active child limit: 1)'), {
     name: 'SubagentError',
-    code: 'ACTIVATION_LIMIT_REACHED',
+    code: 'HOST_UNAVAILABLE',
   }))
 
   const receipt = await host.callTool('Agent', AGENT_ARGS, host.root)
@@ -173,8 +173,8 @@ test('a known host start failure is reported once with a stable id and no notifi
   assert.equal(receipt.delegation_id, 'd-1')
   assert.equal(receipt.status, 'failed')
   assert.equal(receipt.next_actor, 'lead')
-  assert.equal(receipt.error_code, 'ACTIVATION_LIMIT_REACHED')
-  assert.match(receipt.message, /failed|limit/i)
+  assert.equal(receipt.error_code, 'HOST_UNAVAILABLE')
+  assert.match(receipt.message, /failed|unavailable|error/i)
   assert.equal(host.notifications.length, 0)
 
   const record = host.storage.records('delegations')[0]
@@ -185,7 +185,7 @@ test('a known host start failure is reported once with a stable id and no notifi
   const result = await host.callTool('AgentControl', { action: 'result', delegation_id: 'd-1' }, host.root)
   assert.equal(result.state, 'final')
   assert.equal(result.outcome, 'failure')
-  assert.match(result.diagnostic, /ACTIVATION_LIMIT_REACHED|limit/i)
+  assert.match(result.diagnostic, /HOST_UNAVAILABLE|unavailable/i)
 })
 
 test('a subagent cannot call Agent, so recursion is denied', async () => {
