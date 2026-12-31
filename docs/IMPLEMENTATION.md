@@ -10,7 +10,7 @@ src/core/                pure rules; no node:* imports, no DSH imports
   errors.js              LiteError { code, message }, describeError/errorCodeOf
   model.js               statuses, record builders, hand-written validators,
                          storage spec, keys, transitions, next-actor guidance
-  roles.js               built-in general-purpose role + roles port
+  roles.js               built-in general-purpose, discovery, precedence, trust
   role-file.js           YAML frontmatter subset, role fields, scope/fingerprints
   authority.js           collaboration/management names, permission intersection
   skills.js              skill allowlist helpers and preload message rendering
@@ -74,7 +74,7 @@ This matches what the installed host requires at its message boundary (`id`, `ro
 
 ## Record model and forward compatibility
 
-`parseDelegationRecord` checks every field this build writes (schemaVersion, ids, role/trust snapshot, lifetime, request, task, status, member, childSessionId, execution, delivery, result, retention, taskReturns, evidence, transitions, timestamps) and deliberately allows additional fields, so T02–T10 can add fields without a migration. A breaking change bumps `SCHEMA_VERSION` and `DOMAIN_VERSION` together. `validateStorageSpec` mirrors the host's `defineDomain` checks (unit-name regex, non-negative integer version, layout, table names, `valueSchema.parse`) because this build cannot import `@deepseek-ai/dsh-storage-domain`.
+`parseDelegationRecord` checks every field this build writes (schemaVersion, ids, role/trust snapshot plus optional role scope/fingerprint/project root, lifetime, request incl. model/thinking, task, status, member, childSessionId, execution, delivery, result, retention, taskReturns, evidence, transitions, timestamps) and deliberately allows additional fields, so T03–T10 can add fields without a migration. A breaking change bumps `SCHEMA_VERSION` and `DOMAIN_VERSION` together. `validateStorageSpec` mirrors the host's `defineDomain` checks (unit-name regex, non-negative integer version, layout, `compatibleVersions`, table names, `valueSchema.parse`) because this build cannot import `@deepseek-ai/dsh-storage-domain`.
 
 Every transition goes through `applyTransition`, which appends an evidence entry (`id`, `kind`, `at`, `reason`, `callerScope`, `ref`) and a transition (`from`, `to`, `reason`, `callerScope`, `evidenceIds`), and never mutates the input record.
 

@@ -450,3 +450,17 @@ test('roles lists usable dedicated roles before general-purpose so the Lead pref
   assert.equal(receipt.roles.filter(role => role.name === 'general-purpose').length, 1)
   assert.equal(receipt.roles.findIndex(role => role.name === 'general-purpose') > 0, true)
 })
+
+test('general-purpose stays inside the bounded roles list with a large catalog', async () => {
+  const host = await loadedHost()
+  for (let index = 0; index < 105; index++) {
+    const name = `dedicated-${String(index).padStart(3, '0')}`
+    host.setRoleFile('user', `${name}.md`, roleFile({ name }))
+  }
+  const receipt = await roles(host)
+  assert.equal(receipt.roles.length, 100)
+  assert.equal(receipt.truncated, true)
+  assert.equal(receipt.total, 106)
+  assert.equal(receipt.roles.some(role => role.name === 'general-purpose'), true)
+  assert.equal(receipt.roles[0].name.startsWith('dedicated-'), true)
+})

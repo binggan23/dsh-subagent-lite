@@ -592,7 +592,15 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
     const dedicated = all.filter(role => role.effective === true && role.source !== 'builtin')
     const builtin = all.filter(role => role.source === 'builtin')
     const unusable = all.filter(role => role.effective !== true && role.source !== 'builtin')
-    const ordered = [...dedicated, ...builtin, ...unusable]
+    // Keep general-purpose inside the bound even when a large catalog of
+    // dedicated roles exists; the Lead must always be able to see it.
+    const dedicatedLimit = Math.max(0, LIMITS.ROLE_LIST_MAX - builtin.length)
+    const ordered = [
+      ...dedicated.slice(0, dedicatedLimit),
+      ...builtin,
+      ...dedicated.slice(dedicatedLimit),
+      ...unusable,
+    ]
     const effectiveCount = dedicated.length + builtin.length
     const views = ordered.slice(0, LIMITS.ROLE_LIST_MAX).map(roleView)
     return {
@@ -619,7 +627,16 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
       throw new LiteError('ROLE_UNAVAILABLE', 'This delegation has no recorded role and cannot be continued safely.')
     }
     const source = record.role.source ?? 'builtin'
-    const projectRoot = record.role.projectRoot ?? await host.projectRoot(caller, signal)
+    let currentRoot
+    try {
+      currentRoot = await host.projectRoot(caller, signal)
+    } catch (error) {
+      throw new LiteError('PROJECT_CHANGED', `The current project could not be resolved for continuation: ${describeError(error)}`, { cause: error })
+    }
+    if (typeof record.role.projectRoot === 'string' && record.role.projectRoot !== '' && currentRoot !== record.role.projectRoot) {
+      throw new LiteError('PROJECT_CHANGED', `This delegation was granted in project ${JSON.stringify(record.role.projectRoot)} but the tree now runs in ${JSON.stringify(currentRoot)}. It cannot be continued with the old role grant; resume it explicitly in the original project or create a new delegation.`)
+    }
+    const projectRoot = record.role.projectRoot ?? currentRoot
     const facts = await host.roleFacts(caller, projectRoot, signal)
     let resolved
     if (typeof roles.getForSource === 'function') {
