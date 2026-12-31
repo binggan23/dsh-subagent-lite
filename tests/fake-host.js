@@ -14,6 +14,7 @@ export const NATIVE_TOOL_NAMES = [
   'wait_agent',
   'team_task_create',
   'team_task_list',
+  'team_task_get',
   'team_task_update',
 ]
 
@@ -117,7 +118,13 @@ export function createFakeHost(options = {}) {
   const interruptCalls = []
   const agentParents = new Map()
   const rootList = []
-  const tasks = (options.tasks ?? [
+  const boards = new Map()
+  const taskUpdates = []
+  const taskUpdateRules = []
+  let pendingTaskUpdateHold = null
+  let pendingBeforeTaskUpdate = null
+  let pendingAfterTaskList = null
+  const initialTasks = (options.tasks ?? [
     { id: 'task-1', revision: 1, subject: 'task-1', description: '', status: 'pending', blockedBy: [], writeScopes: [], ownerId: null },
   ]).map(task => ({
     id: task.id,
@@ -403,6 +410,10 @@ export function createFakeHost(options = {}) {
   function addRoot({ id } = {}) {
     const agent = addAgent({ id: id ?? `root-${++rootSeq}`, parent: null })
     rootList.push(agent)
+    // The first root owns the configured board; other trees start empty.
+    boards.set(agent.id, rootList.length === 1
+      ? initialTasks.map(task => structuredClone(task))
+      : [])
     emit('agent/created', { agent, source: 'startup' })
     return agent
   }
@@ -659,6 +670,56 @@ export function createFakeHost(options = {}) {
         },
       })
     }
+    // Real native Team tools: CAS updates and reads through the caller's board.
+    const namedTaskView = (view) => {
+      const { ownerId, ownerName, ...rest } = view
+      const owner = ownerId === undefined || ownerId === null
+        ? undefined
+        : ownerName ?? agentsById.get(ownerId)?.memberName ?? ownerId
+      return owner === undefined ? rest : { ...rest, owner }
+    }
+    toolRegistry.set('team_task_update', {
+      name: 'team_task_update',
+      description: 'fake native team_task_update (compare-and-set)',
+      parameters: { type: 'object', additionalProperties: true },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+      },
+      host: 'independent',
+      async execute(args, exec) {
+        let owner
+        if (args?.owner !== undefined) {
+          const target = [...agentsById.values()].find(agent => agent.memberName === args.owner || agent.id === args.owner)
+          if (target === undefined) throw hostError('TeamError', 'TEAM_MEMBER_NOT_FOUND', `agent "${args.owner}" is not a member`)
+          owner = target.id
+        }
+        const task = await agentTeams.updateTask(exec?.agent, {
+          taskId: args?.task_id,
+          expectedRevision: args?.expected_revision,
+          action: args?.action,
+          ...(args?.subject === undefined ? {} : { subject: args.subject }),
+          ...(args?.description === undefined ? {} : { description: args.description }),
+          ...(args?.blocked_by === undefined ? {} : { blockedBy: args.blocked_by }),
+          ...(args?.write_scopes === undefined ? {} : { writeScopes: args.write_scopes }),
+          ...(owner === undefined ? {} : { owner }),
+        })
+        return namedTaskView(task)
+      },
+    })
+    toolRegistry.set('team_task_get', {
+      name: 'team_task_get',
+      description: 'fake native team_task_get',
+      parameters: { type: 'object', additionalProperties: true },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+      },
+      host: 'independent',
+      async execute(args, exec) {
+        return namedTaskView(agentTeams.getTask(exec?.agent, args?.task_id))
+      },
+    })
     for (const name of BUSINESS_TOOL_NAMES) {
       toolRegistry.set(name, {
         name,
@@ -950,15 +1011,29 @@ export function createFakeHost(options = {}) {
   }
 
   // ---- Agent Teams board (fake native board) -----------------------------
-  function findTask(id) {
-    return tasks.find(task => task.id === id)
+  function defaultBoardRoot() {
+    return rootList[0]
   }
 
-  function taskReady(task) {
-    return task.status === 'pending' && (task.blockedBy ?? []).every(id => findTask(id)?.status === 'completed')
+  function taskBoardOf(root) {
+    if (root === undefined || root === null) return []
+    let board = boards.get(root.id)
+    if (board === undefined) {
+      board = []
+      boards.set(root.id, board)
+    }
+    return board
   }
 
-  function taskView(task) {
+  function findTask(root, id) {
+    return taskBoardOf(root).find(task => task.id === id)
+  }
+
+  function taskReady(root, task) {
+    return task.status === 'pending' && (task.blockedBy ?? []).every(id => findTask(root, id)?.status === 'completed')
+  }
+
+  function taskView(root, task) {
     const owner = task.ownerId === null || task.ownerId === undefined ? undefined : agentsById.get(task.ownerId)
     return {
       id: task.id,
@@ -969,17 +1044,16 @@ export function createFakeHost(options = {}) {
       blockedBy: [...(task.blockedBy ?? [])],
       writeScopes: [...(task.writeScopes ?? [])],
       ...(task.ownerId === null || task.ownerId === undefined ? {} : { ownerId: task.ownerId, ownerName: owner?.memberName ?? task.ownerId }),
-      ready: taskReady(task),
+      ready: taskReady(root, task),
       writeScopeWarnings: [],
     }
   }
 
-  function emitTeamTask(task, action) {
-    const root = rootList[0]
+  function emitTeamTask(root, task, action) {
     if (root !== undefined) emitSessionEvent(root, 'team/task', { taskId: task.id, revision: task.revision, action })
   }
 
-  function bumpTask(task, patch, action) {
+  function bumpTask(root, task, patch, action) {
     if (patch.subject !== undefined) task.subject = patch.subject
     if (patch.description !== undefined) task.description = patch.description
     if (patch.status !== undefined) task.status = patch.status
@@ -987,8 +1061,29 @@ export function createFakeHost(options = {}) {
     if (patch.writeScopes !== undefined) task.writeScopes = [...patch.writeScopes]
     if (patch.ownerId !== undefined) task.ownerId = patch.ownerId
     task.revision += 1
-    emitTeamTask(task, action ?? 'edit')
-    return taskView(task)
+    emitTeamTask(root, task, action ?? 'edit')
+    return taskView(root, task)
+  }
+
+  function takeTaskUpdateRule(action) {
+    for (const rule of taskUpdateRules) {
+      if (rule.action !== undefined && rule.action !== action) continue
+      rule.remaining -= 1
+      if (rule.remaining <= 0) taskUpdateRules.splice(taskUpdateRules.indexOf(rule), 1)
+      return rule
+    }
+    return undefined
+  }
+
+  function recordTaskUpdate(caller, request, ok, code) {
+    taskUpdates.push({
+      callerId: caller?.id ?? null,
+      taskId: request?.taskId ?? null,
+      action: request?.action ?? null,
+      expectedRevision: request?.expectedRevision ?? null,
+      ok,
+      ...(code === undefined ? {} : { code }),
+    })
   }
 
   const agentTeams = {
@@ -998,20 +1093,31 @@ export function createFakeHost(options = {}) {
       return teamsEnabledByRoot.get(root.id) === true
     },
     getTask(caller, id) {
-      rootOfAgent(caller)
-      const task = findTask(id)
+      const root = rootOfAgent(caller)
+      const task = findTask(root, id)
       if (task === undefined) throw hostError('TeamError', 'TEAM_TASK_NOT_FOUND', `team task ${id} not found`)
-      return taskView(task)
+      return taskView(root, task)
     },
     listTasks(caller) {
-      rootOfAgent(caller)
-      return tasks.filter(task => task.status !== 'deleted').map(taskView)
+      const root = rootOfAgent(caller)
+      const views = taskBoardOf(root).filter(task => task.status !== 'deleted').map(task => taskView(root, task))
+      if (pendingAfterTaskList !== null) {
+        const hook = pendingAfterTaskList
+        pendingAfterTaskList = null
+        try {
+          hook({ caller, rootId: root.id })
+        } catch (error) {
+          logs.push({ level: 'error', message: 'afterNextTaskList hook failed', error })
+        }
+      }
+      return views
     },
     async createTask(caller, request) {
-      rootOfAgent(caller)
-      const numeric = tasks.map(task => Number(String(task.id).replace(/^task-/, '')) || 0)
+      const root = rootOfAgent(caller)
+      const board = taskBoardOf(root)
+      const numeric = board.map(task => Number(String(task.id).replace(/^task-/, '')) || 0)
       const id = request?.id ?? `task-${Math.max(0, ...numeric) + 1}`
-      if (findTask(id) !== undefined) throw hostError('TeamError', 'TEAM_INVALID_ARGUMENT', `task ${id} already exists`)
+      if (findTask(root, id) !== undefined) throw hostError('TeamError', 'TEAM_INVALID_ARGUMENT', `task ${id} already exists`)
       const task = {
         id,
         revision: 1,
@@ -1022,44 +1128,125 @@ export function createFakeHost(options = {}) {
         writeScopes: [...(request?.writeScopes ?? [])],
         ownerId: null,
       }
-      tasks.push(task)
-      emitTeamTask(task, 'create')
-      return taskView(task)
+      board.push(task)
+      emitTeamTask(root, task, 'create')
+      return taskView(root, task)
     },
     async updateTask(caller, request) {
       const root = rootOfAgent(caller)
-      const task = findTask(request?.taskId)
-      if (task === undefined) throw hostError('TeamError', 'TEAM_TASK_NOT_FOUND', `team task ${request?.taskId} not found`)
-      if (task.revision !== request?.expectedRevision) throw hostError('TeamError', 'TEAM_TASK_STALE_REVISION', `stale revision for ${task.id}`)
-      if (task.status === 'deleted') throw hostError('TeamError', 'TEAM_TASK_DELETED', `task ${task.id} is deleted`)
+      if (pendingTaskUpdateHold !== null) {
+        const hold = pendingTaskUpdateHold
+        pendingTaskUpdateHold = null
+        await hold.promise
+      }
+      if (pendingBeforeTaskUpdate !== null) {
+        const hook = pendingBeforeTaskUpdate
+        pendingBeforeTaskUpdate = null
+        await hook({ caller, request })
+      }
+      const board = taskBoardOf(root)
+      const task = findTask(root, request?.taskId)
+      const fail = (code, message) => {
+        recordTaskUpdate(caller, request, false, code)
+        return hostError('TeamError', code, message)
+      }
+      if (task === undefined) throw fail('TEAM_TASK_NOT_FOUND', `team task ${request?.taskId} not found`)
+      if (task.revision !== request?.expectedRevision) {
+        throw fail('TEAM_TASK_STALE_REVISION', `stale revision for ${task.id}: expected ${request?.expectedRevision}, current is ${task.revision}`)
+      }
+      if (task.status === 'deleted') throw fail('TEAM_TASK_DELETED', `task ${task.id} is deleted`)
       const lead = caller === root
       const owner = task.ownerId === caller.id
-      if (!lead && !owner) throw hostError('TeamError', 'TEAM_TASK_UNAUTHORIZED', 'team task update requires the Lead or the current owner')
+      const authorizeOwner = () => {
+        if (!lead && !owner) throw fail('TEAM_TASK_UNAUTHORIZED', 'team task update requires the Lead or the current owner')
+      }
       const action = request.action
+      let patch
+      let resultAction = action
       if (action === 'claim') {
-        if (task.ownerId !== null && task.ownerId !== caller.id) throw hostError('TeamError', 'TEAM_TASK_ALREADY_CLAIMED', 'task already claimed')
-        if (task.status !== 'pending' || !taskReady(task)) throw hostError('TeamError', 'TEAM_TASK_BLOCKED', 'task is not claimable')
-        return bumpTask(task, { status: 'in_progress', ownerId: caller.id }, 'claim')
-      }
-      if (action === 'release') return bumpTask(task, { status: 'pending', ownerId: null }, 'release')
-      if (action === 'complete') {
-        if (task.status !== 'in_progress') throw hostError('TeamError', 'TEAM_TASK_INVALID_TRANSITION', 'complete requires in_progress')
-        return bumpTask(task, { status: 'completed' }, 'complete')
-      }
-      if (action === 'reopen') return bumpTask(task, { status: 'pending', ownerId: null }, 'reopen')
-      if (action === 'edit') return bumpTask(task, request, 'edit')
-      if (action === 'set_dependencies') return bumpTask(task, { blockedBy: request.blockedBy }, 'set_dependencies')
-      if (action === 'reassign') {
-        if (!lead) throw hostError('TeamError', 'TEAM_LEAD_REQUIRED', 'reassign requires the Lead')
-        return bumpTask(task, { ownerId: request.owner ?? null }, 'reassign')
-      }
-      if (action === 'delete') {
-        if (tasks.some(other => other.id !== task.id && (other.blockedBy ?? []).includes(task.id))) {
-          throw hostError('TeamError', 'TEAM_TASK_HAS_DEPENDENTS', 'another task depends on this one')
+        if (task.ownerId !== null && task.ownerId !== undefined && task.ownerId !== caller.id) {
+          throw fail('TEAM_TASK_ALREADY_CLAIMED', `team task ${task.id} is owned by another member`)
         }
-        return bumpTask(task, { status: 'deleted' }, 'delete')
+        if (task.status !== 'pending' || !taskReady(root, task)) {
+          throw fail('TEAM_TASK_BLOCKED', `team task ${task.id} is not claimable (${task.status})`)
+        }
+        patch = { status: 'in_progress', ownerId: caller.id }
+      } else if (action === 'release') {
+        authorizeOwner()
+        if (task.status !== 'in_progress') throw fail('TEAM_TASK_INVALID_TRANSITION', 'only an in-progress task can be released')
+        patch = { status: 'pending', ownerId: null }
+      } else if (action === 'complete') {
+        authorizeOwner()
+        if (task.status !== 'in_progress') throw fail('TEAM_TASK_INVALID_TRANSITION', 'complete requires in_progress')
+        patch = { status: 'completed' }
+      } else if (action === 'reopen') {
+        authorizeOwner()
+        if (task.status !== 'completed') throw fail('TEAM_TASK_INVALID_TRANSITION', 'reopen requires completed')
+        patch = { status: 'pending', ownerId: null }
+      } else if (action === 'edit') {
+        authorizeOwner()
+        if (request.subject === undefined && request.description === undefined && request.writeScopes === undefined) {
+          throw fail('TEAM_INVALID_ARGUMENT', 'task edit requires subject, description, or write_scopes')
+        }
+        patch = {
+          ...(request.subject === undefined ? {} : { subject: request.subject }),
+          ...(request.description === undefined ? {} : { description: request.description }),
+          ...(request.writeScopes === undefined ? {} : { writeScopes: request.writeScopes }),
+        }
+      } else if (action === 'set_dependencies') {
+        authorizeOwner()
+        if (!Array.isArray(request.blockedBy)) throw fail('TEAM_INVALID_ARGUMENT', 'set_dependencies requires blocked_by')
+        for (const blocker of request.blockedBy) {
+          if (blocker === task.id) throw fail('TEAM_TASK_DEPENDENCY_CYCLE', 'a team task cannot block itself')
+          if (findTask(root, blocker) === undefined) throw fail('TEAM_TASK_NOT_FOUND', `blocker task ${blocker} not found`)
+        }
+        const seen = new Set()
+        if (request.blockedBy.some(id => (seen.has(id) ? true : (seen.add(id), false)))) {
+          throw fail('TEAM_INVALID_ARGUMENT', 'duplicate blocker')
+        }
+        patch = { blockedBy: [...request.blockedBy] }
+      } else if (action === 'reassign') {
+        if (!lead) throw fail('TEAM_LEAD_REQUIRED', 'reassign requires the Lead')
+        if (task.status !== 'pending' && task.status !== 'in_progress') {
+          throw fail('TEAM_TASK_INVALID_TRANSITION', 'only a pending or in-progress task can be reassigned')
+        }
+        if (request.owner === undefined) {
+          patch = { status: 'pending', ownerId: null }
+        } else {
+          if (!taskReady(root, task)) throw fail('TEAM_TASK_BLOCKED', `team task ${task.id} is blocked`)
+          const target = agentsById.get(request.owner)
+          if (target === undefined) throw fail('TEAM_MEMBER_NOT_FOUND', `agent ${request.owner} is not a member`)
+          let targetRoot
+          try {
+            targetRoot = rootOfAgent(target)
+          } catch {
+            throw fail('TEAM_MEMBER_NOT_FOUND', `agent ${request.owner} is not a member`)
+          }
+          if (targetRoot !== root) throw fail('TEAM_MEMBER_NOT_FOUND', `agent ${request.owner} is not a descendant of this board root`)
+          patch = { status: 'in_progress', ownerId: target.id }
+        }
+      } else if (action === 'delete') {
+        authorizeOwner()
+        if (board.some(other => other.id !== task.id && other.status !== 'deleted' && (other.blockedBy ?? []).includes(task.id))) {
+          throw fail('TEAM_TASK_HAS_DEPENDENTS', 'another task depends on this one')
+        }
+        patch = { status: 'deleted' }
+      } else {
+        throw fail('TEAM_INVALID_ARGUMENT', `unknown team action ${action}`)
       }
-      throw hostError('TeamError', 'TEAM_INVALID_ARGUMENT', `unknown team action ${action}`)
+      const rule = takeTaskUpdateRule(action)
+      if (rule !== undefined && rule.mode === 'error') {
+        const code = rule.code ?? 'TEAM_TASK_PERSISTENCE_UNCONFIRMED'
+        recordTaskUpdate(caller, request, false, code)
+        throw hostError('TeamError', code, `simulated task write rejection (${code})`)
+      }
+      const view = bumpTask(root, task, patch, resultAction)
+      if (rule !== undefined && rule.mode === 'unknown') {
+        recordTaskUpdate(caller, request, false, 'TEAM_TASK_PERSISTENCE_UNCONFIRMED')
+        throw hostError('TeamError', 'TEAM_TASK_PERSISTENCE_UNCONFIRMED', `task "${task.id}" revision ${task.revision} is visible, but persistence was not confirmed; read the task before retrying`)
+      }
+      recordTaskUpdate(caller, request, true)
+      return view
     },
   }
 
@@ -1242,7 +1429,10 @@ export function createFakeHost(options = {}) {
     activations,
     concludedTurns,
     interruptCalls,
-    tasks,
+    taskUpdates,
+    get tasks() {
+      return taskBoardOf(defaultBoardRoot())
+    },
     executedTools,
     sideEffects,
     skills,
@@ -1303,9 +1493,9 @@ export function createFakeHost(options = {}) {
       conversation.push({ text, open: open === true })
       return conversation.length
     },
-    addTask(task) {
+    addTask(task, { root = defaultBoardRoot() } = {}) {
       const id = task.id
-      if (findTask(id) !== undefined) throw new Error(`fake-host: task ${id} already exists`)
+      if (findTask(root, id) !== undefined) throw new Error(`fake-host: task ${id} already exists`)
       const stored = {
         id,
         revision: task.revision ?? 1,
@@ -1316,28 +1506,69 @@ export function createFakeHost(options = {}) {
         writeScopes: [...(task.writeScopes ?? [])],
         ownerId: task.ownerId ?? null,
       }
-      tasks.push(stored)
-      emitTeamTask(stored, 'create')
-      return taskView(stored)
+      taskBoardOf(root).push(stored)
+      emitTeamTask(root, stored, 'create')
+      return taskView(root, stored)
     },
-    updateTask(id, patch) {
-      const task = findTask(id)
+    updateTask(id, patch, { root = defaultBoardRoot() } = {}) {
+      const task = findTask(root, id)
       if (task === undefined) throw new Error(`fake-host: no task ${id}`)
-      return bumpTask(task, patch, patch.action ?? 'edit')
+      return bumpTask(root, task, patch, patch.action ?? 'edit')
     },
-    claimTask(id, agent) {
-      const task = findTask(id)
+    claimTask(id, agent, { root } = {}) {
+      let boardRoot = root
+      if (boardRoot === undefined && agent !== undefined && agent !== null && typeof agent === 'object') {
+        try {
+          boardRoot = rootOfAgent(agent)
+        } catch {
+          boardRoot = defaultBoardRoot()
+        }
+      }
+      if (root === undefined) boardRoot = boardRoot ?? defaultBoardRoot()
+      const task = findTask(boardRoot, id)
       if (task === undefined) throw new Error(`fake-host: no task ${id}`)
-      return bumpTask(task, { ownerId: agent?.id ?? agent, status: 'in_progress' }, 'claim')
+      return bumpTask(boardRoot, task, { ownerId: agent?.id ?? agent, status: 'in_progress' }, 'claim')
     },
-    completeTask(id) {
-      const task = findTask(id)
+    completeTask(id, { root = defaultBoardRoot() } = {}) {
+      const task = findTask(root, id)
       if (task === undefined) throw new Error(`fake-host: no task ${id}`)
-      return bumpTask(task, { status: 'completed' }, 'complete')
+      return bumpTask(root, task, { status: 'completed' }, 'complete')
     },
-    getTask(id) {
-      const task = findTask(id)
-      return task === undefined ? undefined : taskView(task)
+    getTask(id, { root = defaultBoardRoot() } = {}) {
+      const task = findTask(root, id)
+      return task === undefined ? undefined : taskView(root, task)
+    },
+    /** Test hook: force the next native task update into a persistence-unknown or rejected outcome. */
+    failNextTaskUpdate(rule = {}) {
+      taskUpdateRules.push({
+        mode: rule.mode ?? 'unknown',
+        ...(rule.code === undefined ? {} : { code: rule.code }),
+        ...(rule.action === undefined ? {} : { action: rule.action }),
+        remaining: rule.times ?? 1,
+      })
+      return host
+    },
+    /** Test hook: pause the next native task update (claim) until released. */
+    holdNextTaskUpdate() {
+      let release
+      const promise = new Promise((resolve) => { release = resolve })
+      pendingTaskUpdateHold = { promise }
+      return {
+        release: () => {
+          pendingTaskUpdateHold = null
+          release()
+        },
+      }
+    },
+    /** Test hook: run one mutation just before the next native task update checks its CAS revision. */
+    beforeNextTaskUpdate(hook) {
+      pendingBeforeTaskUpdate = hook
+      return host
+    },
+    /** Test hook: run once right after the next board listing snapshot is computed. */
+    afterNextTaskList(hook) {
+      pendingAfterTaskList = hook
+      return host
     },
     setTeamsEnabled(enabled) {
       for (const root of rootList) {
@@ -1442,7 +1673,7 @@ export function createFakeHost(options = {}) {
         startCalls: startCalls.length,
         messageCalls: messageCalls.length,
         notifications: notifications.length,
-        tasks: JSON.stringify(tasks),
+        tasks: JSON.stringify(taskBoardOf(defaultBoardRoot())),
         writes: storage.writes.length,
         agentCount: agentsById.size,
       }

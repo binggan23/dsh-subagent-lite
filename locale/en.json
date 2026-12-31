@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Subagent lite",
-    "description": "Managed delegation for DSH subagents: stable delegation ids, reliable background results, status and role queries, and one controlled creation entry.",
+    "description": "Managed delegation for DSH subagents: stable delegation ids, reliable background results, status and role queries, one controlled creation entry, native Teams task claiming, and safe terminal-failure returns.",
     "detail": "docs/DETAIL.md"
   }
 }

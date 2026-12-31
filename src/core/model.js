@@ -285,6 +285,7 @@ export function parseDelegationRecord(value) {
   assertNumber(result.version, 'result.version')
   if (result.outcome !== null) assertOneOf(result.outcome, ['success', 'failure'], 'result.outcome')
   assertNullableString(result.stopReason, 'result.stopReason')
+  if (result.failureKind !== undefined) assertNullableString(result.failureKind, 'result.failureKind')
   assertNullableString(result.summary, 'result.summary')
   assertNullableString(result.diagnostic, 'result.diagnostic')
   assertNullableNumber(result.returnedAt, 'result.returnedAt')
@@ -352,6 +353,44 @@ export function parseDelegationRecord(value) {
   }
 
   assertArray(value.taskReturns, 'taskReturns')
+  for (const [index, entry] of value.taskReturns.entries()) {
+    assertRecord(entry, `taskReturns[${index}]`)
+    assertString(entry.taskId, `taskReturns[${index}].taskId`)
+    assertString(entry.outcome, `taskReturns[${index}].outcome`)
+    assertNumber(entry.at, `taskReturns[${index}].at`)
+    if (entry.revision !== undefined) assertNullableNumber(entry.revision, `taskReturns[${index}].revision`)
+    if (entry.reason !== undefined) assertNullableString(entry.reason, `taskReturns[${index}].reason`)
+    if (entry.evidence !== undefined) assertNullableString(entry.evidence, `taskReturns[${index}].evidence`)
+  }
+  if (value.taskClaim !== undefined && value.taskClaim !== null) {
+    const claim = assertRecord(value.taskClaim, 'taskClaim')
+    assertString(claim.state, 'taskClaim.state')
+    assertNumber(claim.at, 'taskClaim.at')
+    if (claim.code !== undefined) assertNullableString(claim.code, 'taskClaim.code')
+    if (claim.detail !== undefined) assertNullableString(claim.detail, 'taskClaim.detail')
+    if (claim.revision !== undefined) assertNullableNumber(claim.revision, 'taskClaim.revision')
+    if (claim.ownerId !== undefined) assertNullableString(claim.ownerId, 'taskClaim.ownerId')
+    if (claim.persistence !== undefined) assertNullableString(claim.persistence, 'taskClaim.persistence')
+  }
+  if (value.openTasks !== undefined) {
+    assertArray(value.openTasks, 'openTasks')
+    for (const [index, entry] of value.openTasks.entries()) {
+      assertRecord(entry, `openTasks[${index}]`)
+      assertString(entry.taskId, `openTasks[${index}].taskId`)
+      if (entry.revision !== undefined) assertNullableNumber(entry.revision, `openTasks[${index}].revision`)
+      if (entry.status !== undefined) assertNullableString(entry.status, `openTasks[${index}].status`)
+    }
+  }
+  if (value.taskBlocks !== undefined) {
+    assertArray(value.taskBlocks, 'taskBlocks')
+    for (const [index, entry] of value.taskBlocks.entries()) {
+      assertRecord(entry, `taskBlocks[${index}]`)
+      assertString(entry.taskId, `taskBlocks[${index}].taskId`)
+      assertNumber(entry.at, `taskBlocks[${index}].at`)
+      assertString(entry.reason, `taskBlocks[${index}].reason`)
+      if (entry.code !== undefined) assertNullableString(entry.code, `taskBlocks[${index}].code`)
+    }
+  }
 
   const evidence = assertArray(value.evidence, 'evidence')
   for (const [index, entry] of evidence.entries()) {
@@ -620,6 +659,9 @@ export function createDelegationRecord({ delegationId, treeId, role, lifetime, r
       evidenceId: null,
     },
     retention: { resultReturnedAt: null, baseLeadStep: null, minLeadSteps: null },
+    taskClaim: null,
+    openTasks: [],
+    taskBlocks: [],
     handoff: null,
     stop: null,
     acceptance: null,

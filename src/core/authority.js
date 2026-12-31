@@ -9,7 +9,14 @@ export const COLLABORATION_TOOL_NAMES = Object.freeze([
   'list_agents',
   'wait_agent',
   'team_task_list',
+  'team_task_get',
 ])
+
+/** Native board mutation tool that stays hidden unless a member is bound to its task. */
+export const TASK_TOOL_UPDATE_NAME = 'team_task_update'
+
+/** Board actions a bound member may perform on its own authorized task. */
+export const AUTHORIZED_TASK_ACTIONS = Object.freeze(['complete'])
 
 /** Management authority a role can never grant and a subagent can never hold. */
 export const MANAGEMENT_TOOL_NAMES = Object.freeze([
@@ -19,7 +26,7 @@ export const MANAGEMENT_TOOL_NAMES = Object.freeze([
   'subagent',
   'subagent_fork',
   'team_task_create',
-  'team_task_update',
+  TASK_TOOL_UPDATE_NAME,
 ])
 
 /**
@@ -31,7 +38,7 @@ export const SUBAGENT_DENIED_TOOL_NAMES = Object.freeze([
   'Agent',
   'interrupt_agent',
   'team_task_create',
-  'team_task_update',
+  TASK_TOOL_UPDATE_NAME,
   'subagent',
   'subagent_fork',
 ])

@@ -132,6 +132,221 @@ function createHostPort(ctx, runtime = {}) {
     }))
   }
 
+  function taskViewOf(task) {
+    if (task === undefined || task === null) return null
+    return {
+      id: task.id,
+      revision: task.revision,
+      subject: task.subject,
+      status: task.status,
+      blockedBy: Array.isArray(task.blockedBy) ? [...task.blockedBy] : [],
+      ownerId: task.ownerId ?? null,
+      ownerName: task.ownerName ?? null,
+      ready: task.ready === true,
+    }
+  }
+
+  function memberTree(info) {
+    const agents = readService(ctx, 'agents')
+    const subagents = readService(ctx, 'subagents')
+    if (agents === undefined || typeof agents.get !== 'function'
+      || subagents === undefined || typeof subagents.rootOf !== 'function') return undefined
+    for (const id of [info?.id, info?.parentSessionId]) {
+      if (typeof id !== 'string' || id === '') continue
+      const agent = agents.get(id)
+      if (agent === undefined || agent === null) continue
+      try {
+        const root = subagents.rootOf(agent)
+        if (root !== undefined && root !== null) {
+          return { treeId: root.id, caller: { id: root.id, rootId: root.id, agent: root, root } }
+        }
+      } catch {
+        // try the parent next
+      }
+    }
+    return undefined
+  }
+
+  async function taskFactsOf(caller, taskId) {
+    const teams = readService(ctx, 'agentTeams')
+    if (teams === undefined || teams === null || typeof teams.getTask !== 'function') {
+      return { available: false, enabled: false, reason: 'TEAMS_UNAVAILABLE', task: null }
+    }
+    const agent = agentOf(caller)
+    let enabled
+    try {
+      enabled = typeof teams.isEnabled === 'function' ? teams.isEnabled(agent) === true : true
+    } catch (error) {
+      return { available: false, enabled: false, reason: errorCodeOf(error) ?? 'TEAMS_UNAVAILABLE', task: null }
+    }
+    if (!enabled) return { available: true, enabled: false, reason: 'TEAMS_DISABLED', task: null }
+    try {
+      const task = await teams.getTask(agent, taskId)
+      if (task === undefined || task === null) return { available: true, enabled: true, task: null }
+      let ready = task.ready === true
+      if (typeof task.ready !== 'boolean') ready = false
+      return { available: true, enabled: true, task: { ...taskViewOf(task), ready } }
+    } catch (error) {
+      if (errorCodeOf(error) === 'TEAM_TASK_NOT_FOUND') return { available: true, enabled: true, task: null }
+      return { available: false, enabled: true, reason: errorCodeOf(error) ?? 'TASK_LOOKUP_FAILED', task: null }
+    }
+  }
+
+  async function listBoardTasksOf(caller) {
+    const teams = readService(ctx, 'agentTeams')
+    if (teams === undefined || teams === null || typeof teams.listTasks !== 'function') {
+      return { available: false, enabled: false, reason: 'TEAMS_UNAVAILABLE', tasks: [] }
+    }
+    const agent = agentOf(caller)
+    let enabled
+    try {
+      enabled = typeof teams.isEnabled === 'function' ? teams.isEnabled(agent) === true : true
+    } catch (error) {
+      return { available: false, enabled: false, reason: errorCodeOf(error) ?? 'TEAMS_UNAVAILABLE', tasks: [] }
+    }
+    if (!enabled) return { available: true, enabled: false, reason: 'TEAMS_DISABLED', tasks: [] }
+    try {
+      const listed = await teams.listTasks(agent)
+      return {
+        available: true,
+        enabled: true,
+        tasks: (Array.isArray(listed) ? listed : []).map(taskViewOf),
+      }
+    } catch (error) {
+      return { available: false, enabled: true, reason: errorCodeOf(error) ?? 'TASK_LIST_FAILED', tasks: [] }
+    }
+  }
+
+  async function releaseTaskOf({ caller, treeId, memberId, taskId, expectedRevision }) {
+    const teams = readService(ctx, 'agentTeams')
+    const agents = readService(ctx, 'agents')
+    const subagents = readService(ctx, 'subagents')
+    if (teams === undefined || teams === null || typeof teams.updateTask !== 'function') {
+      return { ok: false, code: 'TEAMS_UNAVAILABLE', detail: 'the native Agent Teams service is not available' }
+    }
+    let actor
+    const root = caller?.agent ?? (typeof treeId === 'string' ? agents?.get?.(treeId) : undefined)
+    if (root !== undefined && root !== null) {
+      try {
+        if (subagents?.rootOf?.(root) === root) actor = root
+      } catch {
+        // fall through to the member
+      }
+    }
+    if (actor === undefined && typeof memberId === 'string') {
+      const member = agents?.get?.(memberId)
+      if (member !== undefined && member !== null) {
+        try {
+          if (subagents?.rootOf?.(member) !== undefined) actor = member
+        } catch {
+          // no live authorized caller
+        }
+      }
+    }
+    if (actor === undefined) {
+      return { ok: false, code: 'TASK_RETURN_UNAVAILABLE', detail: 'no live authorized Lead or member can write to the task board' }
+    }
+    try {
+      const task = await teams.updateTask(actor, { taskId, expectedRevision, action: 'release' })
+      return { ok: true, task: taskViewOf(task), actorId: actor.id }
+    } catch (error) {
+      return { ok: false, code: errorCodeOf(error) ?? 'TASK_RETURN_FAILED', detail: describeError(error), actorId: actor.id }
+    }
+  }
+
+  async function claimBoundTask(caller, request, activation) {
+    const taskId = request.task?.teamTaskId
+    if (typeof taskId !== 'string' || taskId === '') {
+      return { ok: false, code: 'TASK_CLAIM_UNAVAILABLE', detail: 'the delegation has no bound task id to claim' }
+    }
+    const expectedRevision = request.task?.revision ?? null
+    const teams = readService(ctx, 'agentTeams')
+    const agents = readService(ctx, 'agents')
+    const enforcement = runtime.enforcement
+    const finishFailure = (code, detail, observed) => {
+      const payload = { ok: false, code, detail, ...(observed === undefined || observed === null ? {} : { observed }) }
+      if (enforcement !== undefined) enforcement.failTaskClaim(activation.childId, payload)
+      return payload
+    }
+    if (teams === undefined || teams === null || typeof teams.updateTask !== 'function') {
+      return finishFailure('TEAMS_UNAVAILABLE', 'the native Agent Teams service is not available at claim time')
+    }
+    const child = agents?.get?.(activation.childId)
+    if (child === undefined || child === null) {
+      return finishFailure('TASK_CLAIM_UNAVAILABLE', 'the child agent is not available for the native claim')
+    }
+    try {
+      const enabled = typeof teams.isEnabled === 'function' ? teams.isEnabled(child) === true : true
+      if (!enabled) return finishFailure('TEAM_DISABLED', 'the native Teams board is disabled for this tree at claim time')
+    } catch (error) {
+      return finishFailure(errorCodeOf(error) ?? 'TEAMS_UNAVAILABLE', `Teams mode could not be read at claim time: ${describeError(error)}`)
+    }
+    let current
+    try {
+      current = await teams.getTask(child, taskId)
+    } catch (error) {
+      const code = errorCodeOf(error) ?? 'TASK_CLAIM_FAILED'
+      if (code === 'TEAM_TASK_NOT_FOUND') return finishFailure('TEAM_TASK_NOT_FOUND', `team task ${taskId} was not found at claim time`)
+      return finishFailure(code, `the team task could not be read at claim time: ${describeError(error)}`)
+    }
+    if (current === undefined || current === null) return finishFailure('TEAM_TASK_NOT_FOUND', `team task ${taskId} was not found at claim time`)
+    const observedCurrent = taskViewOf(current)
+    if (current.status === 'deleted') return finishFailure('TEAM_TASK_DELETED', `team task ${taskId} was deleted before the claim`, observedCurrent)
+    if (current.ownerId !== undefined && current.ownerId !== null && current.ownerId !== child.id) {
+      return finishFailure('TEAM_TASK_ALREADY_CLAIMED', `team task ${taskId} is owned by another member before the claim`, observedCurrent)
+    }
+    if (current.ownerId === child.id && current.status === 'in_progress') {
+      const observed = observedCurrent
+      if (enforcement !== undefined) enforcement.confirmTaskClaim(activation.childId, observed, { persistence: 'observed' })
+      return { ok: true, task: observed, persistence: 'observed' }
+    }
+    if (current.status === 'completed') return finishFailure('TEAM_TASK_BLOCKED', `team task ${taskId} is already completed; no claim was attempted`, observedCurrent)
+    if (current.status !== 'pending') return finishFailure('TEAM_TASK_BLOCKED', `team task ${taskId} is ${current.status}; no claim was attempted`, observedCurrent)
+    if (current.ready !== true) return finishFailure('TEAM_TASK_BLOCKED', `team task ${taskId} is not ready; complete its dependencies before the claim`, observedCurrent)
+    if (expectedRevision !== null && expectedRevision !== undefined && current.revision !== expectedRevision) {
+      return finishFailure('TEAM_TASK_STALE_REVISION', `team task ${taskId} changed from revision ${expectedRevision} to ${current.revision} before the claim; no claim was attempted`, observedCurrent)
+    }
+    let claimed
+    try {
+      claimed = await teams.updateTask(child, { taskId, expectedRevision: current.revision, action: 'claim' })
+    } catch (error) {
+      const code = errorCodeOf(error) ?? 'TASK_CLAIM_FAILED'
+      const detail = describeError(error)
+      let reread
+      try {
+        reread = await teams.getTask(child, taskId)
+      } catch {
+        reread = undefined
+      }
+      const observed = taskViewOf(reread)
+      if (code === 'TEAM_TASK_PERSISTENCE_UNCONFIRMED') {
+        if (reread !== undefined && reread !== null && reread.ownerId === child.id && reread.status === 'in_progress') {
+          if (enforcement !== undefined) enforcement.confirmTaskClaim(activation.childId, observed, { persistence: 'unconfirmed' })
+          return { ok: true, task: observed, persistence: 'unconfirmed' }
+        }
+        return finishFailure(code, `${detail}; re-read shows task status ${reread?.status ?? 'unknown'}, owner ${reread?.ownerId ?? 'none'}`, observed ?? undefined)
+      }
+      return finishFailure(code, detail, observed ?? undefined)
+    }
+    const confirmed = taskViewOf(claimed)
+    if (confirmed === null || confirmed.ownerId !== child.id || confirmed.status !== 'in_progress') {
+      let reread
+      try {
+        reread = await teams.getTask(child, taskId)
+      } catch {
+        reread = undefined
+      }
+      const observed = taskViewOf(reread)
+      if (observed !== null && observed.ownerId === child.id && observed.status === 'in_progress') {
+        if (enforcement !== undefined) enforcement.confirmTaskClaim(activation.childId, observed, { persistence: 'confirmed' })
+        return { ok: true, task: observed, persistence: 'confirmed' }
+      }
+      return finishFailure('TASK_CLAIM_UNCONFIRMED', `the claim did not confirm this member as the owner; observed owner ${reread?.ownerId ?? 'none'}`, observed ?? undefined)
+    }
+    if (enforcement !== undefined) enforcement.confirmTaskClaim(activation.childId, confirmed, { persistence: 'confirmed' })
+    return { ok: true, task: confirmed, persistence: 'confirmed' }
+  }
+
   return {
     checkStart({ provider, needsAgentOptions }) {
       const tools = readService(ctx, 'tools')
@@ -258,6 +473,16 @@ function createHostPort(ctx, runtime = {}) {
         grant: request.grant,
         preload: request.preload ?? [],
         knownSkills: request.knownSkills ?? [],
+        task: request.task === undefined || request.task === null
+          ? null
+          : {
+              ...request.task,
+              taskId: request.task.taskId ?? request.task.teamTaskId,
+              revision: request.task.revision ?? null,
+              mode: 'claim',
+            },
+        delegationId: request.delegationId ?? null,
+        treeId: caller.rootId ?? caller.root?.id ?? null,
       }
       let intent = null
       if (enforcement !== undefined) intent = enforcement.beginStart(caller.agent, intentBase)
@@ -283,12 +508,16 @@ function createHostPort(ctx, runtime = {}) {
       const result = enforcement === undefined
         ? activation.result
         : Promise.resolve(activation.result).then(value => enforcement.finalizeResult(activation.childId, value))
+      const taskClaim = request.task?.teamTaskId === undefined || request.task?.teamTaskId === null
+        ? null
+        : await claimBoundTask(caller, request, activation)
       return {
         childId: activation.childId,
         name: activation.name,
         messageId: activation.messageId ?? null,
         result,
         dispose: activation.dispose,
+        taskClaim,
       }
     },
 
@@ -314,6 +543,16 @@ function createHostPort(ctx, runtime = {}) {
         grant: request.grant,
         preload: request.preload ?? [],
         knownSkills: request.knownSkills ?? [],
+        task: request.task === undefined || request.task === null
+          ? null
+          : {
+              ...request.task,
+              taskId: request.task.taskId ?? request.task.teamTaskId,
+              revision: request.task.revision ?? null,
+              mode: 'resume',
+            },
+        delegationId: request.delegationId ?? null,
+        treeId: caller.rootId ?? caller.root?.id ?? null,
       }
       let intent = null
       if (enforcement !== undefined) intent = enforcement.expectContinuation(request.childSessionId, intentBase)
@@ -333,39 +572,76 @@ function createHostPort(ctx, runtime = {}) {
      * the only source of task owner, dependency readiness and revision; Lite
      * never keeps a competing board.
      */
-    async taskFacts(caller, taskId) {
-      const teams = readService(ctx, 'agentTeams')
-      if (teams === undefined || teams === null || typeof teams.getTask !== 'function') {
-        return { available: false, enabled: false, reason: 'TEAMS_UNAVAILABLE', task: null }
+    taskFacts: taskFactsOf,
+
+    listBoardTasks: listBoardTasksOf,
+
+    releaseTask: releaseTaskOf,
+
+    treeCaller(treeId) {
+      const agents = readService(ctx, 'agents')
+      const subagents = readService(ctx, 'subagents')
+      if (agents === undefined || typeof agents.get !== 'function'
+        || subagents === undefined || typeof subagents.rootOf !== 'function') return undefined
+      const root = agents.get(treeId)
+      if (root === undefined || root === null) return undefined
+      try {
+        if (subagents.rootOf(root) !== root) return undefined
+      } catch {
+        return undefined
       }
-      const agent = agentOf(caller)
+      return { id: root.id, rootId: root.id, agent: root, root }
+    },
+
+    resolveMemberTree(info) {
+      return memberTree(info)
+    },
+
+    memberProfile(memberId) {
+      const agents = readService(ctx, 'agents')
+      const subagents = readService(ctx, 'subagents')
+      const agent = typeof memberId === 'string' ? agents?.get?.(memberId) : undefined
+      if (agent === undefined || agent === null) return { live: false, cwd: null, name: null, rootId: null }
+      let rootId = null
+      try {
+        rootId = subagents?.rootOf?.(agent)?.id ?? null
+      } catch {
+        rootId = null
+      }
+      const cwd = typeof agent.session?.header?.cwd === 'string' && agent.session.header.cwd !== ''
+        ? agent.session.header.cwd
+        : null
+      return { live: true, cwd, name: agent.memberName ?? null, rootId }
+    },
+
+    /**
+     * Capture the native board synchronously at `subagent/end` time, before
+     * later scheduler writes, so reconciliation can report what the failed
+     * member held when its execution ended (A returned, B reassigned, C
+     * completed later). The snapshot is only data; every write re-verifies.
+     */
+    snapshotBoardForMember(info) {
+      const teams = readService(ctx, 'agentTeams')
+      if (teams === undefined || teams === null || typeof teams.listTasks !== 'function') return undefined
+      const resolved = memberTree(info)
+      if (resolved === undefined) return undefined
+      const root = resolved.caller.agent ?? resolved.caller.root
       let enabled
       try {
-        enabled = typeof teams.isEnabled === 'function' ? teams.isEnabled(agent) === true : true
+        enabled = typeof teams.isEnabled === 'function' ? teams.isEnabled(root) === true : true
       } catch (error) {
-        return { available: false, enabled: false, reason: errorCodeOf(error) ?? 'TEAMS_UNAVAILABLE', task: null }
+        return { available: false, enabled: false, reason: errorCodeOf(error) ?? 'TEAMS_UNAVAILABLE', tasks: [] }
       }
-      if (!enabled) return { available: true, enabled: false, reason: 'TEAMS_DISABLED', task: null }
+      if (!enabled) return { available: true, enabled: false, reason: 'TEAMS_DISABLED', tasks: [] }
       try {
-        const task = await teams.getTask(agent, taskId)
-        if (task === undefined || task === null) return { available: true, enabled: true, task: null }
+        const listed = teams.listTasks(root)
         return {
           available: true,
           enabled: true,
-          task: {
-            id: task.id,
-            revision: task.revision,
-            subject: task.subject,
-            status: task.status,
-            blockedBy: Array.isArray(task.blockedBy) ? [...task.blockedBy] : [],
-            ownerId: task.ownerId ?? null,
-            ownerName: task.ownerName ?? null,
-            ready: task.ready === true,
-          },
+          tasks: (Array.isArray(listed) ? listed : []).map(taskViewOf),
         }
       } catch (error) {
-        if (errorCodeOf(error) === 'TEAM_TASK_NOT_FOUND') return { available: true, enabled: true, task: null }
-        return { available: false, enabled: true, reason: errorCodeOf(error) ?? 'TASK_LOOKUP_FAILED', task: null }
+        return { available: false, enabled: true, reason: errorCodeOf(error) ?? 'TASK_LIST_FAILED', tasks: [] }
       }
     },
 
@@ -525,6 +801,10 @@ export async function apply(ctx, config = {}) {
       catalog,
       roleFacts,
       projectRootOf,
+      taskFacts: (agent, taskId, signal) => hostPort.taskFacts(agent, taskId, signal),
+      onTaskAuthorizationLost: (info) => {
+        if (typeof runtime.onTaskAuthorizationLost === 'function') runtime.onTaskAuthorizationLost(info)
+      },
       logger,
     })
     runtime.enforcement = enforcement
@@ -547,6 +827,11 @@ export async function apply(ctx, config = {}) {
       },
     })
     serviceForCleanup = service
+    runtime.onTaskAuthorizationLost = (info) => {
+      Promise.resolve()
+        .then(() => service.noteTaskAuthorizationLost(info))
+        .catch(error => warn(logger, 'subagent-lite: could not record a blocked task authorization', error))
+    }
     const resolveCallerFor = (agent, toolName) => resolveCaller(ctx, agent, toolName)
     const { agentTool, controlTool } = createToolDefinitions({ service, resolveCaller: resolveCallerFor })
 
@@ -566,7 +851,15 @@ export async function apply(ctx, config = {}) {
     }, 'subagent-lite:role-sessions'))
     registered.push(ctx.effect(() => {
       const offStart = ctx.on('subagent/start', (info) => { service.noteNativeStart(info) }, { global: true })
-      const offEnd = ctx.on('subagent/end', (info) => { service.noteNativeEnd(info) }, { global: true })
+      const offEnd = ctx.on('subagent/end', (info) => {
+        let snapshot
+        try {
+          snapshot = typeof hostPort.snapshotBoardForMember === 'function' ? hostPort.snapshotBoardForMember(info) : undefined
+        } catch {
+          snapshot = undefined
+        }
+        service.noteNativeEnd(info, snapshot)
+      }, { global: true })
       const offSession = ctx.on('session/event', (session, event) => { service.noteSessionEvent(session, event) }, { global: true })
       return () => {
         if (typeof offStart === 'function') offStart()

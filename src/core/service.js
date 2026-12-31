@@ -46,6 +46,26 @@ const FORK_QUEUE_WARNING = 'This Fork inherits the Lead conversation history at 
 const MAX_UNSTARTED_CEILING = 1000
 const MAX_REMINDER_MS = 30 * 24 * 60 * 60 * 1000
 
+/** Confirmed terminal failure kinds that trigger task return reconciliation. */
+const TERMINAL_FAILURE_KINDS = Object.freeze([
+  'error',
+  'refusal',
+  'max-tokens',
+  'step-budget-exhausted',
+  'watchdog-stop-confirmed',
+])
+
+/** Map a native/Lite stop reason to a terminal failure kind, or null. */
+function terminalFailureKindOf(stopReason) {
+  if (typeof stopReason !== 'string') return null
+  if (TERMINAL_FAILURE_KINDS.includes(stopReason)) return stopReason
+  return null
+}
+
+const TASK_RETURN_REASON_MAX = 240
+const TASK_RETURNS_KEEP = 60
+const TASK_BLOCKS_KEEP = 20
+
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
@@ -66,6 +86,8 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
   const watched = new Set()
   /** Native `subagent/end` facts for watched executions, merged into settlement. */
   const nativeEnds = new Map()
+  /** Native board snapshot captured at `subagent/end` time, keyed `session|run`. */
+  const endSnapshots = new Map()
   /** Run ids bound to a Lite execution token from a native `subagent/start`. */
   const boundRuns = new Map()
   /** Child sessions whose next native start belongs to the pending execution token. */
@@ -75,6 +97,13 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
   const callersByTree = new Map()
   /** Reminder timers keyed `tree|delegation|kind|since`. */
   const reminderTimers = new Map()
+  /** Latest native `subagent/start` per member session, in start order. */
+  const memberRunStarts = new Map()
+  let runSeq = 0
+  /** Reconciliation attempts already started, keyed by run/execution/member. */
+  const reconciledTokens = new Set()
+  /** One-shot blocked-old-work reports, keyed by tree/member/task/code. */
+  const blockedWorkReports = new Set()
   let tickCancel = null
   let disposed = false
   let settingsCache = null
@@ -793,6 +822,8 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         agentOptions: plan.modelPlan.agentOptions,
         preload: plan.preload,
         knownSkills: plan.knownSkills,
+        task: record.task.teamTaskId === null || record.task.teamTaskId === undefined ? null : { ...record.task },
+        delegationId,
       })
     } catch (error) {
       if (errorCodeOf(error) === 'ACTIVATION_LIMIT_REACHED') {
@@ -801,6 +832,36 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       }
       const failure = await recordStartFailure({ key, delegationId, starting, error, notify: notifyOnFailure, foreground, caller, treeId })
       return { kind: 'failed', record: failure.record, receipt: failure.receipt }
+    }
+    const nativeStart = claimNativeStart(activation.childId)
+    const taskClaim = activation.taskClaim ?? null
+    if (record.task.teamTaskId !== null && record.task.teamTaskId !== undefined && taskClaim !== null && taskClaim.ok !== true) {
+      const claimFailure = await recordTaskClaimFailure({
+        key,
+        delegationId,
+        starting,
+        activation,
+        nativeStart,
+        taskClaim,
+        notify: notifyOnFailure,
+        foreground,
+        caller,
+      })
+      return { kind: 'failed', record: claimFailure.record, receipt: claimFailure.receipt }
+    }
+    if (record.task.teamTaskId !== null && record.task.teamTaskId !== undefined && taskClaim === null) {
+      const claimFailure = await recordTaskClaimFailure({
+        key,
+        delegationId,
+        starting,
+        activation,
+        nativeStart,
+        taskClaim: { ok: false, code: 'TASK_CLAIM_UNAVAILABLE', detail: 'the host did not confirm a claim for the bound team task' },
+        notify: notifyOnFailure,
+        foreground,
+        caller,
+      })
+      return { kind: 'failed', record: claimFailure.record, receipt: claimFailure.receipt }
     }
     const runningAt = now()
     const running = applyTransition(starting, {
@@ -812,10 +873,23 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     }).record
     running.member = { name: activation.name }
     running.childSessionId = activation.childId
-    const nativeStart = claimNativeStart(activation.childId)
     running.execution = { ...running.execution, nativeRunId: nativeStart?.runId ?? null, startedAt: runningAt }
     running.delivery = { state: 'received', messageId: activation.messageId ?? null, updatedAt: runningAt }
     running.task = { ...running.task, text: null }
+    if (taskClaim !== null && taskClaim.ok === true && taskClaim.task !== null && taskClaim.task !== undefined) {
+      const claimedAt = now()
+      running.task = {
+        ...running.task,
+        ...taskSnapshotOf(taskClaim.task, claimedAt),
+      }
+      running.taskClaim = {
+        state: 'claimed',
+        at: claimedAt,
+        revision: taskClaim.task.revision ?? null,
+        ownerId: taskClaim.task.ownerId ?? null,
+        persistence: taskClaim.persistence ?? 'confirmed',
+      }
+    }
     running.waitReason = null
     running.frozen = null
     running.updatedAt = runningAt
@@ -963,6 +1037,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
             delegationId,
             executionId,
             question: record.handoff?.question ?? null,
+            taskId: record.task.teamTaskId ?? null,
           }, message),
         }],
         role: plan.role,
@@ -971,6 +1046,8 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         agentOptions: plan.modelPlan.agentOptions,
         preload: plan.preload,
         knownSkills: plan.knownSkills,
+        task: record.task.teamTaskId === null || record.task.teamTaskId === undefined ? null : { ...record.task },
+        delegationId,
         signal: startSignal,
       })
     } catch (error) {
@@ -1909,6 +1986,119 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     }
   }
 
+  /**
+   * A child was created but its native task claim was not confirmed. Block the
+   * execution's business tools (the host gate already does), record the native
+   * error code/diagnostic, safely request the idle execution to stop, and
+   * report once (receipt, or one notification when no caller is waiting).
+   */
+  async function recordTaskClaimFailure({ key, delegationId, starting, activation, nativeStart, taskClaim, notify = false, foreground = false, caller }) {
+    const failedAt = now()
+    const code = typeof taskClaim?.code === 'string' && taskClaim.code !== '' ? taskClaim.code : 'TASK_CLAIM_FAILED'
+    const detail = sanitizeText(taskClaim?.detail ?? 'the native task claim was not confirmed', LIMITS.RESULT_DIAGNOSTIC_MAX)
+    try {
+      if (activation?.result !== undefined && activation?.result !== null) Promise.resolve(activation.result).catch(() => {})
+    } catch {
+      // The activation result is not needed after a claim failure.
+    }
+    const transitioned = applyTransition(starting, {
+      to: STATUS.FAILED,
+      at: failedAt,
+      reason: 'task-claim-failed',
+      callerScope: 'lite',
+      evidence: { kind: 'task-claim-failed', ref: code },
+    })
+    const failed = transitioned.record
+    failed.member = { name: activation.name ?? starting.member.name ?? null }
+    failed.childSessionId = activation.childId ?? starting.childSessionId ?? null
+    failed.execution = {
+      ...failed.execution,
+      nativeRunId: nativeStart?.runId ?? failed.execution.nativeRunId ?? null,
+      startedAt: failedAt,
+      endedAt: failedAt,
+      history: [
+        ...(failed.execution.history ?? []),
+        {
+          executionId: failed.execution.id,
+          attempt: failed.execution.attempt,
+          nativeRunId: nativeStart?.runId ?? failed.execution.nativeRunId ?? null,
+          startedAt: failedAt,
+          endedAt: failedAt,
+          outcome: 'failure',
+          stopReason: code,
+          resultVersion: failed.result.version + 1,
+        },
+      ],
+    }
+    failed.waitReason = null
+    failed.frozen = null
+    failed.delivery = { state: 'received', messageId: activation.messageId ?? null, updatedAt: failedAt }
+    failed.result = {
+      ...failed.result,
+      version: failed.result.version + 1,
+      outcome: 'failure',
+      stopReason: code,
+      failureKind: 'task-claim-failed',
+      summary: null,
+      diagnostic: detail,
+      returnedAt: failedAt,
+      notification: notify ? 'pending-delivery' : 'none',
+      notifiedAt: null,
+      evidenceId: transitioned.evidenceId,
+    }
+    failed.taskClaim = {
+      state: 'failed',
+      at: failedAt,
+      code,
+      detail,
+      ...(taskClaim?.observed === undefined || taskClaim?.observed === null ? {} : { observed: { ...taskClaim.observed } }),
+    }
+    failed.task = { ...failed.task, text: null }
+    let stopRequested = false
+    let stopError = null
+    try {
+      if (activation.childId !== null && activation.childId !== undefined) {
+        host.interrupt(caller, activation.childId)
+        stopRequested = true
+        failed.taskClaim.stopRequestedAt = failedAt
+      }
+    } catch (error) {
+      stopError = sanitizeText(describeError(error), LIMITS.RESULT_DIAGNOSTIC_MAX)
+      failed.taskClaim.stopError = stopError
+      log('warn', `subagent-lite: could not request the idle execution ${activation.childId} to stop after its task claim failed`, error)
+    }
+    failed.updatedAt = failedAt
+    try {
+      await store.write(TABLES.delegations, key, failed)
+    } catch (error) {
+      log('warn', `subagent-lite: could not record the task claim failure for ${delegationId}`, error)
+    }
+    let delivered = failed
+    if (notify && caller !== undefined && delivered.result.notification === 'pending-delivery') {
+      delivered = await deliverNotification(failed, key, caller)
+    }
+    const message = `Delegation ${delegationId} could not start business work: the native team task claim was not confirmed (${code}). No business tool was allowed; the execution was ended safely. ${detail}${stopError !== null ? ` The stop request also failed: ${stopError}` : ''}`
+    return {
+      record: delivered,
+      receipt: {
+        delegation_id: delegationId,
+        status: STATUS.FAILED,
+        role: failed.role.name,
+        lifetime: failed.lifetime,
+        background: !foreground,
+        next_actor: nextActorOf(STATUS.FAILED),
+        ...taskFieldsOf(failed),
+        member_name: failed.member.name ?? undefined,
+        child_session_id: failed.childSessionId ?? undefined,
+        execution_id: failed.execution.id ?? undefined,
+        error_code: code,
+        error: detail,
+        task_claim: taskClaimView(failed),
+        message,
+      },
+    }
+  }
+
   async function recordResumeFailure({ record, starting, key, error, notify = false, caller, foreground = false }) {
     const failedAt = now()
     const failed = applyTransition(starting, {
@@ -2088,6 +2278,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     const endToken = tokenOf(base.treeId, base.delegationId, base.execution.id)
     const endInfo = nativeEnds.get(endToken)
     nativeEnds.delete(endToken)
+    const earlySnapshot = takeEndSnapshot(base.childSessionId, endInfo?.runId ?? base.execution.nativeRunId ?? null)
     if (outcome.ok) {
       const result = outcome.result ?? {}
       stopReason = typeof result.stopReason === 'string' && result.stopReason !== '' ? result.stopReason : 'error'
@@ -2146,6 +2337,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       version: next.result.version + 1,
       outcome: succeeded ? 'success' : 'failure',
       stopReason,
+      failureKind: succeeded ? null : terminalFailureKindOf(stopReason),
       summary: summary === '' ? null : summary,
       diagnostic: diagnostic === '' ? null : diagnostic,
       returnedAt: settledAt,
@@ -2173,23 +2365,87 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       }
       return blocked
     }
-
+    let settled = next
+    if (succeeded && stopReason === 'completed') {
+      // A normal end never completes or returns tasks: remind the Lead once
+      // about anything still in progress for this member.
+      const board = await readBoardTasks(caller)
+      if (board.available === true && board.enabled === true) {
+        const open = board.tasks
+          .filter(task => task.ownerId === settled.childSessionId && task.status === 'in_progress')
+          .map(task => ({ taskId: task.id, revision: task.revision ?? null, status: task.status }))
+        if (open.length > 0) {
+          settled = {
+            ...structuredClone(settled),
+            openTasks: open,
+            updatedAt: now(),
+            evidence: [
+              ...settled.evidence,
+              {
+                id: `e-${settled.evidence.length + 1}`,
+                kind: 'normal-end-open-tasks',
+                at: now(),
+                reason: 'normal-end-with-in-progress-tasks',
+                callerScope: 'lite',
+                ref: open.map(task => task.taskId).join(','),
+              },
+            ],
+          }
+          try {
+            await store.write(TABLES.delegations, key, settled)
+          } catch (error) {
+            log('warn', `subagent-lite: could not record the open-task reminder for ${delegationId}`, error)
+          }
+        }
+      }
+    }
+    if (!succeeded) {
+      const failureKind = terminalFailureKindOf(stopReason)
+      if (failureKind !== null && settled.childSessionId !== null && settled.childSessionId !== undefined) {
+        const failedRunId = settled.execution.nativeRunId
+          ?? endInfo?.runId
+          ?? latestMemberRun(settled.childSessionId)?.runId
+          ?? null
+        const reconciled = await runReconciliation({
+          treeId,
+          caller,
+          memberSessionId: settled.childSessionId,
+          memberName: settled.member.name,
+          failedRunId,
+          executionId: executionIdNow,
+          failureKind,
+          stopReason,
+          source: 'lite',
+          record: settled,
+          snapshot: earlySnapshot,
+          notify: false,
+        })
+        if (!reconciled.deduped && reconciled.record !== settled && reconciled.record !== undefined && reconciled.record !== null) {
+          settled = reconciled.record
+          try {
+            await store.write(TABLES.delegations, key, settled)
+          } catch (error) {
+            log('warn', `subagent-lite: could not record the task return details for ${delegationId}`, error)
+          }
+        }
+      }
+    }
     if (foreground) {
       const waiter = waiters.get(endToken)
       if (waiter !== undefined && waiter.resolved !== true) {
         // Resolve the tool call's waiter while the tree lock is still held so
         // a caller abort cannot slip between the result write and the
         // single foreground delivery.
-        resolveWaiter(endToken, next)
-        return next
+        resolveWaiter(endToken, settled)
+        return settled
       }
       // The caller aborted the foreground wait while the result was being
       // persisted (the waiter is already gone). The tool call can no longer
       // deliver the result, so deliver it once to the Lead as a background
       // notification instead of persisting an undelivered `received` state.
       const fallback = {
-        ...next,
-        result: { ...next.result, notification: 'pending-delivery', notifiedAt: null },
+        ...settled,
+        result: { ...settled.result, notification: 'pending-delivery', notifiedAt: null },
         updatedAt: now(),
       }
       try {
@@ -2199,7 +2455,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       }
       return deliverNotification(fallback, key, caller)
     }
-    return deliverNotification(next, key, caller)
+    return deliverNotification(settled, key, caller)
   }
 
   async function finishHandoffExecution({ key, base, outcome }) {
@@ -2255,10 +2511,567 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     lines.push(`Role: ${record.role.name}; lifetime: ${record.lifetime}; member: ${record.member.name ?? 'unknown'}; child session: ${record.childSessionId ?? 'unknown'}; execution: ${record.execution.id ?? 'unknown'}.`)
     if (record.result.summary !== null) lines.push('Result:', record.result.summary)
     if (record.result.diagnostic !== null) lines.push('Diagnostic:', record.result.diagnostic)
+    if (record.taskClaim?.state === 'failed') {
+      lines.push(`Task claim not confirmed (${record.taskClaim.code ?? 'unknown'}): ${record.taskClaim.detail ?? 'the bound team task could not be claimed'}. No business tool was allowed for this execution and it was ended safely.`)
+    }
+    const taskReturns = Array.isArray(record.taskReturns) ? record.taskReturns : []
+    if (taskReturns.length > 0) {
+      lines.push('Task return attempt for the failed member (itemized; nothing was rerun or rolled back, and no native inbox was cleared):')
+      for (const item of taskReturns.slice(-20)) {
+        lines.push(`- ${item.taskId}: ${item.outcome}${item.reason ? ` - ${item.reason}` : ''}`)
+      }
+    }
+    if (Array.isArray(record.openTasks) && record.openTasks.length > 0) {
+      lines.push(`Still in progress and owned by this member after its normal end (not auto-completed and not returned): ${record.openTasks.map(task => `${task.taskId}@r${task.revision ?? '?'}`).join(', ')}.`)
+    }
     lines.push(success
       ? `Review the result with AgentControl {"action":"result","delegation_id":"${record.delegationId}"}; acceptance is still required.`
       : `Investigate with AgentControl {"action":"result","delegation_id":"${record.delegationId}"}; nothing is retried automatically.`)
     return boundText(lines.join('\n'), LIMITS.NOTIFICATION_MAX)
+  }
+
+  // ---- T05: task claim outcomes, normal-end reminders, failure returns ----
+
+  function latestMemberRun(memberSessionId) {
+    return memberRunStarts.get(memberSessionId) ?? null
+  }
+
+  function rememberEndSnapshot(childSessionId, runId, snapshot) {
+    if (snapshot === undefined || snapshot === null) return
+    if (typeof childSessionId !== 'string' || typeof runId !== 'string') return
+    endSnapshots.set(`${childSessionId}|${runId}`, snapshot)
+    while (endSnapshots.size > 200) {
+      const oldest = endSnapshots.keys().next().value
+      endSnapshots.delete(oldest)
+    }
+  }
+
+  function takeEndSnapshot(childSessionId, runId) {
+    if (typeof childSessionId !== 'string' || typeof runId !== 'string') return undefined
+    const key = `${childSessionId}|${runId}`
+    const snapshot = endSnapshots.get(key)
+    endSnapshots.delete(key)
+    return snapshot
+  }
+
+  function newerRunExists(memberSessionId, failedRunId) {
+    if (typeof failedRunId !== 'string' || failedRunId === '') return false
+    const latest = memberRunStarts.get(memberSessionId)
+    return latest !== undefined && latest.runId !== failedRunId
+  }
+
+  function rememberMemberRun(info) {
+    if (info === null || typeof info !== 'object' || typeof info.id !== 'string' || typeof info.runId !== 'string') return
+    memberRunStarts.set(info.id, { runId: info.runId, order: ++runSeq })
+    while (memberRunStarts.size > 500) {
+      const oldest = memberRunStarts.keys().next().value
+      memberRunStarts.delete(oldest)
+    }
+  }
+
+  async function readBoardTasks(caller) {
+    try {
+      if (typeof host.listBoardTasks !== 'function') return { available: false, enabled: false, reason: 'TEAMS_UNAVAILABLE', tasks: [] }
+      const board = await host.listBoardTasks(caller)
+      if (board === undefined || board === null) return { available: false, enabled: false, reason: 'TEAMS_UNAVAILABLE', tasks: [] }
+      return { ...board, tasks: Array.isArray(board.tasks) ? board.tasks : [] }
+    } catch (error) {
+      return { available: false, enabled: false, reason: errorCodeOf(error) ?? 'TASK_LIST_FAILED', tasks: [] }
+    }
+  }
+
+  function returnReason(text) {
+    return boundText(sanitizeText(text ?? '', TASK_RETURN_REASON_MAX), TASK_RETURN_REASON_MAX)
+  }
+
+  function taskReturnItem({ taskId, revision, outcome, reason, at, evidence, ...extra }) {
+    return {
+      taskId,
+      revision: revision ?? null,
+      outcome,
+      reason: returnReason(reason),
+      at: at ?? now(),
+      evidence: evidence ?? null,
+      ...extra,
+    }
+  }
+
+  function attachTaskReturns(record, items, at) {
+    if (!Array.isArray(items) || items.length === 0) return record
+    const next = structuredClone(record)
+    for (const item of items) {
+      const id = `e-${next.evidence.length + 1}`
+      next.evidence.push({
+        id,
+        kind: 'task-return',
+        at: item.at,
+        reason: `task-return-${item.outcome}`,
+        callerScope: 'lite',
+        ref: item.taskId,
+      })
+      item.evidenceId = id
+    }
+    next.taskReturns = [...(next.taskReturns ?? []), ...items].slice(-TASK_RETURNS_KEEP)
+    next.updatedAt = at
+    return next
+  }
+
+  function reconciliationMessage(report) {
+    const lines = []
+    lines.push(`[subagent-lite] Terminal failure task return for member ${report.memberName ?? report.memberSessionId} (${report.stopReason}${report.source ? `, source ${report.source}` : ''}).`)
+    lines.push(`Tree: ${report.treeId}; member session: ${report.memberSessionId}; failure kind: ${report.failureKind}.`)
+    if (report.items.length === 0) {
+      lines.push('No in-progress task owned by this member was found to return.')
+    } else {
+      lines.push('Task return attempt (itemized; nothing was rerun or rolled back, and no native inbox was cleared):')
+      for (const item of report.items) {
+        lines.push(`- ${item.taskId}: ${item.outcome}${item.reason !== null && item.reason !== undefined && item.reason !== '' ? ` - ${item.reason}` : ''}`)
+      }
+    }
+    for (const notice of report.notices ?? []) lines.push(`Notice: ${notice}`)
+    return boundText(lines.join('\n'), LIMITS.NOTIFICATION_MAX)
+  }
+
+  async function notifyReconciliation(report, caller) {
+    if (caller === undefined || caller === null) return false
+    try {
+      await host.notifyLead(caller, reconciliationMessage(report))
+      return true
+    } catch (error) {
+      log('warn', `subagent-lite: could not deliver the task return report for member ${report.memberSessionId}`, error)
+      return false
+    }
+  }
+
+  /**
+   * Reconcile a confirmed terminal failure for one member (Lite-managed or
+   * third-party). Must be called under the tree lock. Snapshots the in-progress
+   * tasks owned by the failed member's session id, re-verifies tree, project,
+   * owner, revision, subsequent execution and write authority per item, and
+   * only releases tasks whose every condition is provable. Returns the report
+   * and the record with itemized taskReturns appended.
+   */
+  async function runReconciliation({ treeId, caller, memberSessionId, memberName, failedRunId, executionId, failureKind, stopReason, source, record, snapshot = null, notify = false }) {
+    const tokens = []
+    if (typeof failedRunId === 'string' && failedRunId !== '') tokens.push(`run|${treeId}|${memberSessionId}|${failedRunId}`)
+    if (typeof executionId === 'string' && executionId !== '') tokens.push(`exec|${treeId}|${memberSessionId}|${executionId}`)
+    if (tokens.length === 0) tokens.push(`member|${treeId}|${memberSessionId}|${failureKind}|${stopReason}`)
+    if (tokens.some(token => reconciledTokens.has(token))) {
+      return { deduped: true, report: null, record }
+    }
+    for (const token of tokens) reconciledTokens.add(token)
+    const at = now()
+    const report = {
+      treeId,
+      memberSessionId,
+      memberName: memberName ?? record?.member?.name ?? null,
+      stopReason: stopReason ?? failureKind,
+      failureKind,
+      at,
+      source: source ?? 'lite',
+      items: [],
+      notices: [],
+    }
+    const runIdForCheck = failedRunId ?? record?.execution?.nativeRunId ?? null
+    const newer = newerRunExists(memberSessionId, runIdForCheck)
+    const runUnknown = runIdForCheck === null
+    const board = snapshot ?? await readBoardTasks(caller)
+    if (board.available !== true || board.enabled !== true) {
+      report.notices.push(`the native task board could not be listed (${board.reason ?? 'unavailable'})`)
+    }
+    const boardTasks = board.available === true && board.enabled === true ? board.tasks : []
+    const candidates = boardTasks
+      .filter(task => task.ownerId === memberSessionId && task.status === 'in_progress')
+      .map(task => ({ taskId: task.id, revision: task.revision }))
+    const boundTaskId = record?.task?.teamTaskId ?? null
+    if (typeof boundTaskId === 'string' && boundTaskId !== '' && !candidates.some(candidate => candidate.taskId === boundTaskId)) {
+      const bound = boardTasks.find(task => task.id === boundTaskId)
+      candidates.push({
+        taskId: boundTaskId,
+        revision: bound === undefined ? (record?.task?.revision ?? null) : bound.revision,
+        expected: true,
+      })
+    }
+    // Project: the task board belongs to the current tree project. A Lite grant
+    // proves the member's project; a third-party member proves it through its
+    // live session cwd when available.
+    let projectProblem = null
+    let currentProject = null
+    try {
+      currentProject = await host.projectRoot(caller)
+    } catch (error) {
+      projectProblem = `the current project could not be resolved (${describeError(error)})`
+    }
+    if (projectProblem === null) {
+      const authorizedProject = typeof record?.role?.projectRoot === 'string' && record.role.projectRoot !== ''
+        ? record.role.projectRoot
+        : null
+      if (authorizedProject !== null) {
+        if (authorizedProject !== currentProject) {
+          projectProblem = `the tree runs in project ${JSON.stringify(currentProject)} but the member was authorized in ${JSON.stringify(authorizedProject)}`
+        }
+      } else {
+        let profile
+        try {
+          profile = typeof host.memberProfile === 'function' ? host.memberProfile(memberSessionId) : undefined
+        } catch {
+          profile = undefined
+        }
+        if (profile?.live === true && typeof profile.cwd === 'string' && profile.cwd !== '') {
+          if (profile.cwd !== currentProject) {
+            projectProblem = `the member's session project ${JSON.stringify(profile.cwd)} differs from the tree project ${JSON.stringify(currentProject)}`
+          }
+        } else if (profile?.live !== true) {
+          projectProblem = 'the member project could not be verified'
+        } else {
+          projectProblem = 'the member session project could not be verified'
+        }
+      }
+    }
+    if (projectProblem !== null) report.notices.push(projectProblem)
+
+    if (runUnknown) {
+      report.notices.push('the failed run could not be identified, so a newer execution cannot be ruled out; no task was returned')
+      for (const candidate of candidates) {
+        report.items.push(taskReturnItem({
+          taskId: candidate.taskId,
+          revision: candidate.revision,
+          outcome: 'skipped',
+          reason: 'the failed run could not be identified; a newer execution cannot be ruled out, so no task was returned',
+          at: now(),
+          evidence: `snapshot at ${at}: task ${candidate.taskId}@${candidate.revision ?? 'unknown'}; skipped (failed run unknown)`,
+        }))
+      }
+    } else if (newer) {
+      report.notices.push('a newer execution for this member started before reconciliation; old tasks are not returned')
+      for (const candidate of candidates) {
+        report.items.push(taskReturnItem({
+          taskId: candidate.taskId,
+          revision: candidate.revision,
+          outcome: 'skipped',
+          reason: 'a newer execution for this member started before reconciliation; old tasks are not returned',
+          at: now(),
+          evidence: `snapshot at ${at}: task ${candidate.taskId}@${candidate.revision ?? 'unknown'}; skipped (newer execution)`,
+        }))
+      }
+    } else if (projectProblem !== null) {
+      for (const candidate of candidates) {
+        report.items.push(taskReturnItem({
+          taskId: candidate.taskId,
+          revision: candidate.revision,
+          outcome: 'skipped',
+          reason: `project check failed: ${projectProblem}; no task was returned`,
+          at: now(),
+          evidence: `snapshot at ${at}: task ${candidate.taskId}@${candidate.revision ?? 'unknown'}; skipped (project unverified)`,
+        }))
+      }
+    } else {
+      for (const candidate of candidates) {
+        const itemAt = now()
+        const baseEvidence = `snapshot at ${at}: task ${candidate.taskId}@${candidate.revision ?? 'unknown'}`
+        if (newerRunExists(memberSessionId, runIdForCheck)) {
+          report.items.push(taskReturnItem({
+            taskId: candidate.taskId,
+            revision: candidate.revision,
+            outcome: 'skipped',
+            reason: 'a newer execution for this member started during reconciliation; old tasks are not returned',
+            at: itemAt,
+            evidence: `${baseEvidence}; skipped (newer execution)`,
+          }))
+          continue
+        }
+        let facts
+        try {
+          facts = await host.taskFacts(caller, candidate.taskId)
+        } catch (error) {
+          facts = { available: false, enabled: false, reason: errorCodeOf(error) ?? 'TASK_LOOKUP_FAILED' }
+        }
+        if (facts === undefined || facts === null || facts.available !== true || facts.enabled !== true) {
+          report.items.push(taskReturnItem({
+            taskId: candidate.taskId,
+            revision: candidate.revision,
+            outcome: 'unverified',
+            reason: `the task could not be verified (${facts?.reason ?? 'unavailable'}); nothing was written`,
+            at: itemAt,
+            evidence: `${baseEvidence}; verification unavailable (${facts?.reason ?? 'unavailable'})`,
+          }))
+          continue
+        }
+        const task = facts.task
+        if (task === undefined || task === null) {
+          report.items.push(taskReturnItem({
+            taskId: candidate.taskId,
+            revision: candidate.revision,
+            outcome: 'conflict',
+            reason: 'the task was not found on the native board during verification; nothing was written',
+            at: itemAt,
+            evidence: `${baseEvidence}; task not found`,
+          }))
+          continue
+        }
+        if (task.status === 'completed') {
+          report.items.push(taskReturnItem({
+            taskId: candidate.taskId,
+            revision: task.revision ?? candidate.revision,
+            outcome: 'completed',
+            reason: `task is completed at revision ${task.revision}; nothing was written`,
+            at: itemAt,
+            evidence: `${baseEvidence}; observed completed at revision ${task.revision}`,
+            observedStatus: 'completed',
+          }))
+          continue
+        }
+        if (task.status === 'deleted') {
+          report.items.push(taskReturnItem({
+            taskId: candidate.taskId,
+            revision: task.revision ?? candidate.revision,
+            outcome: 'conflict',
+            reason: 'the task is deleted; nothing was written',
+            at: itemAt,
+            evidence: `${baseEvidence}; observed deleted at revision ${task.revision}`,
+            observedStatus: 'deleted',
+          }))
+          continue
+        }
+        if (task.ownerId === undefined || task.ownerId === null) {
+          if (task.status === 'pending') {
+            report.items.push(taskReturnItem({
+              taskId: candidate.taskId,
+              revision: task.revision ?? candidate.revision,
+              outcome: 'returned',
+              reason: `task is already unowned pending at revision ${task.revision}; no write was needed (released concurrently or by another actor)`,
+              at: itemAt,
+              evidence: `${baseEvidence}; observed unowned pending at revision ${task.revision}`,
+              observedStatus: 'pending',
+            }))
+          } else {
+            report.items.push(taskReturnItem({
+              taskId: candidate.taskId,
+              revision: task.revision ?? candidate.revision,
+              outcome: 'conflict',
+              reason: `task is ${task.status} with no owner; only in_progress tasks owned by the failed member can be returned`,
+              at: itemAt,
+              evidence: `${baseEvidence}; observed ${task.status} unowned at revision ${task.revision}`,
+              observedStatus: task.status,
+            }))
+          }
+          continue
+        }
+        if (task.ownerId !== memberSessionId) {
+          report.items.push(taskReturnItem({
+            taskId: candidate.taskId,
+            revision: task.revision ?? candidate.revision,
+            outcome: 'reassigned',
+            reason: `task is now owned by another member (session ${task.ownerId}); no force write`,
+            at: itemAt,
+            evidence: `${baseEvidence}; observed owner ${task.ownerId} at revision ${task.revision}`,
+            observedOwnerId: task.ownerId,
+            observedStatus: task.status,
+          }))
+          continue
+        }
+        if (task.status !== 'in_progress') {
+          report.items.push(taskReturnItem({
+            taskId: candidate.taskId,
+            revision: task.revision ?? candidate.revision,
+            outcome: 'skipped',
+            reason: `task is ${task.status} while still listing the failed member as owner; only in_progress tasks can be released`,
+            at: itemAt,
+            evidence: `${baseEvidence}; observed ${task.status} owned by member at revision ${task.revision}`,
+          }))
+          continue
+        }
+        if (task.revision !== candidate.revision) {
+          report.items.push(taskReturnItem({
+            taskId: candidate.taskId,
+            revision: candidate.revision,
+            outcome: 'conflict',
+            reason: `task revision changed from ${candidate.revision} to ${task.revision} before the return write; no force write`,
+            at: itemAt,
+            evidence: `${baseEvidence}; observed revision ${task.revision} still owned by member`,
+            observedRevision: task.revision,
+          }))
+          continue
+        }
+        let release
+        try {
+          release = await host.releaseTask({
+            caller,
+            treeId,
+            memberId: memberSessionId,
+            taskId: task.id,
+            expectedRevision: task.revision,
+          })
+        } catch (error) {
+          release = { ok: false, code: errorCodeOf(error) ?? 'TASK_RETURN_FAILED', detail: describeError(error) }
+        }
+        if (release !== undefined && release !== null && release.ok === true) {
+          report.items.push(taskReturnItem({
+            taskId: candidate.taskId,
+            revision: task.revision,
+            outcome: 'returned',
+            reason: `released to unowned pending at revision ${release.task?.revision ?? 'unknown'}`,
+            at: now(),
+            evidence: `${baseEvidence}; release expectedRevision=${task.revision} succeeded; observed ${release.task?.status ?? 'pending'} revision ${release.task?.revision ?? 'unknown'} owner ${release.task?.ownerId ?? 'none'}`,
+            newRevision: release.task?.revision ?? null,
+          }))
+          continue
+        }
+        const code = release?.code ?? 'TASK_RETURN_FAILED'
+        const detail = release?.detail ?? code
+        let again
+        try {
+          again = await host.taskFacts(caller, task.id)
+        } catch (error) {
+          again = { available: false, enabled: false, reason: errorCodeOf(error) ?? 'TASK_LOOKUP_FAILED' }
+        }
+        if (again === undefined || again === null || again.available !== true || again.enabled !== true) {
+          report.items.push(taskReturnItem({
+            taskId: candidate.taskId,
+            revision: task.revision,
+            outcome: 'unverified',
+            reason: `the release failed (${code}) and the task could not be re-read (${again?.reason ?? 'unavailable'}); the real state is unknown`,
+            at: now(),
+            evidence: `${baseEvidence}; release failed (${code}); re-read unavailable (${again?.reason ?? 'unavailable'})`,
+            code,
+          }))
+          continue
+        }
+        const after = again.task
+        if (after === undefined || after === null) {
+          report.items.push(taskReturnItem({
+            taskId: candidate.taskId,
+            revision: task.revision,
+            outcome: 'conflict',
+            reason: `the release failed (${code}) and the task is no longer on the board; no force write`,
+            at: now(),
+            evidence: `${baseEvidence}; release failed (${code}); re-read found no task`,
+            code,
+          }))
+          continue
+        }
+        if (after.status === 'completed') {
+          report.items.push(taskReturnItem({
+            taskId: candidate.taskId,
+            revision: after.revision ?? task.revision,
+            outcome: 'completed',
+            reason: `the release failed (${code}); re-read shows the task completed at revision ${after.revision}`,
+            at: now(),
+            evidence: `${baseEvidence}; release failed (${code}); observed completed at revision ${after.revision}`,
+            code,
+            observedStatus: 'completed',
+          }))
+          continue
+        }
+        if (after.status === 'deleted') {
+          report.items.push(taskReturnItem({
+            taskId: candidate.taskId,
+            revision: after.revision ?? task.revision,
+            outcome: 'conflict',
+            reason: `the release failed (${code}); re-read shows the task deleted`,
+            at: now(),
+            evidence: `${baseEvidence}; release failed (${code}); observed deleted at revision ${after.revision}`,
+            code,
+            observedStatus: 'deleted',
+          }))
+          continue
+        }
+        if (after.ownerId !== memberSessionId) {
+          if (after.ownerId === undefined || after.ownerId === null) {
+            if (after.status === 'pending') {
+              const unconfirmed = code === 'TEAM_TASK_PERSISTENCE_UNCONFIRMED'
+              report.items.push(taskReturnItem({
+                taskId: candidate.taskId,
+                revision: task.revision,
+                outcome: 'returned',
+                reason: unconfirmed
+                  ? `the release outcome was unknown (${code}); re-read shows the task unowned pending at revision ${after.revision}`
+                  : `the release failed (${code}) but re-read shows the task already unowned pending at revision ${after.revision}`,
+                at: now(),
+                evidence: `${baseEvidence}; release failed (${code}); observed unowned pending at revision ${after.revision}${unconfirmed ? ' (persistence unconfirmed)' : ''}`,
+                code,
+                ...(unconfirmed ? { unconfirmed: true } : {}),
+                observedStatus: 'pending',
+                newRevision: after.revision ?? null,
+              }))
+            } else {
+              report.items.push(taskReturnItem({
+                taskId: candidate.taskId,
+                revision: task.revision,
+                outcome: 'conflict',
+                reason: `the release failed (${code}); re-read shows the task ${after.status} with no owner`,
+                at: now(),
+                evidence: `${baseEvidence}; release failed (${code}); observed ${after.status} unowned at revision ${after.revision}`,
+                code,
+                observedStatus: after.status,
+              }))
+            }
+          } else {
+            report.items.push(taskReturnItem({
+              taskId: candidate.taskId,
+              revision: after.revision ?? task.revision,
+              outcome: 'reassigned',
+              reason: `the release failed (${code}); the task is now owned by another member (session ${after.ownerId})`,
+              at: now(),
+              evidence: `${baseEvidence}; release failed (${code}); observed owner ${after.ownerId} at revision ${after.revision}`,
+              code,
+              observedOwnerId: after.ownerId,
+            }))
+          }
+          continue
+        }
+        if (after.revision !== task.revision) {
+          report.items.push(taskReturnItem({
+            taskId: candidate.taskId,
+            revision: task.revision,
+            outcome: 'conflict',
+            reason: `the release failed (${code}) and the task revision changed from ${task.revision} to ${after.revision}; no force write`,
+            at: now(),
+            evidence: `${baseEvidence}; release failed (${code}); observed revision ${after.revision} still owned by member`,
+            code,
+            observedRevision: after.revision,
+          }))
+          continue
+        }
+        if (code === 'TEAM_TASK_PERSISTENCE_UNCONFIRMED') {
+          report.items.push(taskReturnItem({
+            taskId: candidate.taskId,
+            revision: task.revision,
+            outcome: 'unverified',
+            reason: `the release outcome is unknown (${code}); re-read still shows the task in_progress owned by the failed member at revision ${after.revision}; no retry`,
+            at: now(),
+            evidence: `${baseEvidence}; release outcome unknown (${code}); re-read still in_progress owned by member at revision ${after.revision}`,
+            code,
+          }))
+          continue
+        }
+        if (code === 'TEAM_TASK_UNAUTHORIZED' || code === 'TEAM_LEAD_REQUIRED' || code === 'TASK_RETURN_UNAVAILABLE') {
+          report.items.push(taskReturnItem({
+            taskId: candidate.taskId,
+            revision: task.revision,
+            outcome: 'skipped',
+            reason: `the return write was not permitted (${code}); no force write`,
+            at: now(),
+            evidence: `${baseEvidence}; release rejected (${code}); task still in_progress owned by member at revision ${after.revision}`,
+            code,
+          }))
+          continue
+        }
+        report.items.push(taskReturnItem({
+          taskId: candidate.taskId,
+          revision: task.revision,
+          outcome: 'unverified',
+          reason: `the return write failed (${code}: ${detail}) and the task is still in_progress owned by the failed member; no retry`,
+          at: now(),
+          evidence: `${baseEvidence}; release failed (${code}); task still in_progress owned by member at revision ${after.revision}`,
+          code,
+        }))
+      }
+    }
+    let updatedRecord = record
+    if (record !== undefined && record !== null) updatedRecord = attachTaskReturns(record, report.items, at)
+    if (notify && (report.items.length > 0 || report.notices.length > 0)) await notifyReconciliation(report, caller)
+    return { deduped: false, report, record: updatedRecord }
   }
 
   // ---- AgentControl -------------------------------------------------------
@@ -3154,7 +3967,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       } catch (error) {
         throw new LiteError('STORAGE_WRITE_FAILED', `Could not record the closure of delegation ${record.delegationId} (${describeError(error)}); nothing changed.`, { cause: error })
       }
-      return closeReceipt(closed, 'closed', `Delegation ${record.delegationId} closed for result version ${requestedVersion}. The real failure (${closed.result.stopReason ?? 'unknown'}) and diagnostic are preserved, the native failed session ${closed.childSessionId ?? 'none'} remains openable, and no teams task was completed or returned.`)
+      return closeReceipt(closed, 'closed', `Delegation ${record.delegationId} closed for result version ${requestedVersion}. The real failure (${closed.result.stopReason ?? 'unknown'}) and diagnostic are preserved, the native failed session ${closed.childSessionId ?? 'none'} remains openable, and close itself did not complete or return any teams task.`)
     })
   }
 
@@ -3184,6 +3997,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
   function noteNativeStart(info) {
     if (info === null || typeof info !== 'object' || typeof info.id !== 'string') return
     rememberNativeStart(info)
+    rememberMemberRun(info)
     const token = pendingRunBind.get(info.id)
     if (token !== undefined && typeof info.runId === 'string') {
       pendingRunBind.delete(info.id)
@@ -3228,82 +4042,174 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
    * execution's bound run id (from start or `subagent/start`); an unmatched or
    * stale end is ignored and can never settle a newer execution.
    */
-  async function noteNativeEnd(info) {
+  async function noteNativeEnd(info, snapshot) {
     if (info === null || typeof info !== 'object' || typeof info.id !== 'string' || typeof info.runId !== 'string') return
+    rememberEndSnapshot(info.id, info.runId, snapshot)
     let all
     try {
       all = await store.list(TABLES.delegations)
     } catch {
       return
     }
-    const candidate = all.find(record => record.childSessionId === info.id)
-    if (candidate === undefined) {
-      // A native/third-party child released a slot in some tree; Lite never
-      // reserves capacity by hand, so re-check every tree that may be waiting.
-      schedulePumpAll()
+    const records = all.filter(record => record.childSessionId === info.id)
+    const activeStatuses = [STATUS.STARTING, STATUS.RUNNING, STATUS.STOPPING, STATUS.WAITING_LEAD]
+    let owned = null
+    for (const record of records) {
+      const token = tokenOf(record.treeId, record.delegationId, record.execution.id)
+      const expectedRun = record.execution.nativeRunId ?? boundRuns.get(token) ?? null
+      if (expectedRun !== null && expectedRun === info.runId) {
+        owned = { record, treeId: record.treeId, key: delegationKey(record.treeId, record.delegationId), token }
+        break
+      }
+      if (expectedRun === null && activeStatuses.includes(record.status)) {
+        owned = { record, treeId: record.treeId, key: delegationKey(record.treeId, record.delegationId), token }
+        break
+      }
+    }
+    if (owned !== null) {
+      const { treeId, key, token } = owned
+      await withTreeLock(treeId, async () => {
+        let record
+        try {
+          record = await store.read(TABLES.delegations, key)
+        } catch {
+          return
+        }
+        if (record === undefined || record === null) return
+        if (record.childSessionId !== info.id) return
+        if (record.execution.id === null || record.execution.id === undefined) return
+        const currentToken = tokenOf(treeId, record.delegationId, record.execution.id)
+        const expectedRun = record.execution.nativeRunId ?? boundRuns.get(currentToken) ?? null
+        if (expectedRun === null || expectedRun !== info.runId) return
+        nativeEnds.set(currentToken, info)
+        const settleOutcome = { ok: true, result: { stopReason: info.stopReason, output: info.lastAssistantMessage ?? [] } }
+        if (record.status === STATUS.WAITING_LEAD && record.handoff !== null && record.handoff !== undefined && record.handoff.executionId === record.execution.id) {
+          await settleExecution({
+            treeId,
+            key,
+            delegationId: record.delegationId,
+            executionId: record.execution.id,
+            fallback: record,
+            caller: callersByTree.get(treeId),
+            outcome: settleOutcome,
+          })
+          boundRuns.delete(currentToken)
+          return
+        }
+        if (record.status === STATUS.STOPPING) {
+          const settled = await settleExecution({
+            treeId,
+            key,
+            delegationId: record.delegationId,
+            executionId: record.execution.id,
+            fallback: record,
+            caller: callersByTree.get(treeId),
+            outcome: settleOutcome,
+          })
+          if (settled !== null) resolveWaiter(currentToken, settled)
+          boundRuns.delete(currentToken)
+          return
+        }
+        if ((record.status === STATUS.RUNNING || record.status === STATUS.STARTING) && !watched.has(currentToken)) {
+          // No activation watcher owns this execution (cold resume via
+          // sendMessage, or a resumed process): the native end is the settle path.
+          const settled = await settleExecution({
+            treeId,
+            key,
+            delegationId: record.delegationId,
+            executionId: record.execution.id,
+            fallback: record,
+            caller: callersByTree.get(treeId),
+            outcome: settleOutcome,
+          })
+          if (settled !== null) resolveWaiter(currentToken, settled)
+          boundRuns.delete(currentToken)
+        }
+      })
+      schedulePump(treeId)
       return
     }
-    const treeId = candidate.treeId
-    const key = delegationKey(treeId, candidate.delegationId)
-    await withTreeLock(treeId, async () => {
-      let record
+    await observeExternalEnd(info, records, takeEndSnapshot(info.id, info.runId))
+    schedulePumpAll()
+  }
+
+  /**
+   * A member end that is not the current Lite execution: third-party members
+   * (no Lite record) and stale old runs of a Lite member. Global governance
+   * observes the same terminal failures; a newer execution skips old tasks.
+   */
+  async function observeExternalEnd(info, records, snapshot) {
+    let treeId
+    let caller
+    if (records.length > 0) {
+      treeId = records[0].treeId
+      caller = callersByTree.get(treeId)
+    }
+    if (caller === undefined) {
+      let resolved
       try {
-        record = await store.read(TABLES.delegations, key)
+        resolved = typeof host.resolveMemberTree === 'function' ? host.resolveMemberTree(info) : undefined
       } catch {
+        resolved = undefined
+      }
+      if (resolved !== undefined && resolved !== null) {
+        treeId = resolved.treeId
+        caller = resolved.caller
+      }
+    }
+    if (treeId === undefined) return
+    if (caller === undefined) {
+      try {
+        caller = typeof host.treeCaller === 'function' ? await host.treeCaller(treeId) : undefined
+      } catch {
+        caller = undefined
+      }
+    }
+    if (caller === undefined) return
+    callersByTree.set(treeId, caller)
+    const stopReason = typeof info.stopReason === 'string' ? info.stopReason : ''
+    const failureKind = terminalFailureKindOf(stopReason)
+    if (failureKind === null && stopReason !== 'completed') return
+    const memberName = records[0]?.member?.name ?? null
+    await withTreeLock(treeId, async () => {
+      const board = snapshot ?? await readBoardTasks(caller)
+      if (board.available !== true || board.enabled !== true) return
+      if (failureKind !== null) {
+        await runReconciliation({
+          treeId,
+          caller,
+          memberSessionId: info.id,
+          memberName,
+          failedRunId: info.runId,
+          executionId: null,
+          failureKind,
+          stopReason,
+          source: 'native',
+          record: undefined,
+          snapshot,
+          notify: true,
+        })
         return
       }
-      if (record === undefined || record === null) return
-      if (record.childSessionId !== info.id) return
-      if (record.execution.id === null || record.execution.id === undefined) return
-      const token = tokenOf(treeId, record.delegationId, record.execution.id)
-      const expectedRun = record.execution.nativeRunId ?? boundRuns.get(token) ?? null
-      if (expectedRun === null || expectedRun !== info.runId) return
-      nativeEnds.set(token, info)
-      const settleOutcome = { ok: true, result: { stopReason: info.stopReason, output: info.lastAssistantMessage ?? [] } }
-      if (record.status === STATUS.WAITING_LEAD && record.handoff !== null && record.handoff !== undefined && record.handoff.executionId === record.execution.id) {
-        await settleExecution({
-          treeId,
-          key,
-          delegationId: record.delegationId,
-          executionId: record.execution.id,
-          fallback: record,
-          caller: callersByTree.get(treeId),
-          outcome: settleOutcome,
-        })
-        boundRuns.delete(token)
-        return
-      }
-      if (record.status === STATUS.STOPPING) {
-        const settled = await settleExecution({
-          treeId,
-          key,
-          delegationId: record.delegationId,
-          executionId: record.execution.id,
-          fallback: record,
-          caller: callersByTree.get(treeId),
-          outcome: settleOutcome,
-        })
-        if (settled !== null) resolveWaiter(token, settled)
-        boundRuns.delete(token)
-        return
-      }
-      if ((record.status === STATUS.RUNNING || record.status === STATUS.STARTING) && !watched.has(token)) {
-        // No activation watcher owns this execution (cold resume via
-        // sendMessage, or a resumed process): the native end is the settle path.
-        const settled = await settleExecution({
-          treeId,
-          key,
-          delegationId: record.delegationId,
-          executionId: record.execution.id,
-          fallback: record,
-          caller: callersByTree.get(treeId),
-          outcome: settleOutcome,
-        })
-        if (settled !== null) resolveWaiter(token, settled)
-        boundRuns.delete(token)
+      // Normal end of a third-party / stale execution: remind once, never
+      // auto-complete or return. A newer execution means this is old evidence.
+      if (newerRunExists(info.id, info.runId)) return
+      const open = board.tasks.filter(task => task.ownerId === info.id && task.status === 'in_progress')
+      if (open.length === 0) return
+      const token = `normal|${treeId}|${info.id}|${info.runId}`
+      if (blockedWorkReports.has(token)) return
+      blockedWorkReports.add(token)
+      const detail = open.map(task => `${task.id}@r${task.revision ?? '?'}`).join(', ')
+      const text = boundText(
+        `[subagent-lite] Member ${memberName ?? info.id} (session ${info.id}) ended normally, but still owns in-progress task(s): ${detail}. Nothing was auto-completed or returned; review the board and complete, reassign or resume explicitly.`,
+        LIMITS.NOTIFICATION_MAX,
+      )
+      try {
+        await host.notifyLead(caller, text)
+      } catch (error) {
+        log('warn', `subagent-lite: could not deliver the normal-end open-task reminder for member ${info.id}`, error)
       }
     })
-    schedulePump(treeId)
   }
 
   /**
@@ -3327,6 +4233,200 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       }
     }
     schedulePump(treeId)
+  }
+
+  /**
+   * Record and report a blocked old work attempt (task authorization lost:
+   * returned, reassigned, completed, unverifiable or a late native wake).
+   * Never reclaims the task, clears the native inbox, or retries work.
+   */
+  async function noteTaskAuthorizationLost(info) {
+    if (!isRecord(info) || typeof info.memberSessionId !== 'string' || info.memberSessionId === '') {
+      return { recorded: false, notified: false }
+    }
+    const memberSessionId = info.memberSessionId
+    const at = now()
+    const code = typeof info.code === 'string' && info.code !== '' ? info.code : 'TASK_AUTHORIZATION_LOST'
+    const reason = returnReason(info.reason ?? 'the task authorization ended')
+    let all = []
+    try {
+      all = await store.list(TABLES.delegations)
+    } catch {
+      all = []
+    }
+    let records = all.filter(record => record.childSessionId === memberSessionId
+      && (typeof info.treeId !== 'string' || info.treeId === '' || record.treeId === info.treeId))
+    if (records.length === 0) records = all.filter(record => record.childSessionId === memberSessionId)
+    const treeId = typeof info.treeId === 'string' && info.treeId !== '' ? info.treeId : (records[0]?.treeId ?? null)
+    const recordFor = records.find(record => record.task?.teamTaskId === info.taskId) ?? records[0] ?? null
+    if (recordFor !== null) {
+      const key = delegationKey(recordFor.treeId, recordFor.delegationId)
+      await withTreeLock(recordFor.treeId, async () => {
+        let record
+        try {
+          record = await store.read(TABLES.delegations, key)
+        } catch {
+          return
+        }
+        if (record === undefined || record === null) return
+        const taskId = typeof info.taskId === 'string' && info.taskId !== '' ? info.taskId : (record.task.teamTaskId ?? 'unknown')
+        const blocks = Array.isArray(record.taskBlocks) ? record.taskBlocks : []
+        const already = blocks.some(block => block.taskId === taskId && block.code === code)
+        const next = structuredClone(record)
+        if (!already) {
+          next.taskBlocks = [...blocks, { taskId, at, reason, code, source: info.source ?? 'execution' }].slice(-TASK_BLOCKS_KEEP)
+          next.evidence = [
+            ...next.evidence,
+            {
+              id: `e-${next.evidence.length + 1}`,
+              kind: 'task-work-blocked',
+              at,
+              reason: 'task-work-blocked',
+              callerScope: 'subagent',
+              ref: taskId,
+            },
+          ]
+        }
+        next.updatedAt = at
+        try {
+          await store.write(TABLES.delegations, key, next)
+        } catch (error) {
+          log('warn', `subagent-lite: could not record the blocked task work for ${record.delegationId}`, error)
+        }
+      })
+    }
+    const token = `blocked|${treeId ?? 'unknown'}|${memberSessionId}|${info.taskId ?? 'unknown'}|${code}`
+    if (blockedWorkReports.has(token)) return { recorded: recordFor !== null, notified: false }
+    blockedWorkReports.add(token)
+    let caller = treeId !== null ? callersByTree.get(treeId) : undefined
+    if (caller === undefined && treeId !== null && typeof host.treeCaller === 'function') {
+      try {
+        caller = await host.treeCaller(treeId)
+      } catch {
+        caller = undefined
+      }
+    }
+    if (caller === undefined) return { recorded: recordFor !== null, notified: false }
+    callersByTree.set(treeId, caller)
+    const text = boundText(
+      `[subagent-lite] Blocked old work for member ${memberSessionId} (session id): team task ${info.taskId ?? 'unknown'} is no longer authorized (${reason}${code ? `; ${code}` : ''}). No business tool ran, the task was not reclaimed, and the native inbox was not cleared. Review the blocked wake; resume the member only if the work is still authorized.`,
+      LIMITS.NOTIFICATION_MAX,
+    )
+    try {
+      await host.notifyLead(caller, text)
+      return { recorded: recordFor !== null, notified: true }
+    } catch (error) {
+      log('warn', `subagent-lite: could not report the blocked task work for member ${memberSessionId}`, error)
+      return { recorded: recordFor !== null, notified: false }
+    }
+  }
+
+  /**
+   * T07 seam: reconcile a confirmed terminal member failure. Watchdog calls
+   * this after end evidence confirms an abnormal stop; failureKind must be a
+   * terminal kind (for example "watchdog-stop-confirmed") and runId or
+   * executionId lets Lite rule out a newer execution. Returns the itemized
+   * report; duplicate triggers for the same run/execution are deduped.
+   */
+  async function triggerTerminalFailure(request) {
+    if (!isRecord(request)) {
+      throw new LiteError('INVALID_ARGUMENT', 'triggerTerminalFailure requires an object with memberSessionId, failureKind, and runId or executionId.')
+    }
+    const memberSessionId = request.memberSessionId
+    if (typeof memberSessionId !== 'string' || memberSessionId === '') {
+      throw new LiteError('INVALID_ARGUMENT', 'triggerTerminalFailure requires memberSessionId (the failed member session id).')
+    }
+    const failureKind = typeof request.failureKind === 'string' && request.failureKind !== ''
+      ? request.failureKind
+      : terminalFailureKindOf(request.stopReason)
+    if (failureKind === null || !TERMINAL_FAILURE_KINDS.includes(failureKind)) {
+      return {
+        triggered: false,
+        reason: 'not-a-terminal-failure-kind',
+        memberSessionId,
+        failureKind: failureKind ?? null,
+      }
+    }
+    const runId = typeof request.runId === 'string' && request.runId !== '' ? request.runId : null
+    const executionId = typeof request.executionId === 'string' && request.executionId !== '' ? request.executionId : null
+    if (runId === null && executionId === null) {
+      throw new LiteError('INVALID_ARGUMENT', 'triggerTerminalFailure requires runId or executionId so a newer execution can be ruled out before returning tasks.')
+    }
+    const stopReason = typeof request.stopReason === 'string' && request.stopReason !== '' ? request.stopReason : failureKind
+    let treeId = typeof request.treeId === 'string' && request.treeId !== '' ? request.treeId : undefined
+    let caller = treeId !== undefined ? callersByTree.get(treeId) : undefined
+    let records = []
+    try {
+      records = (await store.list(TABLES.delegations)).filter(record => record.childSessionId === memberSessionId
+        && (treeId === undefined || record.treeId === treeId))
+    } catch {
+      records = []
+    }
+    if (treeId === undefined) treeId = records[0]?.treeId
+    if (treeId === undefined) {
+      let resolved
+      try {
+        resolved = typeof host.resolveMemberTree === 'function'
+          ? host.resolveMemberTree({ id: memberSessionId, runId, parentSessionId: request.parentSessionId })
+          : undefined
+      } catch {
+        resolved = undefined
+      }
+      if (resolved !== undefined && resolved !== null) {
+        treeId = resolved.treeId
+        caller = caller ?? resolved.caller
+      }
+    }
+    if (treeId === undefined) {
+      return { triggered: false, reason: 'tree-unavailable', memberSessionId, failureKind }
+    }
+    if (caller === undefined) {
+      try {
+        caller = typeof host.treeCaller === 'function' ? await host.treeCaller(treeId) : undefined
+      } catch {
+        caller = undefined
+      }
+    }
+    if (caller === undefined) {
+      return { triggered: false, reason: 'caller-unavailable', treeId, memberSessionId, failureKind }
+    }
+    callersByTree.set(treeId, caller)
+    return withTreeLock(treeId, async () => {
+      const record = executionId !== null
+        ? records.find(item => item.execution?.id === executionId) ?? null
+        : records[0] ?? null
+      const result = await runReconciliation({
+        treeId,
+        caller,
+        memberSessionId,
+        memberName: record?.member?.name ?? null,
+        failedRunId: runId,
+        executionId,
+        failureKind,
+        stopReason,
+        source: typeof request.source === 'string' && request.source !== '' ? request.source : 'watchdog',
+        record: record ?? undefined,
+        notify: true,
+      })
+      if (result.deduped) {
+        return { triggered: false, deduped: true, treeId, memberSessionId, failureKind }
+      }
+      if (record !== null && result.record !== undefined && result.record !== null && result.record !== record) {
+        try {
+          await store.write(TABLES.delegations, delegationKey(treeId, record.delegationId), result.record)
+        } catch (error) {
+          log('warn', `subagent-lite: could not record the task return details for ${record.delegationId}`, error)
+        }
+      }
+      return {
+        triggered: true,
+        treeId,
+        memberSessionId,
+        failureKind,
+        stopReason,
+        report: result.report,
+      }
+    })
   }
 
   // ---- Views --------------------------------------------------------------
@@ -3531,6 +4631,31 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
 
   // ---- Views --------------------------------------------------------------
 
+  function taskReturnsView(record) {
+    return (Array.isArray(record.taskReturns) ? record.taskReturns : []).slice(-20).map(item => ({ ...item }))
+  }
+
+  function openTasksView(record) {
+    return (Array.isArray(record.openTasks) ? record.openTasks : []).slice(-20).map(item => ({ ...item }))
+  }
+
+  function taskBlocksView(record) {
+    return (Array.isArray(record.taskBlocks) ? record.taskBlocks : []).slice(-10).map(item => ({ ...item }))
+  }
+
+  function taskClaimView(record) {
+    if (record.taskClaim === undefined || record.taskClaim === null) return undefined
+    return {
+      state: record.taskClaim.state,
+      ...(record.taskClaim.code === undefined ? {} : { code: record.taskClaim.code }),
+      ...(record.taskClaim.detail === undefined ? {} : { detail: record.taskClaim.detail }),
+      ...(record.taskClaim.at === undefined ? {} : { at: record.taskClaim.at }),
+      ...(record.taskClaim.revision === undefined || record.taskClaim.revision === null ? {} : { revision: record.taskClaim.revision }),
+      ...(record.taskClaim.ownerId === undefined || record.taskClaim.ownerId === null ? {} : { ownerId: record.taskClaim.ownerId }),
+      ...(record.taskClaim.persistence === undefined ? {} : { persistence: record.taskClaim.persistence }),
+    }
+  }
+
   function identityFields(record) {
     const fields = { role: record.role.name, lifetime: record.lifetime }
     if (record.member.name !== null) fields.member_name = record.member.name
@@ -3588,6 +4713,10 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       view.closed_version = record.closure.resultVersion
     }
     if ((record.resumeQueue ?? []).length > 0) view.queued_resumes = record.resumeQueue.length
+    if (taskReturnsView(record).length > 0) view.task_returns = taskReturnsView(record)
+    if (openTasksView(record).length > 0) view.open_tasks = openTasksView(record)
+    if (taskBlocksView(record).length > 0) view.task_blocks = taskBlocksView(record)
+    if (record.taskClaim !== undefined && record.taskClaim !== null) view.task_claim = taskClaimView(record)
     return view
   }
 
@@ -3635,6 +4764,10 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         view.closed_version = record.closure.resultVersion
         view.closed_at = record.closure.closedAt
       }
+      if (taskReturnsView(record).length > 0) view.task_returns = taskReturnsView(record)
+      if (openTasksView(record).length > 0) view.open_tasks = openTasksView(record)
+      if (taskBlocksView(record).length > 0) view.task_blocks = taskBlocksView(record)
+      if (record.taskClaim !== undefined && record.taskClaim !== null) view.task_claim = taskClaimView(record)
       return view
     }
     if (record.result.version > 0) {
@@ -3659,7 +4792,11 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         view.closed_version = record.closure.resultVersion
         view.closed_at = record.closure.closedAt
       }
-      view.task_returns = (record.taskReturns ?? []).map(item => ({ ...item }))
+      if (record.result.failureKind !== undefined && record.result.failureKind !== null) view.failure_kind = record.result.failureKind
+      view.task_returns = taskReturnsView(record)
+      if (openTasksView(record).length > 0) view.open_tasks = openTasksView(record)
+      if (taskBlocksView(record).length > 0) view.task_blocks = taskBlocksView(record)
+      if (record.taskClaim !== undefined && record.taskClaim !== null) view.task_claim = taskClaimView(record)
       view.message = record.result.outcome === 'success'
         ? `Delegation ${record.delegationId} finished with a final result (version ${record.result.version}).`
         : `Delegation ${record.delegationId} failed with a final result (version ${record.result.version}).`
@@ -3786,8 +4923,13 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     }
     if (record.result.stopReason !== null) receipt.error_code = record.result.stopReason
     if (record.result.diagnostic !== null) receipt.error = record.result.diagnostic
+    if (record.result.failureKind !== undefined && record.result.failureKind !== null) receipt.failure_kind = record.result.failureKind
     if (record.member.name !== null) receipt.member_name = record.member.name
     if (record.childSessionId !== null) receipt.child_session_id = record.childSessionId
+    if (taskReturnsView(record).length > 0) receipt.task_returns = taskReturnsView(record)
+    if (openTasksView(record).length > 0) receipt.open_tasks = openTasksView(record)
+    if (taskBlocksView(record).length > 0) receipt.task_blocks = taskBlocksView(record)
+    if (record.taskClaim !== undefined && record.taskClaim !== null) receipt.task_claim = taskClaimView(record)
     return receipt
   }
 
@@ -3912,9 +5054,16 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       if (record.result.stopReason !== null) receipt.stop_reason = record.result.stopReason
       if (record.result.summary !== null) receipt.summary = record.result.summary
       if (record.result.diagnostic !== null) receipt.diagnostic = record.result.diagnostic
+      if (taskReturnsView(record).length > 0) receipt.task_returns = taskReturnsView(record)
+      if (openTasksView(record).length > 0) receipt.open_tasks = openTasksView(record)
+      if (taskBlocksView(record).length > 0) receipt.task_blocks = taskBlocksView(record)
+      if (record.taskClaim !== undefined && record.taskClaim !== null) receipt.task_claim = taskClaimView(record)
       receipt.message = record.result.outcome === 'success'
         ? `Delegation ${record.delegationId} finished and returned a final result (version ${record.result.version}). The tool return is the one terminal delivery; nothing else is notified. Acceptance is still required.`
         : `Delegation ${record.delegationId} failed with a final result (version ${record.result.version}). The tool return is the one terminal delivery; nothing is retried automatically.`
+      if ((receipt.open_tasks ?? []).length > 0) {
+        receipt.message += ` Still in progress and owned by the member (not auto-completed and not returned): ${receipt.open_tasks.map(task => task.taskId).join(', ')}.`
+      }
       return receipt
     }
     return receipt
@@ -3969,6 +5118,8 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     noteNativeStart,
     noteNativeEnd,
     noteSessionEvent,
+    noteTaskAuthorizationLost,
+    triggerTerminalFailure,
     drainResumes,
     pump,
     pumpAll,

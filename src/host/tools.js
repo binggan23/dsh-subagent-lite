@@ -28,7 +28,7 @@ const AGENT_PARAMETERS = {
     },
     task_id: {
       type: 'string',
-      description: 'A native team task id in this agent tree (for example "task-3"). Requires the native Agent Teams board; without it the request is rejected, never converted into plain work. The board is read at submission and at every dequeue: an unknown, deleted, completed, or already-owned task rejects with no side effects; a task whose dependencies are incomplete waits outside the ready queue (no capacity, no task owner reserved) and enters the ready FIFO when upstream completes. Duplicate concurrent delegations for the same task are rejected. task text, when also given, only supplements this task.',
+      description: 'A native team task id on this agent tree\'s board (for example "task-3"). Requires the native Agent Teams board; without it the request is rejected, never converted into plain work. The board is read at submission and at every dequeue: an unknown, deleted, completed, or already-owned task rejects with no side effects; a task whose dependencies are incomplete waits outside the ready queue (no capacity, no task owner reserved) and enters the ready FIFO when upstream completes. Duplicate concurrent delegations for the same task are rejected. task text, when also given, only supplements this task. After the child is created, Lite claims the task natively under that child identity with the current revision; business tools and skills are blocked until the claim is confirmed, and a claim failure/conflict ends the execution without business side effects and reports the native error code once. A bound member may only complete its authorized task through team_task_update; the task snapshot and revision are refreshed after the claim.',
     },
     name: {
       type: 'string',
@@ -86,6 +86,11 @@ const AGENT_OUTPUT_SCHEMA = {
     error_code: { type: 'string' },
     error: { type: 'string' },
     message: { type: 'string' },
+    failure_kind: { type: 'string' },
+    task_returns: { type: 'array', items: { type: 'object' } },
+    open_tasks: { type: 'array', items: { type: 'object' } },
+    task_blocks: { type: 'array', items: { type: 'object' } },
+    task_claim: { type: 'object' },
   },
 }
 
@@ -172,6 +177,10 @@ const CONTROL_OUTPUT_SCHEMA = {
     question: { type: 'string' },
     cancelled: { type: 'boolean' },
     task_returns: { type: 'array', items: { type: 'object' } },
+    open_tasks: { type: 'array', items: { type: 'object' } },
+    task_blocks: { type: 'array', items: { type: 'object' } },
+    task_claim: { type: 'object' },
+    failure_kind: { type: 'string' },
   },
 }
 
@@ -193,6 +202,13 @@ function renderAgentReceipt(_args, value) {
   if (value.warning !== undefined) lines.push(`Warning: ${value.warning}`)
   if (value.error_code !== undefined) lines.push(`Error: ${value.error_code}${value.error !== undefined ? ` - ${value.error}` : ''}.`)
   if (value.result_version !== undefined) lines.push(`Result: ${value.outcome ?? 'unknown'} (version ${value.result_version}${value.stop_reason !== undefined ? `, ${value.stop_reason}` : ''}).`)
+  if (value.task_claim !== undefined) lines.push(`Task claim: ${value.task_claim.state}${value.task_claim.code !== undefined ? ` (${value.task_claim.code})` : ''}${value.task_claim.persistence !== undefined ? `; persistence ${value.task_claim.persistence}` : ''}.`)
+  for (const item of value.task_returns ?? []) {
+    lines.push(`Task return ${item.taskId}: ${item.outcome}${item.reason !== undefined ? ` - ${item.reason}` : ''}.`)
+  }
+  if ((value.open_tasks ?? []).length > 0) {
+    lines.push(`Still in progress and owned by the member (not auto-completed or returned): ${value.open_tasks.map(task => task.taskId).join(', ')}.`)
+  }
   if (value.question !== undefined) lines.push(`Question for the Lead:\n${value.question}`)
   if (value.summary !== undefined) lines.push(`Summary:\n${value.summary}`)
   if (value.diagnostic !== undefined) lines.push(`Diagnostic:\n${value.diagnostic}`)
@@ -206,6 +222,7 @@ function renderDelegationLine(item) {
   if (item.child_session_id !== undefined) parts.push(`session ${item.child_session_id}`)
   if (item.execution_id !== undefined) parts.push(`execution ${item.execution_id}`)
   if (item.next_step !== undefined && item.next_step !== '') parts.push(item.next_step)
+  if ((item.open_tasks ?? []).length > 0) parts.push(`open tasks: ${item.open_tasks.map(task => task.taskId).join(', ')}`)
   return parts.join('; ')
 }
 
@@ -223,6 +240,15 @@ function renderControlReceipt(_args, value) {
   } else if (value.action === 'status') {
     if (value.delegation !== undefined) {
       lines.push(renderDelegationLine(value.delegation))
+      if (value.delegation.task_claim !== undefined) {
+        lines.push(`Task claim: ${value.delegation.task_claim.state}${value.delegation.task_claim.code !== undefined ? ` (${value.delegation.task_claim.code})` : ''}.`)
+      }
+      for (const item of value.delegation.task_returns ?? []) {
+        lines.push(`Task return ${item.taskId}: ${item.outcome}${item.reason !== undefined ? ` - ${item.reason}` : ''}.`)
+      }
+      for (const block of value.delegation.task_blocks ?? []) {
+        lines.push(`Blocked old work on ${block.taskId}: ${block.reason}.`)
+      }
     } else {
       lines.push(`${value.total ?? 0} delegation(s)${value.truncated === true ? `, showing ${value.delegations?.length ?? 0}` : ''}:`)
       for (const item of value.delegations ?? []) lines.push(`- ${renderDelegationLine(item)}`)
@@ -238,6 +264,16 @@ function renderControlReceipt(_args, value) {
     if (value.diagnostic !== undefined) lines.push(`Diagnostic:\n${value.diagnostic}`)
     if (value.accepted === true) lines.push(`Accepted: result version ${value.accepted_version ?? 'unknown'}${value.accepted_at !== undefined ? ` at ${value.accepted_at}` : ''}.`)
     if (value.closed === true) lines.push(`Closed: result version ${value.closed_version ?? 'unknown'}${value.closed_at !== undefined ? ` at ${value.closed_at}` : ''}.`)
+    if (value.task_claim !== undefined) lines.push(`Task claim: ${value.task_claim.state}${value.task_claim.code !== undefined ? ` (${value.task_claim.code})` : ''}.`)
+    for (const item of value.task_returns ?? []) {
+      lines.push(`Task return ${item.taskId}: ${item.outcome}${item.reason !== undefined ? ` - ${item.reason}` : ''}.`)
+    }
+    if ((value.open_tasks ?? []).length > 0) {
+      lines.push(`Still in progress and owned by the member (not auto-completed or returned): ${value.open_tasks.map(task => task.taskId).join(', ')}.`)
+    }
+    for (const block of value.task_blocks ?? []) {
+      lines.push(`Blocked old work on ${block.taskId}: ${block.reason}.`)
+    }
   } else if (value.action === 'handoff') {
     lines.push(`Handoff: ${value.state}; delegation ${value.delegation_id}, status ${value.status}, execution ${value.execution_id ?? 'unknown'}.`)
     if (value.question !== undefined) lines.push(`Question for the Lead:\n${value.question}`)
@@ -299,7 +335,8 @@ export function createToolDefinitions({ service, resolveCaller }) {
       + '"status" (real state, identifiers only once they exist, and the next actor; omit delegation_id to list the tree), '
       + 'and "result" (distinguishes unfinished, unknown, unavailable, and final outcomes with a sanitized summary or failure diagnostic). '
       + 'cancel revokes a queued (unstarted) request, stop targets one execution and is not end evidence, resume continues the same child session (or confirms a frozen queued request without a message, re-queueing it with a new ready time), handoff is the only subagent action, and accept/close govern results. '
-      + 'Queueing, waiting and freezing are visible through status; a frozen request needs the Lead\'s explicit resume confirmation after its condition recovers.',
+      + 'Queueing, waiting and freezing are visible through status; a frozen request needs the Lead\'s explicit resume confirmation after its condition recovers. '
+      + 'A task-bound member claims its task under its own identity before business tools work; a confirmed terminal failure (error, refusal, max-tokens, step-budget-exhausted, or a Watchdog-confirmed stop) attempts an itemized, CAS-protected return of the failed member\'s in-progress tasks (including third-party members), reported through result/status as task_returns; a normal end only reminds the Lead about still in-progress tasks and never auto-completes or returns them.',
     parameters: CONTROL_PARAMETERS,
     output: {
       schema: CONTROL_OUTPUT_SCHEMA,
