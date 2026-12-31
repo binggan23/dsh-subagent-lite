@@ -1,0 +1,36 @@
+name: Sync main to dev
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+jobs:
+  check-main:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Keep AGENTS.md off main
+        run: |
+          set -o pipefail
+          gh api "repos/$GITHUB_REPOSITORY/git/trees/$GITHUB_SHA" |
+            jq -e '.truncated == false and all(.tree[]; .path != "AGENTS.md")'
+
+  sync-dev:
+    needs: check-main
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Merge the landed commit without overwriting dev changes
+        run: |
+          gh api --method POST "repos/$GITHUB_REPOSITORY/merges" \
+            -f base=dev -f head="$GITHUB_SHA" \
+            -f commit_message="chore(sync): merge main into dev" --silent
