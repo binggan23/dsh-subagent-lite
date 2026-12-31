@@ -21,6 +21,7 @@ import {
 } from './model.js'
 import { buildPromptText } from './prompt.js'
 import { roleView } from './roles.js'
+import { intersectPermission } from './authority.js'
 import { IMPLEMENTED_CONTROL_ACTIONS, validateAgentArgs } from './validation.js'
 import { boundText, LIMITS, sanitizeText, textFromContentBlocks } from '../shared/text.js'
 
@@ -54,18 +55,54 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
 
   async function createDelegation(rawArgs, caller, signal) {
     assertLead(caller, 'create delegations')
-    const args = validateAgentArgs(rawArgs)
-    if (!host.canCreate()) {
-      throw new LiteError('CAPABILITY_UNAVAILABLE', 'Managed subagent delegation is unavailable because the host lacks a continuable spawn provider or the tool boundaries that enforce roles. Nothing was started; the native entry is unchanged.')
+      const args = validateAgentArgs(rawArgs)
+      const provider = args.inheritContext ? 'fork' : 'spawn'
+      const capability = host.checkStart({
+        provider,
+        inheritContext: args.inheritContext,
+        needsAgentOptions: args.model !== null || args.thinking !== null,
+      })
+    if (capability !== null && capability.ok === false) {
+      throw new LiteError(capability.code ?? 'CAPABILITY_UNAVAILABLE', capability.message ?? 'Managed subagent delegation is unavailable on this host. Nothing was started; the native entry is unchanged.')
     }
+    let projectRoot
     let role
     try {
-      role = await roles.get(args.role)
+      projectRoot = await host.projectRoot(caller, signal)
+      const facts = await host.roleFacts(caller, projectRoot, signal)
+      const resolved = await roles.get(args.role, { caller, projectRoot, signal, knownTools: facts.knownTools, knownSkills: facts.knownSkills })
+      role = resolved.role
+      if (role === undefined || role.available === false) {
+        const candidates = (resolved.roles ?? []).filter(entry => entry.name === args.role)
+        if (candidates.length === 0) {
+          throw new LiteError('ROLE_NOT_FOUND', `Unknown role ${JSON.stringify(args.role)}. Use AgentControl {"action":"roles"} to list available roles; general-purpose is always available. Nothing was started.`)
+        }
+        const unavailable = candidates.find(entry => entry.available === false) ?? candidates[0]
+        throw new LiteError('ROLE_UNAVAILABLE', `Role ${JSON.stringify(args.role)} is not available: ${unavailable.reason ?? 'the definition is invalid or untrusted'}. Nothing was started; the system never falls back to another role such as general-purpose.`)
+      }
     } catch (error) {
+      if (error instanceof LiteError) throw error
       throw new LiteError('ROLE_LOOKUP_FAILED', `Could not read the role catalog: ${describeError(error)}. Nothing was started.`, { cause: error })
     }
-    if (role === undefined || role === null || role.available === false) {
+    if (role === undefined || role === null) {
       throw new LiteError('ROLE_NOT_FOUND', `Unknown role ${JSON.stringify(args.role)}. Use AgentControl {"action":"roles"} to list available roles; general-purpose is always available. Nothing was started.`)
+    }
+    let modelPlan
+    try {
+      modelPlan = await host.resolveModel({ caller, role, model: args.model, thinking: args.thinking, signal })
+    } catch (error) {
+      if (error instanceof LiteError) throw error
+      throw new LiteError('MODEL_UNAVAILABLE', `Could not validate the model selection: ${describeError(error)}. Nothing was started.`, { cause: error })
+    }
+    if (modelPlan.agentOptions !== undefined) {
+      const modelCapability = host.checkStart({
+        provider,
+        inheritContext: args.inheritContext,
+        needsAgentOptions: true,
+      })
+      if (modelCapability !== null && modelCapability.ok === false) {
+        throw new LiteError(modelCapability.code ?? 'CAPABILITY_UNAVAILABLE', modelCapability.message ?? 'This host cannot apply the requested model or thinking override. Nothing was started.', { cause: undefined })
+      }
     }
 
     const treeId = caller.rootId
@@ -92,14 +129,14 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
       let record = createDelegationRecord({
         delegationId,
         treeId,
-        role,
+        role: { ...role, projectRoot },
         lifetime: args.lifetime,
         request: {
           name: args.name,
           inheritContext: args.inheritContext,
           runInBackground: args.runInBackground,
-          model: null,
-          thinking: null,
+          model: args.model,
+          thinking: args.thinking,
         },
         task: { text: args.task.text, teamTaskId: args.task.teamTaskId, revision: null },
         at,
@@ -146,11 +183,60 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
         log('warn', `subagent-lite: could not update the tree counter for ${treeId}`, error)
       }
 
+      const executionId = executionIdFor(delegationId, 1)
+      const preStart = { ...accepted, execution: { ...accepted.execution, id: executionId, attempt: 1 } }
+
+      // Re-read the latest role and host authorization at the actual start
+      // boundary, before the start attempt is recorded and before the host
+      // creates anything. A deleted, invalidated or untrusted role rejects.
+      let latest
+      let startFacts
+      try {
+        startFacts = await host.roleFacts(caller, projectRoot, signal)
+        const reread = await roles.get(args.role, { caller, projectRoot, signal, knownTools: startFacts.knownTools, knownSkills: startFacts.knownSkills })
+        latest = reread.role
+      } catch (error) {
+        return await recordRejection({ key, delegationId, starting: preStart, code: 'ROLE_LOOKUP_FAILED', message: `The role could not be re-read at start: ${describeError(error)}` })
+      }
+      if (latest === undefined || latest.available === false) {
+        return await recordRejection({ key, delegationId, starting: preStart, code: 'ROLE_UNAVAILABLE', message: `Role ${JSON.stringify(args.role)} is no longer available at start (deleted, invalid, or trust withdrawn). Nothing was started; the system does not fall back to a wider role.` })
+      }
+      // Effective permission is the intersection of what was accepted and the
+      // latest definition; a change between acceptance and start never widens
+      // the grant, and the latest body/model still has to pass host checks.
+      const grant = {
+        tools: intersectPermission(role.scope.tools, latest.scope.tools),
+        skills: intersectPermission(role.scope.skills, latest.scope.skills),
+        maxSteps: minimumStepBudget(role.max_steps, latest.max_steps),
+        preloadSkills: latest.preload_skills.filter(name => role.preload_skills.includes(name)),
+      }
+      const preload = []
+      for (const name of grant.preloadSkills) {
+        let skill
+        try {
+          skill = await host.readSkill(name, caller, signal, projectRoot)
+        } catch (error) {
+          return await recordRejection({ key, delegationId, starting: preStart, code: 'ROLE_SKILL_UNAVAILABLE', message: `Preload skill ${JSON.stringify(name)} could not be read at start: ${describeError(error)}` })
+        }
+        if (skill === undefined) {
+          return await recordRejection({ key, delegationId, starting: preStart, code: 'ROLE_SKILL_UNAVAILABLE', message: `Preload skill ${JSON.stringify(name)} is not available at start. Nothing was started.` })
+        }
+        preload.push({ name, content: skill.content })
+      }
+      try {
+        modelPlan = await host.resolveModel({ caller, role: latest, model: args.model, thinking: args.thinking, signal })
+      } catch (error) {
+        return await recordRejection({ key, delegationId, starting: preStart, code: errorCodeOf(error) ?? 'MODEL_UNAVAILABLE', message: `The model selection is no longer valid at start: ${describeError(error)}` })
+      }
+      const modelCapability = host.checkStart({ provider, inheritContext: args.inheritContext, needsAgentOptions: modelPlan.agentOptions !== undefined })
+      if (modelCapability !== null && modelCapability.ok === false) {
+        return await recordRejection({ key, delegationId, starting: preStart, code: modelCapability.code ?? 'CAPABILITY_UNAVAILABLE', message: modelCapability.message ?? 'This host cannot apply the requested model or thinking override.' })
+      }
+
       // Phase 3: record the start attempt before the external creation. A
       // restored record in `starting` can always be reconciled with the host.
-      const executionId = executionIdFor(delegationId, 1)
       const startingAt = now()
-      let starting = applyTransition(accepted, {
+      const starting = applyTransition(accepted, {
         to: STATUS.STARTING,
         at: startingAt,
         reason: 'dispatch-starting',
@@ -158,6 +244,16 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
         evidence: { kind: 'start-attempt', ref: executionId },
       }).record
       starting.execution = { ...starting.execution, id: executionId, attempt: 1 }
+      starting.role = {
+        name: latest.name,
+        source: latest.source,
+        description: latest.description ?? null,
+        trust: { state: latest.trust?.state ?? latest.trust ?? 'builtin', ref: latest.trust?.ref ?? null },
+        projectRoot,
+        ...(latest.scope === undefined || latest.scope === null ? {} : { scope: latest.scope }),
+        ...(latest.fingerprint === undefined || latest.fingerprint === null ? {} : { fingerprint: latest.fingerprint }),
+        ...(latest.bodyDigest === undefined || latest.bodyDigest === null ? {} : { bodyDigest: latest.bodyDigest }),
+      }
       try {
         await store.write(TABLES.delegations, key, starting)
       } catch (error) {
@@ -167,13 +263,21 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
       let activation
       try {
         activation = await host.startActivation(caller, {
-          provider: 'spawn',
+          provider,
           label: `subagent-lite ${delegationId}`,
           name: args.name ?? undefined,
-          prompt: [{ type: 'text', text: buildPromptText(role, args.task) }],
-          inheritContext: false,
+          prompt: [{ type: 'text', text: buildPromptText(latest, args.task) }],
+          inheritContext: args.inheritContext,
           delivery: 'caller',
           signal,
+          role: latest,
+          grant,
+          acceptedScope: role.scope,
+          acceptedFingerprint: role.fingerprint,
+          projectId: projectRoot,
+          agentOptions: modelPlan.agentOptions,
+          preload,
+          knownSkills: startFacts.knownSkills,
         })
       } catch (error) {
         return recordStartFailure({ key, delegationId, starting, error })
@@ -207,6 +311,54 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
       watchActivation({ treeId, key, delegationId, fallback: running, activation, caller })
       return receiptFromRecord(running)
     })
+  }
+
+  function minimumStepBudget(a, b) {
+    const values = [a, b].filter(value => Number.isInteger(value))
+    return values.length === 0 ? null : Math.min(...values)
+  }
+
+  async function recordRejection({ key, delegationId, starting, code, message }) {
+    const failedAt = now()
+    const diagnostic = sanitizeText(message, LIMITS.RESULT_DIAGNOSTIC_MAX)
+    const transitioned = applyTransition(starting, {
+      to: STATUS.FAILED,
+      at: failedAt,
+      reason: 'role-recheck-failed',
+      callerScope: 'lite',
+      evidence: { kind: 'role-recheck-failed', ref: code },
+    })
+    const failed = transitioned.record
+    failed.execution = { ...failed.execution, endedAt: failedAt }
+    failed.result = {
+      ...failed.result,
+      version: failed.result.version + 1,
+      outcome: 'failure',
+      stopReason: code,
+      summary: null,
+      diagnostic,
+      returnedAt: failedAt,
+      notification: 'none',
+      notifiedAt: null,
+      evidenceId: transitioned.evidenceId,
+    }
+    failed.task.text = null
+    try {
+      await store.write(TABLES.delegations, key, failed)
+    } catch (writeError) {
+      log('warn', `subagent-lite: could not record the role recheck rejection for ${delegationId}`, writeError)
+    }
+    return {
+      delegation_id: delegationId,
+      status: STATUS.FAILED,
+      role: failed.role.name,
+      lifetime: failed.lifetime,
+      background: true,
+      next_actor: nextActorOf(STATUS.FAILED),
+      error_code: code,
+      error: diagnostic,
+      message: `Delegation ${delegationId} was not started (${code}). ${diagnostic}`,
+    }
   }
 
   async function recordStartFailure({ key, delegationId, starting, error }) {
@@ -428,18 +580,128 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
 
   async function listRoles(caller) {
     assertLead(caller, 'query roles')
-    let all
+    let resolved
     try {
-      all = await roles.list()
+      const projectRoot = await host.projectRoot(caller)
+      const facts = await host.roleFacts(caller, projectRoot)
+      resolved = await roles.list({ caller, projectRoot, knownTools: facts.knownTools, knownSkills: facts.knownSkills })
     } catch (error) {
       throw new LiteError('ROLE_LOOKUP_FAILED', `Could not read the role catalog: ${describeError(error)}. Nothing was changed.`, { cause: error })
     }
-    const views = all.slice(0, LIMITS.ROLE_LIST_MAX).map(roleView)
+    const all = resolved.roles
+    const dedicated = all.filter(role => role.effective === true && role.source !== 'builtin')
+    const builtin = all.filter(role => role.source === 'builtin')
+    const unusable = all.filter(role => role.effective !== true && role.source !== 'builtin')
+    // Keep general-purpose inside the bound even when a large catalog of
+    // dedicated roles exists; the Lead must always be able to see it.
+    const dedicatedLimit = Math.max(0, LIMITS.ROLE_LIST_MAX - builtin.length)
+    const ordered = [
+      ...dedicated.slice(0, dedicatedLimit),
+      ...builtin,
+      ...dedicated.slice(dedicatedLimit),
+      ...unusable,
+    ]
+    const effectiveCount = dedicated.length + builtin.length
+    const views = ordered.slice(0, LIMITS.ROLE_LIST_MAX).map(roleView)
     return {
       action: 'roles',
       state: 'ok',
       roles: views,
-      message: `${views.length} role(s) available. Role instructions are not included; choose a role by name and description.`,
+      total: all.length,
+      truncated: all.length > views.length,
+      message: `${effectiveCount} usable role(s) of ${all.length}. Prefer a dedicated role the user configured when it matches the work; an explicitly chosen role is never replaced with general-purpose. Role instructions are not included; choose an effective role by name and description.`,
+    }
+  }
+
+  /**
+   * Continuation hook for T03: re-read the latest definition of the role's
+   * own source, re-check trust and host authorization, and re-resolve the
+   * model plan before a new execution starts. A deleted, invalidated or
+   * untrusted definition rejects; the role is never switched to a different
+   * source or to general-purpose.
+   * @param {{ caller: object, record: object, signal?: AbortSignal }} input
+   */
+  async function planContinuation({ caller, record, signal }) {
+    const roleName = record?.role?.name
+    if (typeof roleName !== 'string' || roleName === '') {
+      throw new LiteError('ROLE_UNAVAILABLE', 'This delegation has no recorded role and cannot be continued safely.')
+    }
+    const source = record.role.source ?? 'builtin'
+    let currentRoot
+    try {
+      currentRoot = await host.projectRoot(caller, signal)
+    } catch (error) {
+      throw new LiteError('PROJECT_CHANGED', `The current project could not be resolved for continuation: ${describeError(error)}`, { cause: error })
+    }
+    if (typeof record.role.projectRoot === 'string' && record.role.projectRoot !== '' && currentRoot !== record.role.projectRoot) {
+      throw new LiteError('PROJECT_CHANGED', `This delegation was granted in project ${JSON.stringify(record.role.projectRoot)} but the tree now runs in ${JSON.stringify(currentRoot)}. It cannot be continued with the old role grant; resume it explicitly in the original project or create a new delegation.`)
+    }
+    const projectRoot = record.role.projectRoot ?? currentRoot
+    const facts = await host.roleFacts(caller, projectRoot, signal)
+    let resolved
+    if (typeof roles.getForSource === 'function') {
+      resolved = await roles.getForSource(roleName, {
+        source,
+        caller,
+        projectRoot,
+        signal,
+        knownTools: facts.knownTools,
+        knownSkills: facts.knownSkills,
+      })
+    } else {
+      resolved = await roles.get(roleName, {
+        caller,
+        projectRoot,
+        signal,
+        knownTools: facts.knownTools,
+        knownSkills: facts.knownSkills,
+      })
+    }
+    const role = resolved.role
+    if (role === undefined || role.available === false) {
+      const reason = role?.reason ?? 'the latest definition is deleted, invalid, or no longer trusted'
+      throw new LiteError('ROLE_UNAVAILABLE', `Role ${JSON.stringify(roleName)} cannot be continued: ${reason}. Nothing was resumed and the role was not switched to another definition.`)
+    }
+    let modelPlan
+    try {
+      modelPlan = await host.resolveModel({
+        caller,
+        role,
+        model: record.request?.model ?? null,
+        thinking: record.request?.thinking ?? null,
+        signal,
+      })
+    } catch (error) {
+      if (error instanceof LiteError) throw error
+      throw new LiteError('MODEL_UNAVAILABLE', `Could not validate the model selection for continuation: ${describeError(error)}`, { cause: error })
+    }
+    const provider = record.request?.inheritContext === true ? 'fork' : 'spawn'
+    const capability = host.checkStart({ provider, inheritContext: provider === 'fork', needsAgentOptions: modelPlan.agentOptions !== undefined })
+    if (capability !== null && capability.ok === false) {
+      throw new LiteError(capability.code ?? 'CAPABILITY_UNAVAILABLE', capability.message ?? 'The host cannot continue this execution safely.', { cause: undefined })
+    }
+    const grant = {
+      tools: role.scope.tools.mode === 'inherit' ? null : new Set(role.scope.tools.names),
+      skills: role.scope.skills.mode === 'inherit' ? null : new Set(role.scope.skills.names),
+      maxSteps: role.max_steps ?? null,
+      preloadSkills: role.preload_skills ?? [],
+    }
+    const preload = []
+    for (const name of grant.preloadSkills) {
+      const skill = await host.readSkill(name, caller, signal, projectRoot)
+      if (skill === undefined) {
+        throw new LiteError('ROLE_SKILL_UNAVAILABLE', `Preload skill ${JSON.stringify(name)} is not available; the continuation cannot be started safely.`)
+      }
+      preload.push({ name, content: skill.content })
+    }
+    return {
+      role,
+      projectRoot,
+      provider,
+      modelPlan,
+      grant,
+      preload,
+      knownSkills: facts.knownSkills,
     }
   }
 
@@ -641,5 +903,51 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
   return {
     createDelegation,
     control,
+    planContinuation,
+    /** The host-side user trust action (never reachable from a model tool). */
+    async approveRoleTrust({ roleName, fingerprint, projectRoot, approvedBy }) {
+      if (approvedBy !== 'user') {
+        throw new LiteError('USER_ONLY', 'Only a host-side user action may approve role trust; the model cannot approve trust.')
+      }
+      if (typeof projectRoot !== 'string' || projectRoot === '') {
+        throw new LiteError('PROJECT_ROOT_UNAVAILABLE', 'Role trust needs a project; no project root was supplied by the host user action.')
+      }
+      let facts
+      try {
+        facts = await host.roleFacts(undefined, projectRoot)
+      } catch (error) {
+        throw new LiteError('ROLE_LOOKUP_FAILED', `Could not read the host role authorization: ${describeError(error)}`, { cause: error })
+      }
+      try {
+        return await roles.approve({
+          projectRoot,
+          roleName,
+          fingerprint,
+          approvedBy: 'user',
+          knownTools: facts.knownTools,
+          knownSkills: facts.knownSkills,
+        })
+      } catch (error) {
+        if (error instanceof LiteError) throw error
+        throw new LiteError(error.code ?? 'TRUST_FAILED', describeError(error), { cause: error })
+      }
+    },
+    async revokeRoleTrust({ roleName, projectRoot }) {
+      if (typeof projectRoot !== 'string' || projectRoot === '') {
+        throw new LiteError('PROJECT_ROOT_UNAVAILABLE', 'Role trust needs a project; no project root was supplied by the host user action.')
+      }
+      const facts = await host.roleFacts(undefined, projectRoot)
+      try {
+        return await roles.revoke({
+          projectRoot,
+          roleName,
+          knownTools: facts.knownTools,
+          knownSkills: facts.knownSkills,
+        })
+      } catch (error) {
+        if (error instanceof LiteError) throw error
+        throw new LiteError(error.code ?? 'TRUST_FAILED', describeError(error), { cause: error })
+      }
+    },
   }
 }

@@ -9,6 +9,9 @@ import { describeError, LiteError } from '../core/errors.js'
 import { NATIVE_CREATE_TOOL_NAMES } from '../core/model.js'
 import { createRoleCatalog } from '../core/roles.js'
 import { createLiteService } from '../core/service.js'
+import { createModelResolver } from './model.js'
+import { createRoleEnforcement } from './enforcement.js'
+import { createRoleFileSystem } from './roles-fs.js'
 import { boundText } from '../shared/text.js'
 import { openLiteStorage } from './storage.js'
 import { createToolDefinitions } from './tools.js'
@@ -20,6 +23,20 @@ export const name = 'subagent-lite'
 export const inject = ['tools', 'subagents', 'storageDomain']
 
 const SPAWN_PROVIDER = 'spawn'
+const FORK_PROVIDER = 'fork'
+
+const serviceByContext = new WeakMap()
+
+/** Test/UI seam: the current managed service for this plugin context. */
+export function liteServiceOf(ctx) {
+  if (ctx === undefined || ctx === null) return undefined
+  return readService(ctx, 'subagentLiteService') ?? serviceByContext.get(ctx)
+}
+
+/** T03 seam: the role enforcement state (continuation hooks, guard, sessions). */
+export function liteEnforcementOf(ctx) {
+  return readService(ctx, 'subagentLiteEnforcement')
+}
 
 function readService(ctx, serviceName) {
   if (ctx === undefined || ctx === null) return undefined
@@ -33,6 +50,14 @@ function warn(logger, message, error) {
   if (write === undefined) return
   if (error === undefined) write(message)
   else write(message, error)
+}
+
+/** Accept either the internal caller wrapper or a bare Agent. */
+function agentOf(subject) {
+  if (subject === undefined || subject === null) return undefined
+  if (subject.root !== undefined) return subject.root
+  if (subject.agent !== undefined) return subject.agent
+  return subject
 }
 
 /** Map the calling Agent to its tree identity through the host subagent service. */
@@ -70,19 +95,124 @@ function createLeadMessage(text) {
 }
 
 /** The host-facing port the core service calls. */
-function createHostPort(ctx) {
+function createHostPort(ctx, runtime = {}) {
+  async function listSkills(caller, signal, projectRoot) {
+    const skillsService = readService(ctx, 'skills')
+    if (skillsService === undefined || typeof skillsService.list !== 'function') return []
+    const agent = agentOf(caller)
+    const workingDirectory = readService(ctx, 'workingDirectory')
+    const options = { signal }
+    if (agent !== undefined && agent !== null) options.scope = agent
+    if (typeof projectRoot === 'string' && projectRoot !== '') options.cwd = projectRoot
+    if (workingDirectory !== undefined && typeof workingDirectory.ensure === 'function' && agent !== undefined) {
+      try {
+        const cwd = await workingDirectory.ensure(agent, signal)
+        if (typeof cwd === 'string' && cwd !== '') options.cwd = cwd
+      } catch {
+        // The catalog still lists scope-level skills without a workspace.
+      }
+    }
+    const listed = await skillsService.list(options)
+    return listed.map(skill => ({
+      name: skill.name,
+      description: skill.description,
+      source: skill.source,
+      invocation: { ...skill.invocation },
+    }))
+  }
+
   return {
-    canCreate() {
+    checkStart({ provider, needsAgentOptions }) {
       const tools = readService(ctx, 'tools')
       const subagents = readService(ctx, 'subagents')
-      return tools !== undefined
+      const toolBoundary = tools !== undefined
         && typeof tools.register === 'function'
         && typeof tools.guard === 'function'
         && typeof tools.restrict === 'function'
-        && subagents !== undefined
+      const subagentService = subagents !== undefined
         && typeof subagents.startActivation === 'function'
         && typeof subagents.getProvider === 'function'
-        && subagents.getProvider(SPAWN_PROVIDER)?.continuable === true
+      if (!toolBoundary || !subagentService) {
+        return { ok: false, code: 'CAPABILITY_UNAVAILABLE', message: 'Managed subagent delegation is unavailable because the host lacks the subagent service or the tool boundaries that enforce roles. Nothing was started; the native entry is unchanged.' }
+      }
+      const chosen = subagents.getProvider(provider)
+      if (chosen === undefined || chosen === null || chosen.continuable !== true) {
+        if (provider === FORK_PROVIDER) {
+          return { ok: false, code: 'FORK_UNAVAILABLE', message: 'inherit_context (Fork) is not available on this host because no continuable fork provider is registered. Nothing was started; the delegation was not changed into Spawn.' }
+        }
+        return { ok: false, code: 'CAPABILITY_UNAVAILABLE', message: 'Managed subagent delegation is unavailable because the host lacks a continuable spawn provider. Nothing was started; the native entry is unchanged.' }
+      }
+      if (provider === FORK_PROVIDER && chosen.inheritsParentContext !== true) {
+        return { ok: false, code: 'FORK_UNAVAILABLE', message: 'The registered fork provider does not inherit the parent context, so this request cannot be honored as a native Fork. Nothing was started; the delegation was not changed into Spawn.' }
+      }
+      if (needsAgentOptions === true && chosen.capabilities?.agentOptions !== true) {
+        return { ok: false, code: 'MODEL_OVERRIDE_UNAVAILABLE', message: `The ${provider} provider cannot apply per-delegation model or thinking overrides. Omit model/thinking or use a provider with agentOptions support. Nothing was started.` }
+      }
+      return { ok: true }
+    },
+
+    async projectRoot(caller, signal) {
+      const workingDirectory = readService(ctx, 'workingDirectory')
+      const agent = agentOf(caller)
+      if (workingDirectory !== undefined && typeof workingDirectory.ensure === 'function') {
+        try {
+          const cwd = await workingDirectory.ensure(agent, signal)
+          if (typeof cwd === 'string' && cwd !== '') return cwd
+        } catch (error) {
+          warn(ctx?.logger, 'subagent-lite: could not resolve the session working directory', error)
+        }
+      }
+      const header = agent?.session?.header
+      const cwd = header?.cwd
+      if (typeof cwd === 'string' && cwd !== '') return cwd
+      return process.cwd()
+    },
+
+    async resolveModel(request) {
+      const resolver = createModelResolver(ctx)
+      return resolver(request)
+    },
+
+    async roleFacts(caller, projectRoot, signal) {
+      const tools = readService(ctx, 'tools')
+      let knownTools = []
+      try {
+        knownTools = (tools?.getAll?.() ?? []).map(definition => definition.name)
+      } catch {
+        knownTools = []
+      }
+      let knownSkills = []
+      try {
+        knownSkills = await listSkills(caller, signal, projectRoot)
+      } catch (error) {
+        warn(ctx?.logger, 'subagent-lite: could not list host skills for role validation', error)
+      }
+      return { knownTools, knownSkills, projectRoot: projectRoot ?? null }
+    },
+
+    async resolveSkills(caller, signal, projectRoot) {
+      return listSkills(caller, signal, projectRoot)
+    },
+
+    async readSkill(name, caller, signal, projectRoot) {
+      const skillsService = readService(ctx, 'skills')
+      if (skillsService === undefined || typeof skillsService.get !== 'function') return undefined
+      const agent = agentOf(caller)
+      const workingDirectory = readService(ctx, 'workingDirectory')
+      const options = { signal }
+      if (agent !== undefined && agent !== null) options.scope = agent
+      if (typeof projectRoot === 'string' && projectRoot !== '') options.cwd = projectRoot
+      if (workingDirectory !== undefined && typeof workingDirectory.ensure === 'function' && agent !== undefined) {
+        try {
+          const cwd = await workingDirectory.ensure(agent, signal)
+          if (typeof cwd === 'string' && cwd !== '') options.cwd = cwd
+        } catch {
+          // Loading may still resolve a scope-level skill.
+        }
+      }
+      const skill = await skillsService.get(name, options)
+      if (skill === undefined) return undefined
+      return { name: skill.name, content: skill.content, source: skill.source, provider: skill.provider }
     },
 
     async startActivation(caller, request) {
@@ -91,20 +221,42 @@ function createHostPort(ctx) {
         throw new LiteError('CAPABILITY_UNAVAILABLE', 'The host subagent service is no longer available; nothing was started.')
       }
       const signal = request.signal ?? new AbortController().signal
-      const activation = await subagents.startActivation({
-        provider: request.provider,
-        label: request.label,
-        ...(request.name === undefined ? {} : { name: request.name }),
-        prompt: request.prompt,
-        parent: caller.agent,
-        signal,
-        delivery: request.delivery,
-      })
+      const enforcement = runtime.enforcement
+      const intent = enforcement === undefined
+        ? null
+        : enforcement.beginStart(caller.agent, {
+            parentId: caller.agent.id,
+            role: request.role,
+            projectId: request.projectId,
+            grant: request.grant,
+            preload: request.preload ?? [],
+            knownSkills: request.knownSkills ?? [],
+          })
+      let activation
+      try {
+        activation = await subagents.startActivation({
+          provider: request.provider,
+          label: request.label,
+          ...(request.name === undefined ? {} : { name: request.name }),
+          prompt: request.prompt,
+          parent: caller.agent,
+          signal,
+          delivery: request.delivery,
+          ...(request.agentOptions === undefined ? {} : { agentOptions: request.agentOptions }),
+        })
+      } catch (error) {
+        if (enforcement !== undefined && intent !== null) enforcement.abortStart(intent)
+        throw error
+      }
+      if (enforcement !== undefined && intent !== null) enforcement.finishStart(intent, activation.childId)
+      const result = enforcement === undefined
+        ? activation.result
+        : Promise.resolve(activation.result).then(value => enforcement.finalizeResult(activation.childId, value))
       return {
         childId: activation.childId,
         name: activation.name,
         messageId: activation.messageId ?? null,
-        result: activation.result,
+        result,
         dispose: activation.dispose,
       }
     },
@@ -229,11 +381,31 @@ export async function apply(ctx, config = {}) {
 
   const registered = []
   try {
+    const roleFs = readService(ctx, 'liteRoleFs')
+      ?? readService(ctx, 'roleFs')
+      ?? createRoleFileSystem()
+    const catalog = createRoleCatalog({ store: storage.port, rolesFs: roleFs, clock: { now: () => Date.now() } })
+    const runtime = {}
+    const hostPort = createHostPort(ctx, runtime)
+    const projectRootOf = (caller, signal) => hostPort.projectRoot(caller, signal)
+    let enforcement
+    const roleFacts = async (caller, projectRoot, signal) => {
+      const facts = await hostPort.roleFacts(caller, projectRoot, signal)
+      return facts
+    }
+    enforcement = createRoleEnforcement({
+      ctx,
+      catalog,
+      roleFacts,
+      projectRootOf,
+      logger,
+    })
+    runtime.enforcement = enforcement
     const service = createLiteService({
       clock: { now: () => Date.now() },
       store: storage.port,
-      host: createHostPort(ctx),
-      roles: createRoleCatalog(),
+      host: hostPort,
+      roles: catalog,
       log: (level, message, error) => {
         const target = logger !== undefined && logger !== null && typeof logger[level] === 'function' ? logger[level] : undefined
         if (target === undefined) {
@@ -250,8 +422,44 @@ export async function apply(ctx, config = {}) {
     registered.push(ctx.effect(() => tools.register(agentTool), 'subagent-lite:tool:Agent'))
     registered.push(ctx.effect(() => tools.register(controlTool), 'subagent-lite:tool:AgentControl'))
     registered.push(ctx.effect(() => tools.guard(managedGuard), 'subagent-lite:guard'))
+    registered.push(ctx.effect(() => tools.guard(enforcement.guard), 'subagent-lite:role-guard'))
+    registered.push(ctx.effect(() => ctx.on('tools/pre-execute', (exec, next) => enforcement.onPreExecute(exec, next), { global: true }), 'subagent-lite:role-pre-execute'))
+    registered.push(ctx.effect(() => {
+      const offCreated = ctx.on('agent/created', ({ agent }) => { enforcement.onCreated(agent) }, { global: true })
+      const offDisposed = ctx.on('agent/disposed', ({ agent }) => { enforcement.onDisposed(agent) }, { global: true })
+      return () => {
+        if (typeof offCreated === 'function') offCreated()
+        if (typeof offDisposed === 'function') offDisposed()
+        enforcement.disposeAll()
+      }
+    }, 'subagent-lite:role-sessions'))
     registered.push(installManagedMode(ctx, logger))
     registered.push(ctx.effect(() => () => storage.close(), 'subagent-lite:storage'))
+    serviceByContext.set(ctx, service)
+    const userApi = {
+      approveRoleTrust: async ({ roleName, fingerprint, projectRoot, approvedBy } = {}) => {
+        if (approvedBy !== 'user') {
+          const error = new Error('Only the host-side user action may approve role trust; the model cannot approve it.')
+          error.name = 'LiteError'
+          error.code = 'USER_ONLY'
+          throw error
+        }
+        const root = projectRoot ?? await hostPort.projectRoot()
+        return service.approveRoleTrust({ roleName, fingerprint, projectRoot: root, approvedBy: 'user' })
+      },
+      revokeRoleTrust: async ({ roleName, projectRoot } = {}) => {
+        const root = projectRoot ?? await hostPort.projectRoot()
+        return service.revokeRoleTrust({ roleName, projectRoot: root })
+      },
+      roles: async ({ projectRoot } = {}) => {
+        const root = projectRoot ?? await hostPort.projectRoot()
+        const facts = await hostPort.roleFacts(undefined, root)
+        return catalog.list({ projectRoot: root, knownTools: facts.knownTools, knownSkills: facts.knownSkills })
+      },
+    }
+    registered.push(ctx.effect(() => ctx.provide('subagentLite', userApi), 'subagent-lite:user-api'))
+    registered.push(ctx.effect(() => ctx.provide('subagentLiteService', service), 'subagent-lite:service'))
+    registered.push(ctx.effect(() => ctx.provide('subagentLiteEnforcement', enforcement), 'subagent-lite:enforcement'))
   } catch (error) {
     for (const dispose of registered.reverse()) {
       try {

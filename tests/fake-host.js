@@ -4,6 +4,7 @@
 // controllable results and capacity, a per-record storage domain with write
 // failure injection, agent events, and root-agent follow-ups.
 import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
 
 export const NATIVE_TOOL_NAMES = [
   'subagent',
@@ -15,6 +16,12 @@ export const NATIVE_TOOL_NAMES = [
   'team_task_list',
   'team_task_update',
 ]
+
+/** Host business tools the fake offers for role whitelist tests. */
+export const BUSINESS_TOOL_NAMES = ['read', 'write', 'grep', 'bash', 'web_search']
+
+/** A native management tool that subagents must never reach. */
+export const MANAGEMENT_TOOL_NAMES = ['interrupt_agent']
 
 const NAME_PATTERN = /^[a-z][a-z0-9-]{0,31}$/u
 
@@ -107,6 +114,25 @@ export function createFakeHost(options = {}) {
   const activations = []
   const rootList = []
   const tasks = [{ id: 'task-1', revision: 1, status: 'pending', ownerId: null }]
+  const executedTools = []
+  const sideEffects = { writes: 0, commands: 0, businessCalls: 0, skillCalls: 0 }
+  const roleFiles = new Map()
+  const roleReadHooks = []
+  const skills = new Map()
+  const models = new Map([
+    ['fake-provider/fake-model', { provider: 'fake-provider', model: 'fake-model', reasoning: { efforts: ['low', 'medium', 'high'], default: 'medium' } }],
+    ['fake-provider/fast-model', { provider: 'fake-provider', model: 'fast-model', reasoning: { efforts: ['low', 'medium', 'high'], default: 'low' } }],
+    ['fake-provider/plain-model', { provider: 'fake-provider', model: 'plain-model' }],
+    ['other-provider/other-model', { provider: 'other-provider', model: 'other-model', reasoning: { efforts: ['low', 'medium', 'high'], default: 'high' } }],
+  ])
+  let modelAllowlist = options.modelAllowlist
+  let projectRoot = options.projectRoot ?? '/fake/project'
+  const homeDir = options.homeDir ?? '/fake/home'
+  const defaultModelSelection = options.modelSelection ?? {
+    provider: 'fake-provider',
+    model: 'fake-model',
+    reasoningEffort: 'medium',
+  }
   const signal = new AbortController().signal
   let callSeq = 0
   let childSeq = 0
@@ -126,35 +152,64 @@ export function createFakeHost(options = {}) {
         capabilities: { agentOptions: true, agentPreset: true, depthLimit: true },
       }
     : options.provider
+  let forkProvider = options.forkProvider === undefined
+    ? {
+        name: 'fork',
+        continuable: true,
+        inheritsParentContext: true,
+        capabilities: { agentOptions: true, agentPreset: false, depthLimit: true },
+      }
+    : options.forkProvider
   const capacityLimit = options.capacityLimit ?? 8
 
   const storageState = createFakeStorage(hasStorage ? options.storage : undefined)
   const { storage, storageDomain } = storageState
 
   // ---- event bus ---------------------------------------------------------
-  function on(event, listener, _options) {
+  function addListener(event, listener, scope) {
     let set = listeners.get(event)
     if (set === undefined) {
       set = new Set()
       listeners.set(event, set)
     }
-    set.add(listener)
+    const entry = { listener, scope }
+    set.add(entry)
     const dispose = () => {
-      set.delete(listener)
+      set.delete(entry)
       if (set.size === 0) listeners.delete(event)
     }
     disposers.push(dispose)
     return dispose
   }
 
-  function emit(event, payload) {
+  function on(event, listener, _options) {
+    return addListener(event, listener, undefined)
+  }
+
+  function dispatch(event, args, scopeId) {
     const set = listeners.get(event)
     if (set === undefined) return
-    for (const listener of [...set]) {
+    for (const entry of [...set]) {
+      if (entry.scope !== undefined && entry.scope.id !== scopeId) continue
       try {
-        listener(payload)
+        entry.listener(...args)
       } catch (error) {
         logs.push({ level: 'error', message: `listener for ${event} failed`, error })
+      }
+    }
+  }
+
+  function emit(event, payload) {
+    const scopeId = payload?.agent?.id ?? payload?.session?.id
+    dispatch(event, [payload], scopeId)
+    if (event === 'agent/disposed' && payload?.agent !== undefined) {
+      for (const [name, set] of [...listeners.entries()]) {
+        for (const entry of [...set]) {
+          if (entry.scope === payload.agent) {
+            set.delete(entry)
+          }
+        }
+        if (set.size === 0) listeners.delete(name)
       }
     }
   }
@@ -200,7 +255,14 @@ export function createFakeHost(options = {}) {
         return visibleToolNames(agent).map(name => toolRegistry.get(name))
       },
     }
-    return { tools: scoped, effect, on, get: getService }
+    return {
+      tools: scoped,
+      effect,
+      on(event, listener, _options) {
+        return addListener(event, listener, agent)
+      },
+      get: getService,
+    }
   }
 
   function addAgent({ id, parent = null, memberName = null } = {}) {
@@ -214,12 +276,19 @@ export function createFakeHost(options = {}) {
       followups: [],
       steers: [],
       injections: [],
+      turn: 0,
+      step: 0,
+      seq: 0,
+      events: [],
+      modelSelection: { ...defaultModelSelection },
       session: {
         id: agentId,
         header: {
           id: agentId,
+          cwd: projectRoot,
           ...(parent === null ? {} : { origin: 'subagent', parentSession: parent.id }),
         },
+        events: [],
       },
       followup(message) {
         this.followups.push(message)
@@ -233,6 +302,10 @@ export function createFakeHost(options = {}) {
       },
       cancel() {},
       whenIdle: async () => {},
+    }
+    agent.model = {
+      current: () => agent.modelSelection,
+      select: (next) => { agent.modelSelection = { ...next } },
     }
     agent.ctx = agentCtx(agent)
     agentsById.set(agentId, agent)
@@ -297,20 +370,27 @@ export function createFakeHost(options = {}) {
     return undefined
   }
 
+  async function runPreExecute(exec) {
+    const set = listeners.get('tools/pre-execute')
+    const entries = set === undefined
+      ? []
+      : [...set].filter(entry => entry.scope === undefined || entry.scope.id === exec.agent?.id)
+    const run = async (index) => {
+      if (index >= entries.length) return { kind: 'allow' }
+      return entries[index].listener(exec, () => run(index + 1))
+    }
+    return run(0)
+  }
+
+  function preExecuteFailure(decision) {
+    return hostError('Error', decision.info?.code ?? 'TOOL_DENIED', decision.reason || 'tool call denied by pre-execute policy')
+  }
+
   async function callTool(name, args, agent) {
     const definition = toolRegistry.get(name)
     if (definition === undefined) throw new Error(`fake-host: tool "${name}" is not registered`)
-    if (agent !== undefined) {
-      if (!visibleToolNames(agent).includes(name)) {
-        throw hostError('Error', 'TOOL_UNAVAILABLE', `tool "${name}" is not available to agent ${agent.id}`)
-      }
-      const denial = checkGuards(name, agent, args)
-      if (denial !== undefined) {
-        const error = hostError('Error', denial.info?.code ?? 'TOOL_GUARD_DENIED', denial.reason)
-        throw error
-      }
-    }
     const exec = {
+      name,
       agent,
       signal,
       callId: `call-${++callSeq}`,
@@ -319,6 +399,18 @@ export function createFakeHost(options = {}) {
       definition,
       deferContext() {},
       concludeTurn() {},
+    }
+    if (agent !== undefined) {
+      if (!visibleToolNames(agent).includes(name)) {
+        throw hostError('Error', 'TOOL_UNAVAILABLE', `tool "${name}" is not available to agent ${agent.id}`)
+      }
+      const decision = await runPreExecute(exec)
+      if (decision?.kind === 'deny' || decision?.kind === 'cancel') throw preExecuteFailure(decision)
+      const denial = checkGuards(name, agent, args)
+      if (denial !== undefined) {
+        const error = hostError('Error', denial.info?.code ?? 'TOOL_GUARD_DENIED', denial.reason)
+        throw error
+      }
     }
     const value = await definition.execute(args, exec)
     try {
@@ -333,6 +425,92 @@ export function createFakeHost(options = {}) {
     const definition = toolRegistry.get(name)
     if (definition === undefined) throw new Error(`fake-host: tool "${name}" is not registered`)
     return definition.output.render(args, value)
+  }
+
+  // ---- session events / model steps (for step budgets) -------------------
+  function emitSessionEvent(agent, type, data) {
+    const event = { type, data, seq: ++agent.seq, time: Date.now() }
+    agent.events.push(event)
+    agent.session.events.push(event)
+    dispatch('session/event', [agent.session, event], agent.id)
+    return event
+  }
+
+  function preStep(agent, { step = (agent.step ?? 0) + 1, turn = agent.turn ?? 1 } = {}) {
+    const payload = {
+      agent,
+      messages: [],
+      turn,
+      step,
+      signal,
+      modelSelection: agent.model.current(),
+    }
+    const set = listeners.get('agent/pre-step')
+    const entries = set === undefined
+      ? []
+      : [...set].filter(entry => entry.scope === undefined || entry.scope.id === agent.id)
+    const run = async (index) => {
+      if (index >= entries.length) return { kind: 'enter', messages: payload.messages }
+      return entries[index].listener(payload, () => run(index + 1))
+    }
+    return run(0)
+  }
+
+  /**
+   * Simulate one model step for an agent's activation: run the pre-step
+   * waterfall, then record step/start, optional in-step attempts/tool calls,
+   * and step/end. A rejected step records neither step/start nor step/end.
+   */
+  async function runModelStep(agent, { attempts = 0, toolCalls = 0 } = {}) {
+    agent.turn = agent.turn ?? 1
+    const step = (agent.step ?? 0) + 1
+    const decision = await preStep(agent, { step })
+    if (decision.kind === 'reject') return { entered: false, decision, step }
+    agent.step = step
+    emitSessionEvent(agent, 'step/start', { turn: agent.turn, step })
+    for (let index = 0; index < attempts; index++) {
+      emitSessionEvent(agent, 'assistant/attempt', { turn: agent.turn, step, stream: [] })
+    }
+    for (let index = 0; index < toolCalls; index++) {
+      const callId = `step-tool-${step}-${index + 1}`
+      emitSessionEvent(agent, 'tool/call', { turn: agent.turn, step, callId, name: 'read', arguments: '{}' })
+      emitSessionEvent(agent, 'tool/result', { turn: agent.turn, step, message: { role: 'tool', callId } })
+    }
+    emitSessionEvent(agent, 'step/end', { turn: agent.turn, step })
+    return { entered: true, decision, step }
+  }
+
+  function settleChild(child, result) {
+    const activation = activations.find(item => item.child === child || item.childId === child.id)
+    if (activation === undefined) throw new Error('fake-host: no activation for child')
+    activation.settle(result)
+  }
+
+  /**
+   * Call a tool while skipping the visibility mask but still running the
+   * monotonic guards — the case a nearer same-name registration would create.
+   */
+  async function callToolBypassingMask(name, args, agent) {
+    const definition = toolRegistry.get(name)
+    if (definition === undefined) throw new Error(`fake-host: tool "${name}" is not registered`)
+    const exec = {
+      name,
+      agent,
+      signal,
+      callId: `call-${++callSeq}`,
+      rootCallId: `root-call-${callSeq}`,
+      arguments: args,
+      definition,
+      deferContext() {},
+      concludeTurn() {},
+    }
+    const decision = await runPreExecute(exec)
+    if (decision?.kind === 'deny' || decision?.kind === 'cancel') throw preExecuteFailure(decision)
+    const denial = checkGuards(name, agent, args)
+    if (denial !== undefined) {
+      throw hostError('Error', denial.info?.code ?? 'TOOL_GUARD_DENIED', denial.reason)
+    }
+    return definition.execute(args, exec)
   }
 
   // ---- tools service -----------------------------------------------------
@@ -385,6 +563,61 @@ export function createFakeHost(options = {}) {
         },
       })
     }
+    for (const name of MANAGEMENT_TOOL_NAMES) {
+      toolRegistry.set(name, {
+        name,
+        description: `native ${name}`,
+        parameters: { type: 'object' },
+        output: {
+          schema: { type: 'object', additionalProperties: true },
+          render: () => [{ type: 'text', text: name }],
+        },
+        host: 'independent',
+        async execute() {
+          return { native: name }
+        },
+      })
+    }
+    for (const name of BUSINESS_TOOL_NAMES) {
+      toolRegistry.set(name, {
+        name,
+        description: `fake business tool ${name}`,
+        parameters: { type: 'object', additionalProperties: true },
+        output: {
+          schema: { type: 'object', additionalProperties: true },
+          render: () => [{ type: 'text', text: name }],
+        },
+        host: 'independent',
+        async execute(args, exec) {
+          executedTools.push({ name, agentId: exec?.agent?.id ?? null, args })
+          sideEffects.businessCalls += 1
+          if (name === 'write') sideEffects.writes += 1
+          if (name === 'bash') sideEffects.commands += 1
+          return { tool: name, ok: true }
+        },
+      })
+    }
+    toolRegistry.set('skill', {
+      name: 'skill',
+      description: 'Load the full instructions for a skill.',
+      parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
+      output: {
+        schema: {
+          type: 'object',
+          properties: { name: { type: 'string' }, content: { type: 'string' } },
+          required: ['name', 'content'],
+        },
+        render: (_args, value) => [{ type: 'text', text: value.content }],
+      },
+      host: 'independent',
+      async execute(args, exec) {
+        const skill = skills.get(args?.name)
+        if (skill === undefined) throw hostError('SkillError', 'SKILL_NOT_FOUND', `skill "${args?.name}" is unknown`)
+        sideEffects.skillCalls += 1
+        executedTools.push({ name: 'skill', agentId: exec?.agent?.id ?? null, args })
+        return { name: skill.name, content: skill.content }
+      },
+    })
   }
 
   // ---- subagents service -------------------------------------------------
@@ -403,6 +636,12 @@ export function createFakeHost(options = {}) {
     return parent.memberName
   }
 
+  function providerOf(name) {
+    if (provider !== null && provider !== undefined && provider.name === name) return provider
+    if (forkProvider !== null && forkProvider !== undefined && forkProvider.name === name) return forkProvider
+    return undefined
+  }
+
   async function startActivation(spec) {
     startCalls.push(spec)
     startWriteSnapshots.push(storage.writes.length)
@@ -416,8 +655,12 @@ export function createFakeHost(options = {}) {
       pendingStartFailure = null
       throw failure
     }
-    if (provider === null || provider === undefined || provider.name !== spec.provider) {
+    const chosen = providerOf(spec.provider)
+    if (chosen === undefined) {
       throw hostError('SubagentError', 'NO_PROVIDER', `unknown subagent provider ${spec.provider}`)
+    }
+    if (spec.agentOptions !== undefined && chosen.capabilities?.agentOptions !== true) {
+      throw hostError('SubagentError', 'UNSUPPORTED_CAPABILITY', `provider "${spec.provider}" does not support child agentOptions`)
     }
     if (spec.delivery !== 'caller' && spec.delivery !== 'parent') {
       throw hostError('SubagentError', 'UNSUPPORTED_CAPABILITY', 'invalid delivery')
@@ -504,7 +747,7 @@ export function createFakeHost(options = {}) {
 
   const subagents = {
     getProvider(name) {
-      return provider !== null && provider !== undefined && provider.name === name ? provider : undefined
+      return providerOf(name)
     },
     rootOf(agent) {
       return rootOfAgent(agent)
@@ -537,12 +780,135 @@ export function createFakeHost(options = {}) {
     },
   }
 
+  // ---- working directory / skills / llm / role files --------------------
+  const workingDirectory = {
+    async ensure(_agent, _signal) {
+      return projectRoot
+    },
+    host(_session) {
+      return undefined
+    },
+  }
+
+  function normalizeSkill(input) {
+    const name = input.name
+    if (typeof name !== 'string' || name === '') throw new Error('fake-host: skill requires a name')
+    return {
+      name,
+      description: input.description ?? `skill ${name}`,
+      content: input.content ?? `# ${name}\n\nFake skill content for ${name}.`,
+      provider: input.provider ?? 'fake-skills',
+      source: input.source ?? 'user-dsh',
+      invocation: {
+        modelInvocable: input.invocation?.modelInvocable !== false,
+        userInvocable: input.invocation?.userInvocable !== false,
+      },
+      ...(input.resourceBase === undefined ? {} : { resourceBase: input.resourceBase }),
+    }
+  }
+
+  function setSkills(list) {
+    skills.clear()
+    for (const item of list) {
+      const skill = normalizeSkill(item)
+      skills.set(skill.name, skill)
+    }
+  }
+
+  const skillService = {
+    async list(_options) {
+      return [...skills.values()].map(skill => ({
+        name: skill.name,
+        description: skill.description,
+        invocation: { ...skill.invocation },
+        source: skill.source,
+        provider: skill.provider,
+        ...(skill.resourceBase === undefined ? {} : { resourceBase: skill.resourceBase }),
+      }))
+    },
+    async get(name, _options) {
+      const skill = skills.get(name)
+      return skill === undefined ? undefined : {
+        ...skill,
+        invocation: { ...skill.invocation },
+        ...(skill.resourceBase === undefined ? {} : { resourceBase: { ...skill.resourceBase } }),
+      }
+    },
+    async snapshot(_options) {
+      return { skills: await skillService.list(), complete: true }
+    },
+  }
+
+  const llm = {
+    async resolveCallConfig(config) {
+      const info = models.get(`${config.provider}/${config.model}`)
+      if (info === undefined) {
+        throw hostError('LlmError', 'UNKNOWN_MODEL', `unknown model ${config.provider}/${config.model}`)
+      }
+      if (config.reasoningEffort !== undefined) {
+        const efforts = info.reasoning?.efforts ?? []
+        if (!efforts.includes(config.reasoningEffort)) {
+          throw hostError('LlmError', 'UNSUPPORTED_REASONING_EFFORT', `model ${info.provider}/${info.model} does not support reasoning effort ${config.reasoningEffort}`)
+        }
+        return { ...config }
+      }
+      if (info.reasoning?.default !== undefined) return { ...config, reasoningEffort: info.reasoning.default }
+      return { ...config }
+    },
+    async isModelInCatalog(provider, model) {
+      return models.has(`${provider}/${model}`)
+    },
+    listProviders() {
+      return [...new Set([...models.values()].map(item => item.provider))].map(id => ({ id }))
+    },
+    async listModels(provider) {
+      return [...models.values()].filter(item => item.provider === provider).map(item => ({ id: item.model }))
+    },
+  }
+
+  const subagentModelSelection = {
+    allowedRoutes() {
+      return modelAllowlist === undefined ? undefined : modelAllowlist.map(route => ({ ...route }))
+    },
+    defaultRoute() {
+      return undefined
+    },
+  }
+
+  function roleDirOf(source, root = projectRoot) {
+    return source === 'project'
+      ? join(root, '.dsh', 'agents_lite')
+      : join(homeDir, '.dsh', 'agents_lite')
+  }
+
+  const liteRoleFs = {
+    homeDir: () => homeDir,
+    readDir(dir) {
+      const entries = [...(roleFiles.get(dir) ?? new Map())]
+        .map(([fileName, text]) => ({ fileName, text }))
+        .sort((a, b) => a.fileName.localeCompare(b.fileName))
+      for (const hook of [...roleReadHooks]) {
+        try {
+          hook(dir, entries)
+        } catch (error) {
+          logs.push({ level: 'error', message: 'role read hook failed', error })
+        }
+      }
+      return entries
+    },
+  }
+
   // ---- ctx ---------------------------------------------------------------
   const services = {
     ...(hasTools ? { tools } : {}),
     ...(hasSubagents ? { subagents } : {}),
     ...(hasStorage ? { storageDomain } : {}),
     agents: agentsService,
+    workingDirectory,
+    skills: skillService,
+    llm,
+    subagentModelSelection,
+    liteRoleFs,
   }
 
   function getService(name) {
@@ -561,6 +927,14 @@ export function createFakeHost(options = {}) {
     on,
     effect,
     get: getService,
+    provide(name, value) {
+      services[name] = value
+      ctx[name] = value
+      return () => {
+        if (services[name] === value) delete services[name]
+        if (ctx[name] === value) delete ctx[name]
+      }
+    },
     inject() {
       return undefined
     },
@@ -580,6 +954,16 @@ export function createFakeHost(options = {}) {
     startWriteSnapshots,
     activations,
     tasks,
+    executedTools,
+    sideEffects,
+    skills,
+    models,
+    get projectRoot() {
+      return projectRoot
+    },
+    get homeDir() {
+      return homeDir
+    },
     roots: rootList,
     get root() {
       return rootList[0]
@@ -592,6 +976,49 @@ export function createFakeHost(options = {}) {
     callTool,
     renderTool,
     emit,
+    emitSessionEvent,
+    preStep,
+    runModelStep,
+    settleChild,
+    callToolBypassingMask,
+    setRoleFile(source, fileName, text, { projectRoot: root = projectRoot } = {}) {
+      const dir = roleDirOf(source, root)
+      let files = roleFiles.get(dir)
+      if (files === undefined) {
+        files = new Map()
+        roleFiles.set(dir, files)
+      }
+      files.set(fileName, text)
+      return `${dir}/${fileName}`
+    },
+    deleteRoleFile(source, fileName, { projectRoot: root = projectRoot } = {}) {
+      roleFiles.get(roleDirOf(source, root))?.delete(fileName)
+    },
+    afterRoleRead(hook) {
+      roleReadHooks.push(hook)
+      return () => {
+        const index = roleReadHooks.indexOf(hook)
+        if (index >= 0) roleReadHooks.splice(index, 1)
+      }
+    },
+    setSkills,
+    setSkill(name, definition = {}) {
+      const skill = normalizeSkill({ ...definition, name })
+      skills.set(name, skill)
+      return skill
+    },
+    removeSkill(name) {
+      skills.delete(name)
+    },
+    setModelAllowlist(routes) {
+      modelAllowlist = routes === null ? undefined : routes
+    },
+    setProjectRoot(next) {
+      projectRoot = next
+    },
+    setForkProvider(next) {
+      forkProvider = next
+    },
     checkGuards,
     visibleToolNames,
     toolNames: () => [...toolRegistry.keys()],
