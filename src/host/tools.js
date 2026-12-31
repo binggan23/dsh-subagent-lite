@@ -40,7 +40,7 @@ const AGENT_PARAMETERS = {
     },
     run_in_background: {
       type: 'boolean',
-      description: 'Defaults to true: return after the host accepts the initial prompt and deliver the final result to the Lead once. Foreground waits are not available in this build.',
+      description: 'Defaults to true: return after the host accepts the initial prompt and deliver the final result to the Lead once. Set false for a foreground delegation that starts immediately: the call waits for the final result (or a handoff question) and returns it as the one terminal delivery. If it cannot start immediately, it returns a structured capacity/dependency error instead of hanging or silently converting to background.',
     },
     model: {
       type: 'string',
@@ -68,6 +68,12 @@ const AGENT_OUTPUT_SCHEMA = {
     execution_id: { type: 'string' },
     next_actor: { type: 'string' },
     wait_reason: { type: 'string' },
+    outcome: { type: 'string' },
+    result_version: { type: 'integer' },
+    stop_reason: { type: 'string' },
+    summary: { type: 'string' },
+    diagnostic: { type: 'string' },
+    question: { type: 'string' },
     error_code: { type: 'string' },
     error: { type: 'string' },
     message: { type: 'string' },
@@ -84,7 +90,7 @@ const CONTROL_PARAMETERS = {
     action: {
       type: 'string',
       enum: AGENT_CONTROL_ACTIONS,
-      description: 'Query or manage delegations in this agent tree. This build implements "roles", "status", and "result"; other actions fail clearly without changing anything. roles returns bounded names, descriptions, sources, availability, and trust states without role instructions.',
+      description: 'Query or manage delegations in this agent tree. Lead-only except "handoff", which only the calling subagent may use for its own current work. roles returns bounded names, descriptions, sources, availability, and trust states without role instructions. cancel only revokes a request that was never dispatched; a start race reports the real state and never becomes a stop. stop targets one execution_id and a successful request is not end evidence. resume continues the same delegation and child session in a new execution after a handoff reply or cold resume, revalidating role, trust, authorization and model. accept matches the latest successful result_version; close ends a temporary failure/refusal/output-limit/step-budget result that has no successful result without rewriting it as success.',
     },
     delegation_id: {
       type: 'string',
@@ -100,7 +106,11 @@ const CONTROL_PARAMETERS = {
     },
     question: {
       type: 'string',
-      description: 'Pending question for a handoff to the Lead.',
+      description: 'handoff: the pending question the Lead must decide. Also accepted as the resume reply text when message is omitted.',
+    },
+    message: {
+      type: 'string',
+      description: 'resume: the Lead decision replying to a handoff question, or the new instruction for a cold resume of the same child session.',
     },
   },
 }
@@ -132,6 +142,18 @@ const CONTROL_OUTPUT_SCHEMA = {
     member_name: { type: 'string' },
     child_session_id: { type: 'string' },
     execution_id: { type: 'string' },
+    background: { type: 'boolean' },
+    wait_reason: { type: 'string' },
+    cancellation: { type: 'string' },
+    accepted_version: { type: 'integer' },
+    closed_version: { type: 'integer' },
+    accepted: { type: 'boolean' },
+    accepted_at: { type: 'number' },
+    closed: { type: 'boolean' },
+    closed_at: { type: 'number' },
+    question: { type: 'string' },
+    cancelled: { type: 'boolean' },
+    task_returns: { type: 'array', items: { type: 'object' } },
   },
 }
 
@@ -150,6 +172,10 @@ function renderAgentReceipt(_args, value) {
   if (value.child_session_id !== undefined) lines.push(`Child session: ${value.child_session_id}.`)
   if (value.execution_id !== undefined) lines.push(`Execution: ${value.execution_id}.`)
   if (value.error_code !== undefined) lines.push(`Error: ${value.error_code}${value.error !== undefined ? ` - ${value.error}` : ''}.`)
+  if (value.result_version !== undefined) lines.push(`Result: ${value.outcome ?? 'unknown'} (version ${value.result_version}${value.stop_reason !== undefined ? `, ${value.stop_reason}` : ''}).`)
+  if (value.question !== undefined) lines.push(`Question for the Lead:\n${value.question}`)
+  if (value.summary !== undefined) lines.push(`Summary:\n${value.summary}`)
+  if (value.diagnostic !== undefined) lines.push(`Diagnostic:\n${value.diagnostic}`)
   lines.push(value.message)
   return [{ type: 'text', text: boundText(lines.join('\n'), LIMITS.RENDER_MAX) }]
 }
@@ -190,6 +216,23 @@ function renderControlReceipt(_args, value) {
     if (value.execution_id !== undefined) lines.push(`Execution: ${value.execution_id}.`)
     if (value.summary !== undefined) lines.push(`Summary:\n${value.summary}`)
     if (value.diagnostic !== undefined) lines.push(`Diagnostic:\n${value.diagnostic}`)
+    if (value.accepted === true) lines.push(`Accepted: result version ${value.accepted_version ?? 'unknown'}${value.accepted_at !== undefined ? ` at ${value.accepted_at}` : ''}.`)
+    if (value.closed === true) lines.push(`Closed: result version ${value.closed_version ?? 'unknown'}${value.closed_at !== undefined ? ` at ${value.closed_at}` : ''}.`)
+  } else if (value.action === 'handoff') {
+    lines.push(`Handoff: ${value.state}; delegation ${value.delegation_id}, status ${value.status}, execution ${value.execution_id ?? 'unknown'}.`)
+    if (value.question !== undefined) lines.push(`Question for the Lead:\n${value.question}`)
+  } else if (value.action === 'resume') {
+    lines.push(`Resume: ${value.state}; delegation ${value.delegation_id}, status ${value.status}, execution ${value.execution_id ?? 'unknown'}.`)
+    if (value.child_session_id !== undefined) lines.push(`Child session: ${value.child_session_id}.`)
+  } else if (value.action === 'cancel') {
+    lines.push(`Cancel: ${value.state}${value.cancellation !== undefined ? ` (${value.cancellation})` : ''}; delegation ${value.delegation_id} is ${value.status}.`)
+  } else if (value.action === 'stop') {
+    lines.push(`Stop: ${value.state}; delegation ${value.delegation_id} is ${value.status} for execution ${value.execution_id ?? 'unknown'}.`)
+  } else if (value.action === 'accept') {
+    lines.push(`Accept: ${value.state}; delegation ${value.delegation_id} is ${value.status}, result version ${value.accepted_version ?? value.result_version ?? 'unknown'}.`)
+  } else if (value.action === 'close') {
+    lines.push(`Close: ${value.state}; delegation ${value.delegation_id} is ${value.status}, result version ${value.closed_version ?? value.result_version ?? 'unknown'}${value.stop_reason !== undefined ? `, failure ${value.stop_reason}` : ''}.`)
+    if (value.diagnostic !== undefined) lines.push(`Failure diagnostic:\n${value.diagnostic}`)
   }
   lines.push(value.message)
   return [{ type: 'text', text: boundText(lines.join('\n'), LIMITS.RENDER_MAX) }]
@@ -243,7 +286,7 @@ export function createToolDefinitions({ service, resolveCaller }) {
       // Validate before the action-specific core checks so every malformed
       // call fails with one actionable error and no side effects.
       const input = validateControlArgs(args)
-      return service.control(input, caller)
+      return service.control(input, caller, exec)
     },
   }
 

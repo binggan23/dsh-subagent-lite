@@ -118,21 +118,26 @@ test('result distinguishes unfinished, unavailable, unknown and final outcomes',
   assert.match(final.summary, /All reviewed\./)
 })
 
-test('unsupported AgentControl actions fail clearly and change nothing', async () => {
+test('AgentControl management actions validate their required fields and change nothing on misuse', async () => {
   const host = await loadedHost()
   const root = host.root
   const receipt = await host.callTool('Agent', { ...AGENT_ARGS, name: 'worker-a' }, root)
 
-  for (const action of ['cancel', 'stop', 'resume', 'handoff', 'accept', 'close']) {
-    const before = host.facts()
-    await expectLiteError(
-      host.callTool('AgentControl', { action, delegation_id: receipt.delegation_id, execution_id: receipt.execution_id }, root),
-      'ACTION_NOT_SUPPORTED',
-      new RegExp(action),
-    )
-    assert.deepEqual(host.facts(), before, `${action} has no side effects`)
-    assert.equal(host.storage.records('delegations').length, 1)
-  }
+  const before = host.facts()
+  await expectLiteError(host.callTool('AgentControl', { action: 'stop', delegation_id: receipt.delegation_id }, root), 'INVALID_ARGUMENT', /execution_id/)
+  await expectLiteError(host.callTool('AgentControl', { action: 'accept', delegation_id: receipt.delegation_id }, root), 'INVALID_ARGUMENT', /result_version/)
+  await expectLiteError(host.callTool('AgentControl', { action: 'close', delegation_id: receipt.delegation_id }, root), 'NOT_CLOSABLE', /running|successful|closable/i)
+  await expectLiteError(host.callTool('AgentControl', { action: 'handoff', delegation_id: receipt.delegation_id, question: 'x' }, root), 'SUBAGENT_ONLY', /subagent/i)
+  await expectLiteError(host.callTool('AgentControl', { action: 'stop', delegation_id: receipt.delegation_id, execution_id: 'r-9-9' }, root), 'STALE_EXECUTION', /execution/i)
+  assert.deepEqual(host.facts(), before, 'misused management actions have no side effects')
+  assert.equal(host.storage.records('delegations').length, 1)
+  assert.equal(host.interruptCalls.length, 0)
+
+  const cancel = await host.callTool('AgentControl', { action: 'cancel', delegation_id: receipt.delegation_id }, root)
+  assert.equal(cancel.state, 'not-cancelled')
+  assert.equal(cancel.status, 'running')
+  assert.equal(host.interruptCalls.length, 0, 'cancel never becomes a stop')
+  assert.deepEqual(host.facts(), before, 'a cancel race changes nothing')
 
   await expectLiteError(host.callTool('AgentControl', { action: 'explode' }, root), 'INVALID_ACTION', /explode/)
   await expectLiteError(host.callTool('AgentControl', {}, root), 'INVALID_ARGUMENT', /action/i)

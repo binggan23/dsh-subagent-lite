@@ -45,6 +45,8 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
   const sessions = new Map()
   /** @type {Map<string, object[]>} parent agent id -> pending start intents */
   const pending = new Map()
+  /** @type {Map<string, object>} resumed child id -> expected continuation intent */
+  const pendingContinuations = new Map()
 
   function deny(code, reason) {
     return { reason, info: { name: 'LiteError', code } }
@@ -332,6 +334,11 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
   }
 
   function consumeIntent(agent) {
+    const expected = pendingContinuations.get(agent.id)
+    if (expected !== undefined) {
+      pendingContinuations.delete(agent.id)
+      return expected
+    }
     const parentId = agent.session?.header?.parentSession
     if (parentId === undefined) return undefined
     const queue = pending.get(parentId)
@@ -344,6 +351,12 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
 
   function onCreated(agent) {
     if (agent === undefined || agent === null) return
+    const expected = pendingContinuations.get(agent.id)
+    if (expected !== undefined) {
+      pendingContinuations.delete(agent.id)
+      prepareContinuation(agent, expected)
+      return
+    }
     const intent = consumeIntent(agent)
     if (intent !== undefined) attach(agent, intent)
   }
@@ -365,6 +378,27 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
     intent.consumed = true
     intent.parentId = intent.parentId ?? agent.session?.header?.parentSession ?? ''
     return attach(agent, intent)
+  }
+
+  /** Register a continuation intent for a specific child session before resume. */
+  function expectContinuation(childId, intent) {
+    intent.expectChildId = childId
+    pendingContinuations.set(childId, intent)
+    return intent
+  }
+
+  function cancelContinuation(childId) {
+    pendingContinuations.delete(childId)
+  }
+
+  /** Attach a continuation that agent/created did not consume (live agent path). */
+  function finishContinuation(intent, childId) {
+    if (intent === undefined || intent === null) return
+    if (!intent.consumed && pendingContinuations.get(childId) === intent) {
+      pendingContinuations.delete(childId)
+      const agent = readService(ctx, 'agents')?.get?.(childId)
+      if (agent !== undefined && agent !== null) prepareContinuation(agent, intent)
+    }
   }
 
   function beginStart(parentAgent, intent) {
@@ -415,12 +449,16 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
     for (const session of [...sessions.values()]) disposeAgentSession(session)
     sessions.clear()
     pending.clear()
+    pendingContinuations.clear()
   }
 
   return {
     beginStart,
     finishStart,
     abortStart,
+    expectContinuation,
+    finishContinuation,
+    cancelContinuation,
     onCreated,
     onDisposed,
     prepareContinuation,

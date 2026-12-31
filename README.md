@@ -4,17 +4,17 @@ A managed delegation layer for DeepSeek Harness (DSH) subagents. It adds two mod
 
 ## Status
 
-This package is under active implementation. The current build (T01 + T02) provides:
+This package is under active implementation. The current build (T01 + T02 + T03) provides:
 
-- one managed creation entry, `Agent`, for background delegations with built-in `general-purpose` and Markdown-defined project/user roles;
+- one managed creation entry, `Agent`, for background delegations and immediate foreground waits, with built-in `general-purpose` and Markdown-defined project/user roles;
 - project/user role discovery under `.dsh/agents_lite/`, per-role diagnostics, built-in protection, whole-definition project precedence, and user-approved project role trust;
 - runtime role enforcement: business-tool whitelists, skill allowlists, preload skills, single-run model/thinking overrides, and per-execution `max_steps`, attached on `agent/created` and re-checked at every restricted tool call;
 - Spawn and native Fork creation (`inherit_context: true`) with the same role enforcement, and explicit rejection when a real Fork cannot be provided;
-- `AgentControl` actions `roles`, `status`, and `result` with bounded output (roles include source, availability, trust state, and the authorization fingerprint for user approval);
+- `AgentControl` actions `roles`, `status`, `result`, `cancel`, `stop`, `resume`, `handoff`, `accept`, and `close`, with bounded output, caller scope, and explicit version/execution matching;
 - persistent delegation records written before any host creation, and exactly one sanitized Lead notification per settled background result;
 - managed-mode hiding of the native `subagent` / `subagent_fork` tools while native `send_message`, `list_agents`, `wait_agent`, `team_task_list`, and the T03 handoff path stay available; management authority (`Agent`, `interrupt_agent`, `team_task_create`, `team_task_update`) is hidden from role-managed subagents.
 
-Not in this build yet: foreground waits, `handoff`, `resume`, `cancel`, `stop`, `accept`, `close` (T03), dependency/capacity queues and queued Fork history boundaries (T04), Teams claiming and return (T05), restart reconciliation and capability notices (T06), Watchdog and retention (T07), the sidebar panel and settings page (T08), compatibility gating and uninstall behavior (T09). Those AgentControl actions fail with a clear "not available in this build" error and change nothing.
+Not in this build yet: dependency/capacity queues and queued Fork history boundaries (T04), Teams claiming and return (T05), restart reconciliation and capability notices (T06), Watchdog and retention (T07), the sidebar panel and settings page (T08), compatibility gating and uninstall behavior (T09).
 
 ## Install
 
@@ -30,19 +30,24 @@ Creates one new delegation in the caller's agent tree. Required: `role`, `lifeti
 
 The call validates the role, trust, model authorization, capabilities and arguments before persisting anything, persists the delegation, re-checks the latest role at the actual start boundary, and then asks the host to create the child. It returns a stable tree-local delegation id (`d-1`, `d-2`, ...), the accepted state, and — only once the host actually created them — the member name, child session id, and Lite execution id. Validation failures, unknown roles, untrusted/invalid roles, unauthorized models, and illegal member names return an actionable error and create nothing, queue nothing, and change no ownership. An explicitly chosen role is never replaced with `general-purpose`.
 
-Defaults in this build: background Spawn. Foreground (`run_in_background: false`) is still rejected with an explicit "not available in this build" error; it is never silently converted to background.
+Defaults in this build: background Spawn. With `run_in_background: false` the call waits synchronously when the delegation can start immediately and returns the final result or a handoff question as the **one** terminal delivery (no duplicate background notice). If it cannot start immediately, the call returns a structured `CAPACITY_UNAVAILABLE` or `DEPENDENCY_UNAVAILABLE` error with no record and no child; it never hangs and is never silently converted to background. Foreground delegation with a `task_id` is rejected until T04/T05 evaluate dependencies.
 
 - `inherit_context: true` starts a real native Fork (provider `fork`) with the same role enforcement. If the host has no genuine Fork provider (continuable, inheriting the parent context) or the provider cannot apply the requested role model override, the combination is rejected explicitly and never changed into Spawn.
 - `model` and `thinking` are single-run overrides. `model` is `provider/model` or a plain model id resolved against the current provider (the role provider when the role names one, otherwise the inherited provider). An explicit model without `thinking` uses that model's default effort and never inherits the parent effort. The override is validated against the host subagent model allowlist (when that setting service exists), the host model catalog, and `ctx.llm.resolveCallConfig`, and is never persisted as a default or applied to later runs.
 - When the Lead does not override, role-level `model`/`thinking` defaults are carried for this execution.
 
-### `AgentControl` (Lead only)
+### `AgentControl` (Lead only, except `handoff` for a subagent's own work)
 
 - `roles`: bounded role name, description, source, availability, trust state (`builtin`, `not-required`, `untrusted`, `trusted`, `stale`, `invalid`), `effective`, and — for roles with a valid definition — the authorization fingerprint the user approves. Role instructions are never returned. Usable dedicated roles are listed before `general-purpose`.
 - `status`: one delegation (with `delegation_id`) or a bounded list of the newest 20 in this tree. Shows the real state, the next actor, and only identifiers that actually exist. A delegation waiting for creation never shows a member name or child session.
 - `result`: distinguishes `unfinished`, `unknown` (needs verification), `unavailable`, and `final` outcomes, with a sanitized, bounded summary or failure diagnostic and the identifiers needed to investigate.
 
-The remaining defined actions (`cancel`, `stop`, `resume`, `handoff`, `accept`, `close`) report `ACTION_NOT_SUPPORTED` in this build.
+- `cancel`: revokes only a request that has not been dispatched. A cancel that races a start returns the real state (`starting`/`running`) as `not-cancelled` and never becomes a stop. Cancelling a not-started delegation leaves no child session and no queue entry (its delegation record closes with a cancelled marker).
+- `stop`: targets one active execution by `execution_id`. A successful host interrupt only enters `stopping`; capacity and ownership stay with the execution until the host confirms it ended, then it settles by the real outcome (`completed` = success, `aborted`/`error`/`refusal`/`max-tokens` = failure). A stale execution id never affects a newer execution or another member.
+- `handoff` (subagent only): the calling subagent may hand back only its own current work. It records the pending question, ends that execution through the host turn conclusion, moves to `waiting-lead`, keeps the delegation, child session and task ownership, and releases the slot only when the host confirms the end. It is not success/acceptance and starts no retention.
+- `resume` (Lead only): continues the same delegation and child session as a new execution after a handoff reply (`message`) or a cold resume. It re-reads the latest role/trust/host authorization/model through the T02 continuation seam, resets the per-execution step budget, and records a new execution id while preserving the delegation id and child session. Concurrent resumes are serialized per delegation; at capacity the request is queued (`waiting-capacity`) for T04's ready queue instead of failing.
+- `accept` (Lead only): accepts the latest successful result only when `result_version` matches; a stale version, a failure result, an active execution, or another tree is rejected. Repeating the same acceptance is idempotent and writes nothing.
+- `close` (Lead only): closes a temporary delegation whose final outcome is failure/refusal/output-limit/step-budget-exhausted with no successful result. It preserves the real failure, diagnostic and native failed session reference, never rewrites the outcome as success, and does not complete or return Teams tasks. Persistent, running, successful, stale and cross-tree closes are rejected.
 
 ## Role format
 
@@ -168,9 +173,10 @@ No user-facing settings page exists in this build. The host-side trust actions a
 
 ## Limitations
 
-- Background delivery only; results are delivered through the Lead's `followup` inbox once per settled execution. No foreground waiting yet.
+- Background results are delivered through the Lead's `followup` inbox once per settled execution; foreground waits return the same result in the tool call and do not notify again.
 - No Teams task validation or claiming yet: `task_id` is recorded as a reference and passed to the child in the prompt, but the task is not verified against the board.
-- No restart reconciliation yet: a process that stops after the `starting` record or after a result write is reconciled by T06/T09. Cold resume must call the continuation hook (`liteServiceOf(ctx).planContinuation(...)` plus the enforcement `prepareContinuation(...)` seam) before it starts a new execution; T03 owns that path.
+- No restart reconciliation yet: a process that stops after the `starting` record or after a result write is reconciled by T06/T09. Cold resume is wired to the continuation hooks (`planContinuation` + `prepareContinuation`); restart-time reconciliation and native session restoration across processes remain T06.
+- **Cold resume host boundary.** The ticket contract says resume uses `startActivation` with `childId` for a cold resume; the installed `dsh-subagent` 0.4.0-rc.2 source treats `startActivation({childId})` as *reserved-id creation* (`DUPLICATE_CHILD` when the session already exists) and resumes cold children through `sendMessage`/`restoreTarget`. The fake host models the ticket contract. Real-host cold resume must be verified in T09/T10; `src/host/plugin.js` is the single place to adapt it.
 - The skill catalog still lists all host skills to the model; role limits are enforced on skill invocation and preloads (see Runtime enforcement). User `/name` invocation is host-native and not filtered.
 - Preload skills are injected with `agent.inject` at child creation; this is a plugin-authored context message, not a native preload API. Real-host delivery timing is unverified until T09/T10.
 - `Agent` role/model/thinking and trust behavior is verified against the fake host only; live DSH host verification remains T09/T10.
@@ -178,4 +184,4 @@ No user-facing settings page exists in this build. The host-side trust actions a
 
 ## Tests
 
-`npm test` runs the Node 24 built-in test runner over `tests/*.test.js`. The suites drive the public tools registered through `apply(fakeCtx)` against a shared fake host (`tests/fake-host.js`) with controllable activations, capacity, storage failure injection, per-agent tool restrictions and guards, role files, skills, a model catalog, session step events, and root follow-ups. T02 suites cover role discovery/diagnostics, project/user precedence, trust transitions and stale detection, bounded views, tool/skill/preload enforcement, Spawn/Fork restrictions, model/thinking overrides, `max_steps` boundaries, management denial, unload release, and the continuation hook.
+`npm test` runs the Node 24 built-in test runner over `tests/*.test.js`. The suites drive the public tools registered through `apply(fakeCtx)` against a shared fake host (`tests/fake-host.js`) with controllable activations and settlement, interrupt acknowledgement separate from end evidence, cold-resume by child id, turn conclusion, capacity, storage failure injection, per-agent tool restrictions and guards, role files, skills, a model catalog, session step events, and root follow-ups. Suites cover role discovery/trust/enforcement (T02), foreground waits, handoff/resume, cancel/stop races and end evidence, accept/close versioning, and native start/end correlation (T03).

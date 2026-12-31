@@ -123,12 +123,15 @@ test('background notification and stored summary stay bounded', async () => {
   assert.ok(record.result.summary.endsWith('…'))
 })
 
-test('foreground waits are not silently converted to background in this build', async () => {
+test('foreground waits are accepted and wait for the final result synchronously', async () => {
   const host = await loadedHost()
-  await assert.rejects(
-    host.callTool('Agent', { ...AGENT_ARGS, run_in_background: false }, host.root),
-    error => error.code === 'UNSUPPORTED_OPTION' && /foreground/i.test(error.message),
-  )
-  assert.equal(host.startCalls.length, 0)
+  const pending = host.callTool('Agent', { ...AGENT_ARGS, run_in_background: false }, host.root)
+  await host.waitFor(() => host.activations.length === 1)
+  assert.equal(host.startCalls.length, 1)
+  assert.equal(host.notifications.length, 0)
+  host.settleActivation(0, { output: [{ type: 'text', text: 'Foreground done.' }], stopReason: 'completed' })
+  const receipt = await pending
+  assert.equal(receipt.background, false)
+  assert.equal(receipt.outcome, 'success')
   assert.equal(host.notifications.length, 0)
 })
