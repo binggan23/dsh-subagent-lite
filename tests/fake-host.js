@@ -110,13 +110,25 @@ export function createFakeHost(options = {}) {
   const childrenOf = new Map()
   const notifications = []
   const startCalls = []
+  const messageCalls = []
   const startWriteSnapshots = []
   const activations = []
   const concludedTurns = []
   const interruptCalls = []
   const agentParents = new Map()
   const rootList = []
-  const tasks = [{ id: 'task-1', revision: 1, status: 'pending', ownerId: null }]
+  const tasks = (options.tasks ?? [
+    { id: 'task-1', revision: 1, subject: 'task-1', description: '', status: 'pending', blockedBy: [], writeScopes: [], ownerId: null },
+  ]).map(task => ({
+    id: task.id,
+    revision: task.revision ?? 1,
+    subject: task.subject ?? task.id,
+    description: task.description ?? '',
+    status: task.status ?? 'pending',
+    blockedBy: [...(task.blockedBy ?? [])],
+    writeScopes: [...(task.writeScopes ?? [])],
+    ownerId: task.ownerId ?? null,
+  }))
   const executedTools = []
   const sideEffects = { writes: 0, commands: 0, businessCalls: 0, skillCalls: 0 }
   const roleFiles = new Map()
@@ -143,7 +155,11 @@ export function createFakeHost(options = {}) {
   let pendingHold = null
   let pendingStartFailure = null
   let interruptFailure = null
+  let sendFailure = null
   let disposed = false
+  let sendSeq = 0
+  const conversation = []
+  const teamsEnabledByRoot = new Map()
 
   const hasSubagents = options.subagents !== false
   const hasStorage = options.storage !== false
@@ -165,6 +181,57 @@ export function createFakeHost(options = {}) {
       }
     : options.forkProvider
   const capacityLimit = options.capacityLimit ?? 8
+  const hasTeams = options.teams === true
+  const defaultTeamsEnabled = options.teamsEnabled !== false
+
+  // ---- clock and scheduler (manual when requested by a test) -------------
+  let manualNow = options.startTime ?? 1_000_000
+  const manualTimers = new Map()
+  let timerSeq = 0
+  const manualClock = {
+    now: () => manualNow,
+    advance(ms) {
+      manualNow += Math.max(0, ms)
+      runDueTimers()
+      return manualNow
+    },
+  }
+  function runDueTimers() {
+    for (let guard = 0; guard < 10000; guard++) {
+      let next = null
+      for (const [id, timer] of manualTimers.entries()) {
+        if (timer.at <= manualNow && (next === null || timer.at < next.timer.at || (timer.at === next.timer.at && id < next.id))) {
+          next = { id, timer }
+        }
+      }
+      if (next === null) return
+      manualTimers.delete(next.id)
+      try {
+        next.timer.fn()
+      } catch (error) {
+        logs.push({ level: 'error', message: 'manual timer callback failed', error })
+      }
+    }
+  }
+  const manualScheduler = {
+    setTimeout(fn, ms) {
+      const id = ++timerSeq
+      manualTimers.set(id, { at: manualNow + Math.max(0, ms), fn })
+      return () => manualTimers.delete(id)
+    },
+    pendingCount: () => manualTimers.size,
+    runDue: runDueTimers,
+  }
+  const realScheduler = {
+    setTimeout(fn, ms) {
+      const handle = setTimeout(fn, ms)
+      if (handle !== undefined && handle !== null && typeof handle.unref === 'function') handle.unref()
+      return () => clearTimeout(handle)
+    },
+    pendingCount: () => 0,
+  }
+  const clock = options.manualTime === true ? manualClock : { now: () => Date.now(), advance() { return Date.now() } }
+  const scheduler = options.manualTime === true ? manualScheduler : realScheduler
 
   const storageState = createFakeStorage(hasStorage ? options.storage : undefined)
   const { storage, storageDomain } = storageState
@@ -304,6 +371,7 @@ export function createFakeHost(options = {}) {
       inject(message) {
         this.injections.push(message)
       },
+      ...(parent === null ? { conversation } : {}),
       cancel() {},
       whenIdle: async () => {},
     }
@@ -391,13 +459,14 @@ export function createFakeHost(options = {}) {
     return hostError('Error', decision.info?.code ?? 'TOOL_DENIED', decision.reason || 'tool call denied by pre-execute policy')
   }
 
-  async function callTool(name, args, agent) {
+  async function callTool(name, args, agent, options = {}) {
     const definition = toolRegistry.get(name)
     if (definition === undefined) throw new Error(`fake-host: tool "${name}" is not registered`)
+    const callSignal = options.signal ?? signal
     const exec = {
       name,
       agent,
-      signal,
+      signal: callSignal,
       callId: `call-${++callSeq}`,
       rootCallId: `root-call-${callSeq}`,
       arguments: args,
@@ -673,6 +742,7 @@ export function createFakeHost(options = {}) {
       spec,
       activation,
       child,
+      root: rootOfAgent(parent),
       runId,
       settled: false,
       settle(resultValue) {
@@ -706,6 +776,14 @@ export function createFakeHost(options = {}) {
     return activation
   }
 
+  function runningForRoot(root) {
+    return activations.filter(item => !item.settled && item.root === root).length
+  }
+
+  function inheritedHistoryOf(parent) {
+    return (parent?.conversation ?? conversation).filter(entry => entry.open !== true).map(entry => entry.text)
+  }
+
   async function startActivation(spec) {
     startCalls.push(spec)
     startWriteSnapshots.push(storage.writes.length)
@@ -737,31 +815,16 @@ export function createFakeHost(options = {}) {
       throw hostError('SubagentError', 'UNAUTHORIZED', 'subagent creation requires the exact live parent agent')
     }
     if (spec.childId !== undefined) {
-      // Reserved child id: an existing member is cold-resumed; an unknown id
-      // would be a reserved-id creation, which this fake also allows.
+      // Reserved child id: the real host treats a supplied childId as a
+      // reserved-id creation and rejects an existing/persisted child with
+      // DUPLICATE_CHILD. Cold resume of an existing child is sendMessage.
       const existing = agentsById.get(spec.childId)
       if (existing !== undefined) {
-        if (activations.some(item => !item.settled && (item.child === existing || item.childId === existing.id))) {
-          throw hostError('SubagentError', 'DUPLICATE_CHILD', `subagent "${spec.childId}" already exists`)
-        }
-        if (agentParents.get(existing) !== parent) {
-          throw hostError('SubagentError', 'UNAUTHORIZED', `subagent "${spec.childId}" belongs to another parent`)
-        }
-        const active = activations.filter(item => !item.settled).length
-        if (active >= capacityLimit) {
-          throw hostError('SubagentError', 'ACTIVATION_LIMIT_REACHED', `subagent limit reached (active child limit: ${capacityLimit})`)
-        }
-        emit('agent/created', { agent: existing, source: 'resume' })
-        return publishActivation({
-          spec,
-          parent,
-          child: existing,
-          name: existing.memberName ?? existing.id,
-          childId: existing.id,
-        })
+        throw hostError('SubagentError', 'DUPLICATE_CHILD', `subagent "${spec.childId}" already exists`)
       }
     }
-    const running = activations.filter(item => !item.settled).length
+    const root = rootOfAgent(parent)
+    const running = runningForRoot(root)
     if (running >= capacityLimit) {
       throw hostError('SubagentError', 'ACTIVATION_LIMIT_REACHED', `subagent limit reached (active child limit: ${capacityLimit})`)
     }
@@ -784,6 +847,7 @@ export function createFakeHost(options = {}) {
     const path = pathOf(parent) === '' ? name : `${pathOf(parent)}/${name}`
     const child = addAgent({ id: childId, parent, memberName: path })
     emit('agent/created', { agent: child, source: 'startup' })
+    spec.inheritedHistory = chosen.inheritsParentContext === true ? inheritedHistoryOf(parent) : []
     return publishActivation({ spec, parent, child, name: path, childId })
   }
 
@@ -795,8 +859,8 @@ export function createFakeHost(options = {}) {
       return rootOfAgent(agent)
     },
     capacityOf(caller) {
-      rootOfAgent(caller)
-      return { running: activations.filter(item => !item.settled).length, limit: capacityLimit }
+      const root = rootOfAgent(caller)
+      return { running: runningForRoot(root), limit: capacityLimit }
     },
     namesOf(agent) {
       const root = rootOfAgent(agent)
@@ -805,12 +869,58 @@ export function createFakeHost(options = {}) {
       return { self: agent.memberName ?? agent.id, ...(parent === undefined ? {} : { parent: parent === root ? 'lead' : (parent.memberName ?? parent.id) }) }
     },
     resolveName: async (_caller, name) => name,
+    /**
+     * Real host semantics: messaging a live member steers its inbox; a cold
+     * (inactive) child is restored as a new execution, which reserves capacity
+     * and can reject ACTIVATION_LIMIT_REACHED. The returned MessageId means
+     * inbox acceptance only; subagent/start and subagent/end report the run.
+     */
     async sendMessage(sender, targetId, content, _options) {
       const target = agentsById.get(targetId)
       if (target === undefined) throw hostError('SubagentError', 'UNAUTHORIZED', `no member ${targetId}`)
-      if (rootOfAgent(sender) !== rootOfAgent(target)) throw hostError('SubagentError', 'UNAUTHORIZED', 'target belongs to another subagent tree')
+      if (sender.id === targetId) throw hostError('SubagentError', 'UNAUTHORIZED', 'sendMessage requires another agent in the subagent tree')
+      const senderRoot = rootOfAgent(sender)
+      const targetRoot = rootOfAgent(target)
+      if (senderRoot !== targetRoot) throw hostError('SubagentError', 'UNAUTHORIZED', 'target belongs to another subagent tree')
+      const messageId = `msg-send-${++sendSeq}`
+      if (sendFailure !== null) {
+        const failure = sendFailure
+        sendFailure = null
+        throw failure
+      }
+      const active = activations.find(item => !item.settled && item.child?.id === targetId)
+      if (target === targetRoot || active !== undefined) {
+        // Resident member or the root: ordinary steer into the live inbox.
+        target.steers.push({ content })
+        messageCalls.push({ senderId: sender.id, targetId, content, messageId, coldResume: false })
+        return messageId
+      }
+      // Cold resume of an existing child session.
+      if (runningForRoot(targetRoot) >= capacityLimit) {
+        throw hostError('SubagentError', 'ACTIVATION_LIMIT_REACHED', `subagent limit reached (active child limit: ${capacityLimit})`)
+      }
+      const call = { senderId: sender.id, targetId, content, messageId, coldResume: true }
+      const parent = agentParents.get(target)
+      const previous = [...activations].reverse().find(item => item.child === target)
+      const spec = {
+        provider: previous?.spec?.provider ?? 'spawn',
+        label: 'cold-resume',
+        prompt: content,
+        parent,
+        delivery: 'caller',
+        inheritedHistory: [],
+      }
+      emit('agent/created', { agent: target, source: 'resume' })
+      publishActivation({
+        spec,
+        parent,
+        child: target,
+        name: target.memberName ?? target.id,
+        childId: target.id,
+      })
       target.steers.push({ content })
-      return `msg-send-${target.steers.length}`
+      messageCalls.push(call)
+      return messageId
     },
     interrupt(targetSessionId, authority) {
       interruptCalls.push({ targetSessionId, authority })
@@ -822,6 +932,10 @@ export function createFakeHost(options = {}) {
     },
     listDescendants: async () => [],
     startActivation,
+    /** Test hook: make the next sendMessage reject (cold resume failure). */
+    failNextSend(error) {
+      sendFailure = error instanceof Error ? error : hostError('SubagentError', 'HOST_ERROR', String(error))
+    },
     async drainDescendants() {},
   }
 
@@ -832,6 +946,120 @@ export function createFakeHost(options = {}) {
     },
     list() {
       return [...agentsById.values()]
+    },
+  }
+
+  // ---- Agent Teams board (fake native board) -----------------------------
+  function findTask(id) {
+    return tasks.find(task => task.id === id)
+  }
+
+  function taskReady(task) {
+    return task.status === 'pending' && (task.blockedBy ?? []).every(id => findTask(id)?.status === 'completed')
+  }
+
+  function taskView(task) {
+    const owner = task.ownerId === null || task.ownerId === undefined ? undefined : agentsById.get(task.ownerId)
+    return {
+      id: task.id,
+      revision: task.revision,
+      subject: task.subject,
+      description: task.description,
+      status: task.status,
+      blockedBy: [...(task.blockedBy ?? [])],
+      writeScopes: [...(task.writeScopes ?? [])],
+      ...(task.ownerId === null || task.ownerId === undefined ? {} : { ownerId: task.ownerId, ownerName: owner?.memberName ?? task.ownerId }),
+      ready: taskReady(task),
+      writeScopeWarnings: [],
+    }
+  }
+
+  function emitTeamTask(task, action) {
+    const root = rootList[0]
+    if (root !== undefined) emitSessionEvent(root, 'team/task', { taskId: task.id, revision: task.revision, action })
+  }
+
+  function bumpTask(task, patch, action) {
+    if (patch.subject !== undefined) task.subject = patch.subject
+    if (patch.description !== undefined) task.description = patch.description
+    if (patch.status !== undefined) task.status = patch.status
+    if (patch.blockedBy !== undefined) task.blockedBy = [...patch.blockedBy]
+    if (patch.writeScopes !== undefined) task.writeScopes = [...patch.writeScopes]
+    if (patch.ownerId !== undefined) task.ownerId = patch.ownerId
+    task.revision += 1
+    emitTeamTask(task, action ?? 'edit')
+    return taskView(task)
+  }
+
+  const agentTeams = {
+    isEnabled(caller) {
+      const root = rootOfAgent(caller)
+      if (!teamsEnabledByRoot.has(root.id)) teamsEnabledByRoot.set(root.id, defaultTeamsEnabled)
+      return teamsEnabledByRoot.get(root.id) === true
+    },
+    getTask(caller, id) {
+      rootOfAgent(caller)
+      const task = findTask(id)
+      if (task === undefined) throw hostError('TeamError', 'TEAM_TASK_NOT_FOUND', `team task ${id} not found`)
+      return taskView(task)
+    },
+    listTasks(caller) {
+      rootOfAgent(caller)
+      return tasks.filter(task => task.status !== 'deleted').map(taskView)
+    },
+    async createTask(caller, request) {
+      rootOfAgent(caller)
+      const numeric = tasks.map(task => Number(String(task.id).replace(/^task-/, '')) || 0)
+      const id = request?.id ?? `task-${Math.max(0, ...numeric) + 1}`
+      if (findTask(id) !== undefined) throw hostError('TeamError', 'TEAM_INVALID_ARGUMENT', `task ${id} already exists`)
+      const task = {
+        id,
+        revision: 1,
+        subject: request?.subject ?? id,
+        description: request?.description ?? '',
+        status: 'pending',
+        blockedBy: [...(request?.blockedBy ?? [])],
+        writeScopes: [...(request?.writeScopes ?? [])],
+        ownerId: null,
+      }
+      tasks.push(task)
+      emitTeamTask(task, 'create')
+      return taskView(task)
+    },
+    async updateTask(caller, request) {
+      const root = rootOfAgent(caller)
+      const task = findTask(request?.taskId)
+      if (task === undefined) throw hostError('TeamError', 'TEAM_TASK_NOT_FOUND', `team task ${request?.taskId} not found`)
+      if (task.revision !== request?.expectedRevision) throw hostError('TeamError', 'TEAM_TASK_STALE_REVISION', `stale revision for ${task.id}`)
+      if (task.status === 'deleted') throw hostError('TeamError', 'TEAM_TASK_DELETED', `task ${task.id} is deleted`)
+      const lead = caller === root
+      const owner = task.ownerId === caller.id
+      if (!lead && !owner) throw hostError('TeamError', 'TEAM_TASK_UNAUTHORIZED', 'team task update requires the Lead or the current owner')
+      const action = request.action
+      if (action === 'claim') {
+        if (task.ownerId !== null && task.ownerId !== caller.id) throw hostError('TeamError', 'TEAM_TASK_ALREADY_CLAIMED', 'task already claimed')
+        if (task.status !== 'pending' || !taskReady(task)) throw hostError('TeamError', 'TEAM_TASK_BLOCKED', 'task is not claimable')
+        return bumpTask(task, { status: 'in_progress', ownerId: caller.id }, 'claim')
+      }
+      if (action === 'release') return bumpTask(task, { status: 'pending', ownerId: null }, 'release')
+      if (action === 'complete') {
+        if (task.status !== 'in_progress') throw hostError('TeamError', 'TEAM_TASK_INVALID_TRANSITION', 'complete requires in_progress')
+        return bumpTask(task, { status: 'completed' }, 'complete')
+      }
+      if (action === 'reopen') return bumpTask(task, { status: 'pending', ownerId: null }, 'reopen')
+      if (action === 'edit') return bumpTask(task, request, 'edit')
+      if (action === 'set_dependencies') return bumpTask(task, { blockedBy: request.blockedBy }, 'set_dependencies')
+      if (action === 'reassign') {
+        if (!lead) throw hostError('TeamError', 'TEAM_LEAD_REQUIRED', 'reassign requires the Lead')
+        return bumpTask(task, { ownerId: request.owner ?? null }, 'reassign')
+      }
+      if (action === 'delete') {
+        if (tasks.some(other => other.id !== task.id && (other.blockedBy ?? []).includes(task.id))) {
+          throw hostError('TeamError', 'TEAM_TASK_HAS_DEPENDENTS', 'another task depends on this one')
+        }
+        return bumpTask(task, { status: 'deleted' }, 'delete')
+      }
+      throw hostError('TeamError', 'TEAM_INVALID_ARGUMENT', `unknown team action ${action}`)
     },
   }
 
@@ -958,12 +1186,15 @@ export function createFakeHost(options = {}) {
     ...(hasTools ? { tools } : {}),
     ...(hasSubagents ? { subagents } : {}),
     ...(hasStorage ? { storageDomain } : {}),
+    ...(hasTeams ? { agentTeams } : {}),
     agents: agentsService,
     workingDirectory,
     skills: skillService,
     llm,
     subagentModelSelection,
     liteRoleFs,
+    liteClock: clock,
+    liteScheduler: scheduler,
   }
 
   function getService(name) {
@@ -1006,6 +1237,7 @@ export function createFakeHost(options = {}) {
     signal,
     notifications,
     startCalls,
+    messageCalls,
     startWriteSnapshots,
     activations,
     concludedTurns,
@@ -1015,6 +1247,9 @@ export function createFakeHost(options = {}) {
     sideEffects,
     skills,
     models,
+    clock,
+    scheduler,
+    conversation,
     get projectRoot() {
       return projectRoot
     },
@@ -1049,6 +1284,67 @@ export function createFakeHost(options = {}) {
         stopReason,
         lastAssistantMessage: output,
       })
+    },
+    /** Start a native (non-Lite) child to occupy a slot for race tests. */
+    async nativeStart({ name, provider = 'spawn' } = {}) {
+      const root = rootList[0]
+      const spec = {
+        provider,
+        label: 'native',
+        ...(name === undefined ? {} : { name }),
+        prompt: [{ type: 'text', text: 'native work' }],
+        parent: root,
+        signal,
+        delivery: 'caller',
+      }
+      return subagents.startActivation(spec)
+    },
+    addConversationMessage(text, { open = false } = {}) {
+      conversation.push({ text, open: open === true })
+      return conversation.length
+    },
+    addTask(task) {
+      const id = task.id
+      if (findTask(id) !== undefined) throw new Error(`fake-host: task ${id} already exists`)
+      const stored = {
+        id,
+        revision: task.revision ?? 1,
+        subject: task.subject ?? id,
+        description: task.description ?? '',
+        status: task.status ?? 'pending',
+        blockedBy: [...(task.blockedBy ?? [])],
+        writeScopes: [...(task.writeScopes ?? [])],
+        ownerId: task.ownerId ?? null,
+      }
+      tasks.push(stored)
+      emitTeamTask(stored, 'create')
+      return taskView(stored)
+    },
+    updateTask(id, patch) {
+      const task = findTask(id)
+      if (task === undefined) throw new Error(`fake-host: no task ${id}`)
+      return bumpTask(task, patch, patch.action ?? 'edit')
+    },
+    claimTask(id, agent) {
+      const task = findTask(id)
+      if (task === undefined) throw new Error(`fake-host: no task ${id}`)
+      return bumpTask(task, { ownerId: agent?.id ?? agent, status: 'in_progress' }, 'claim')
+    },
+    completeTask(id) {
+      const task = findTask(id)
+      if (task === undefined) throw new Error(`fake-host: no task ${id}`)
+      return bumpTask(task, { status: 'completed' }, 'complete')
+    },
+    getTask(id) {
+      const task = findTask(id)
+      return task === undefined ? undefined : taskView(task)
+    },
+    setTeamsEnabled(enabled) {
+      for (const root of rootList) {
+        teamsEnabledByRoot.set(root.id, enabled === true)
+        emitSessionEvent(root, 'team/mode', { enabled: enabled === true })
+      }
+      return enabled === true
     },
     failNextInterrupt(error) {
       interruptFailure = error instanceof Error ? error : hostError('SubagentError', 'HOST_ERROR', String(error))
@@ -1137,12 +1433,14 @@ export function createFakeHost(options = {}) {
       if (disposed) return
       disposed = true
       for (const dispose of disposers.splice(0).reverse()) await dispose()
+      manualTimers.clear()
     },
     /** Snapshot of host-owned facts a test can compare before/after a call. */
     facts() {
       return {
         activations: activations.length,
         startCalls: startCalls.length,
+        messageCalls: messageCalls.length,
         notifications: notifications.length,
         tasks: JSON.stringify(tasks),
         writes: storage.writes.length,

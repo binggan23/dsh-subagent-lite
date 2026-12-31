@@ -5,7 +5,7 @@
  * are effects and release cleanly on unload.
  */
 import { randomUUID } from 'node:crypto'
-import { describeError, LiteError } from '../core/errors.js'
+import { describeError, errorCodeOf, LiteError } from '../core/errors.js'
 import { NATIVE_CREATE_TOOL_NAMES } from '../core/model.js'
 import { createRoleCatalog } from '../core/roles.js'
 import { createLiteService } from '../core/service.js'
@@ -50,6 +50,17 @@ function warn(logger, message, error) {
   if (write === undefined) return
   if (error === undefined) write(message)
   else write(message, error)
+}
+
+/** Node timers for the injected scheduler port; unref'd so they never hold the process. */
+function createNodeScheduler() {
+  return {
+    setTimeout(fn, ms) {
+      const handle = setTimeout(fn, ms)
+      if (handle !== undefined && handle !== null && typeof handle.unref === 'function') handle.unref()
+      return () => clearTimeout(handle)
+    },
+  }
 }
 
 /** Accept either the internal caller wrapper or a bare Agent. */
@@ -222,7 +233,6 @@ function createHostPort(ctx, runtime = {}) {
       }
       const signal = request.signal ?? new AbortController().signal
       const enforcement = runtime.enforcement
-      const continuation = request.continuation === true && request.childId !== undefined
       const intentBase = {
         parentId: caller.agent.id,
         role: request.role,
@@ -232,16 +242,12 @@ function createHostPort(ctx, runtime = {}) {
         knownSkills: request.knownSkills ?? [],
       }
       let intent = null
-      if (enforcement !== undefined) {
-        if (continuation) intent = enforcement.expectContinuation(request.childId, intentBase)
-        else intent = enforcement.beginStart(caller.agent, intentBase)
-      }
+      if (enforcement !== undefined) intent = enforcement.beginStart(caller.agent, intentBase)
       let activation
       try {
         activation = await subagents.startActivation({
           provider: request.provider,
           label: request.label,
-          ...(request.childId === undefined ? {} : { childId: request.childId }),
           ...(request.name === undefined ? {} : { name: request.name }),
           prompt: request.prompt,
           parent: caller.agent,
@@ -250,15 +256,11 @@ function createHostPort(ctx, runtime = {}) {
           ...(request.agentOptions === undefined ? {} : { agentOptions: request.agentOptions }),
         })
       } catch (error) {
-        if (enforcement !== undefined && intent !== null) {
-          if (continuation) enforcement.cancelContinuation(request.childId)
-          else enforcement.abortStart(intent)
-        }
+        if (enforcement !== undefined && intent !== null) enforcement.abortStart(intent)
         throw error
       }
       if (enforcement !== undefined && intent !== null) {
-        if (continuation) enforcement.finishContinuation(intent, activation.childId)
-        else enforcement.finishStart(intent, activation.childId)
+        enforcement.finishStart(intent, activation.childId)
       }
       const result = enforcement === undefined
         ? activation.result
@@ -269,6 +271,83 @@ function createHostPort(ctx, runtime = {}) {
         messageId: activation.messageId ?? null,
         result,
         dispose: activation.dispose,
+      }
+    },
+
+    /**
+     * Cold resume of an existing child session: the real host API is
+     * `ctx.subagents.sendMessage(rootAgent, childSessionId, content, { signal })`.
+     * It restores the target when absent (reserving a slot inside the host and
+     * rejecting `ACTIVATION_LIMIT_REACHED` when full), then accepts the message
+     * into its inbox. The returned MessageId means inbox acceptance only; the
+     * new execution is correlated through `subagent/start` / `subagent/end`.
+     */
+    async continueActivation(caller, request) {
+      const subagents = readService(ctx, 'subagents')
+      if (subagents === undefined || typeof subagents.sendMessage !== 'function') {
+        throw new LiteError('CAPABILITY_UNAVAILABLE', 'The host subagent service cannot message an existing child session; nothing was resumed.')
+      }
+      const signal = request.signal ?? new AbortController().signal
+      const enforcement = runtime.enforcement
+      const intentBase = {
+        parentId: caller.agent.id,
+        role: request.role,
+        projectId: request.projectId,
+        grant: request.grant,
+        preload: request.preload ?? [],
+        knownSkills: request.knownSkills ?? [],
+      }
+      let intent = null
+      if (enforcement !== undefined) intent = enforcement.expectContinuation(request.childSessionId, intentBase)
+      let messageId
+      try {
+        messageId = await subagents.sendMessage(caller.agent, request.childSessionId, request.prompt, { signal })
+      } catch (error) {
+        if (enforcement !== undefined && intent !== null) enforcement.cancelContinuation(request.childSessionId)
+        throw error
+      }
+      if (enforcement !== undefined && intent !== null) enforcement.finishContinuation(intent, request.childSessionId)
+      return { messageId: messageId ?? null }
+    },
+
+    /**
+     * Read the native Teams board facts for a task-bound request. The board is
+     * the only source of task owner, dependency readiness and revision; Lite
+     * never keeps a competing board.
+     */
+    async taskFacts(caller, taskId) {
+      const teams = readService(ctx, 'agentTeams')
+      if (teams === undefined || teams === null || typeof teams.getTask !== 'function') {
+        return { available: false, enabled: false, reason: 'TEAMS_UNAVAILABLE', task: null }
+      }
+      const agent = agentOf(caller)
+      let enabled
+      try {
+        enabled = typeof teams.isEnabled === 'function' ? teams.isEnabled(agent) === true : true
+      } catch (error) {
+        return { available: false, enabled: false, reason: errorCodeOf(error) ?? 'TEAMS_UNAVAILABLE', task: null }
+      }
+      if (!enabled) return { available: true, enabled: false, reason: 'TEAMS_DISABLED', task: null }
+      try {
+        const task = await teams.getTask(agent, taskId)
+        if (task === undefined || task === null) return { available: true, enabled: true, task: null }
+        return {
+          available: true,
+          enabled: true,
+          task: {
+            id: task.id,
+            revision: task.revision,
+            subject: task.subject,
+            status: task.status,
+            blockedBy: Array.isArray(task.blockedBy) ? [...task.blockedBy] : [],
+            ownerId: task.ownerId ?? null,
+            ownerName: task.ownerName ?? null,
+            ready: task.ready === true,
+          },
+        }
+      } catch (error) {
+        if (errorCodeOf(error) === 'TEAM_TASK_NOT_FOUND') return { available: true, enabled: true, task: null }
+        return { available: false, enabled: true, reason: errorCodeOf(error) ?? 'TASK_LOOKUP_FAILED', task: null }
       }
     },
 
@@ -409,6 +488,7 @@ export async function apply(ctx, config = {}) {
   }
 
   const registered = []
+  let serviceForCleanup
   try {
     const roleFs = readService(ctx, 'liteRoleFs')
       ?? readService(ctx, 'roleFs')
@@ -430,8 +510,11 @@ export async function apply(ctx, config = {}) {
       logger,
     })
     runtime.enforcement = enforcement
+    const testClock = readService(ctx, 'liteClock')
+    const testScheduler = readService(ctx, 'liteScheduler')
     const service = createLiteService({
-      clock: { now: () => Date.now() },
+      clock: testClock ?? { now: () => Date.now() },
+      scheduler: testScheduler ?? createNodeScheduler(),
       store: storage.port,
       host: hostPort,
       roles: catalog,
@@ -445,6 +528,7 @@ export async function apply(ctx, config = {}) {
         else target.call(logger, message, error)
       },
     })
+    serviceForCleanup = service
     const resolveCallerFor = (agent, toolName) => resolveCaller(ctx, agent, toolName)
     const { agentTool, controlTool } = createToolDefinitions({ service, resolveCaller: resolveCallerFor })
 
@@ -465,13 +549,16 @@ export async function apply(ctx, config = {}) {
     registered.push(ctx.effect(() => {
       const offStart = ctx.on('subagent/start', (info) => { service.noteNativeStart(info) }, { global: true })
       const offEnd = ctx.on('subagent/end', (info) => { service.noteNativeEnd(info) }, { global: true })
+      const offSession = ctx.on('session/event', (session, event) => { service.noteSessionEvent(session, event) }, { global: true })
       return () => {
         if (typeof offStart === 'function') offStart()
         if (typeof offEnd === 'function') offEnd()
+        if (typeof offSession === 'function') offSession()
       }
     }, 'subagent-lite:native-evidence'))
     registered.push(installManagedMode(ctx, logger))
     registered.push(ctx.effect(() => () => storage.close(), 'subagent-lite:storage'))
+    registered.push(ctx.effect(() => () => service.dispose(), 'subagent-lite:timers'))
     serviceByContext.set(ctx, service)
     const userApi = {
       approveRoleTrust: async ({ roleName, fingerprint, projectRoot, approvedBy } = {}) => {
@@ -493,11 +580,14 @@ export async function apply(ctx, config = {}) {
         const facts = await hostPort.roleFacts(undefined, root)
         return catalog.list({ projectRoot: root, knownTools: facts.knownTools, knownSkills: facts.knownSkills })
       },
+      getSettings: async () => service.getSettings(),
+      updateSettings: async (patch) => service.updateSettings(patch),
     }
     registered.push(ctx.effect(() => ctx.provide('subagentLite', userApi), 'subagent-lite:user-api'))
     registered.push(ctx.effect(() => ctx.provide('subagentLiteService', service), 'subagent-lite:service'))
     registered.push(ctx.effect(() => ctx.provide('subagentLiteEnforcement', enforcement), 'subagent-lite:enforcement'))
   } catch (error) {
+    if (serviceForCleanup !== undefined) serviceForCleanup.dispose()
     for (const dispose of registered.reverse()) {
       try {
         await dispose()

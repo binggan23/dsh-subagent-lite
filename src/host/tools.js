@@ -28,7 +28,7 @@ const AGENT_PARAMETERS = {
     },
     task_id: {
       type: 'string',
-      description: 'A native team task id in this agent tree (for example "task-3"). task text, when also given, only supplements this task.',
+      description: 'A native team task id in this agent tree (for example "task-3"). Requires the native Agent Teams board; without it the request is rejected, never converted into plain work. The board is read at submission and at every dequeue: an unknown, deleted, completed, or already-owned task rejects with no side effects; a task whose dependencies are incomplete waits outside the ready queue (no capacity, no task owner reserved) and enters the ready FIFO when upstream completes. Duplicate concurrent delegations for the same task are rejected. task text, when also given, only supplements this task.',
     },
     name: {
       type: 'string',
@@ -36,11 +36,11 @@ const AGENT_PARAMETERS = {
     },
     inherit_context: {
       type: 'boolean',
-      description: 'True starts a real native Fork of the current context (provider "fork") with the same role enforcement. If the host cannot provide a genuine Fork, the request is rejected and never converted to Spawn. Default false starts a fresh Spawn.',
+      description: 'True starts a real native Fork of the current context (provider "fork") with the same role enforcement. The Fork inherits history at its actual start (excluding the unfinished step and its tool batch), so a queued Fork may include messages added while it waits; the receipt warns about this. If the host cannot provide a genuine Fork, or cannot guarantee its hard constraints at dequeue, the request is rejected/frozen and never converted to Spawn. Default false starts a fresh Spawn.',
     },
     run_in_background: {
       type: 'boolean',
-      description: 'Defaults to true: return after the host accepts the initial prompt and deliver the final result to the Lead once. Set false for a foreground delegation that starts immediately: the call waits for the final result (or a handoff question) and returns it as the one terminal delivery. If it cannot start immediately, it returns a structured capacity/dependency error instead of hanging or silently converting to background.',
+      description: 'Defaults to true: return after the host accepts the initial prompt (or after the request is queued) and deliver the final result to the Lead once. Set false for a foreground delegation that starts immediately: the call waits for the final result (or a handoff question) and returns it as the one terminal delivery. If it cannot start immediately because of capacity or task dependencies, the call returns an immediate background-conversion receipt (delegation id, queue reason, next actor) instead of hanging; the eventual result is then delivered once as a background notification.',
     },
     model: {
       type: 'string',
@@ -68,6 +68,15 @@ const AGENT_OUTPUT_SCHEMA = {
     execution_id: { type: 'string' },
     next_actor: { type: 'string' },
     wait_reason: { type: 'string' },
+    queue_reason: { type: 'string' },
+    converted_to_background: { type: 'boolean' },
+    warning: { type: 'string' },
+    ready_at: { type: 'number' },
+    waiting_since: { type: 'number' },
+    frozen_reason: { type: 'string' },
+    frozen_detail: { type: 'string' },
+    task_id: { type: 'string' },
+    task_revision: { type: 'integer' },
     outcome: { type: 'string' },
     result_version: { type: 'integer' },
     stop_reason: { type: 'string' },
@@ -144,6 +153,15 @@ const CONTROL_OUTPUT_SCHEMA = {
     execution_id: { type: 'string' },
     background: { type: 'boolean' },
     wait_reason: { type: 'string' },
+    queue_reason: { type: 'string' },
+    converted_to_background: { type: 'boolean' },
+    warning: { type: 'string' },
+    ready_at: { type: 'number' },
+    waiting_since: { type: 'number' },
+    frozen_reason: { type: 'string' },
+    frozen_detail: { type: 'string' },
+    task_id: { type: 'string' },
+    task_revision: { type: 'integer' },
     cancellation: { type: 'string' },
     accepted_version: { type: 'integer' },
     closed_version: { type: 'integer' },
@@ -168,9 +186,11 @@ function requireCaller(exec, toolName) {
 function renderAgentReceipt(_args, value) {
   const lines = [`Delegation ${value.delegation_id}: ${value.status} (next: ${value.next_actor}).`]
   if (value.role !== undefined) lines.push(`Role: ${value.role} (${value.lifetime}).`)
+  if (value.queue_reason !== undefined) lines.push(`Queue reason: ${value.queue_reason}${value.converted_to_background === true ? ' (converted to background)' : ''}.`)
   if (value.member_name !== undefined) lines.push(`Member: ${value.member_name}.`)
   if (value.child_session_id !== undefined) lines.push(`Child session: ${value.child_session_id}.`)
   if (value.execution_id !== undefined) lines.push(`Execution: ${value.execution_id}.`)
+  if (value.warning !== undefined) lines.push(`Warning: ${value.warning}`)
   if (value.error_code !== undefined) lines.push(`Error: ${value.error_code}${value.error !== undefined ? ` - ${value.error}` : ''}.`)
   if (value.result_version !== undefined) lines.push(`Result: ${value.outcome ?? 'unknown'} (version ${value.result_version}${value.stop_reason !== undefined ? `, ${value.stop_reason}` : ''}).`)
   if (value.question !== undefined) lines.push(`Question for the Lead:\n${value.question}`)
@@ -224,6 +244,8 @@ function renderControlReceipt(_args, value) {
   } else if (value.action === 'resume') {
     lines.push(`Resume: ${value.state}; delegation ${value.delegation_id}, status ${value.status}, execution ${value.execution_id ?? 'unknown'}.`)
     if (value.child_session_id !== undefined) lines.push(`Child session: ${value.child_session_id}.`)
+    if (value.queue_reason !== undefined) lines.push(`Queue reason: ${value.queue_reason}.`)
+    if (value.frozen_reason !== undefined) lines.push(`Frozen reason: ${value.frozen_reason}${value.frozen_detail !== undefined ? ` - ${value.frozen_detail}` : ''}.`)
   } else if (value.action === 'cancel') {
     lines.push(`Cancel: ${value.state}${value.cancellation !== undefined ? ` (${value.cancellation})` : ''}; delegation ${value.delegation_id} is ${value.status}.`)
   } else if (value.action === 'stop') {
@@ -252,6 +274,8 @@ export function createToolDefinitions({ service, resolveCaller }) {
       + 'The delegation is persisted before the host starts anything and returns a stable tree-local delegation id, '
       + 'the real member name and child session once creation is accepted, and who must act next. '
       + 'Runs in the background by default and reports the final result to the Lead exactly once. '
+      + 'When the tree has no free subagent slot or the bound team task dependencies are incomplete, the request is persisted and queued per tree (new delegations and cold resumes share one ready FIFO); it is never silently dropped or failed for capacity. '
+      + 'A queued Fork inherits the Lead conversation history at its actual start, so queued time may add history; a Fork is never converted to Spawn. '
       + 'Provide role, lifetime, and task and/or task_id. Prefer a dedicated role the user configured when one fits; '
       + 'the system never replaces an explicitly chosen role with general-purpose.',
     parameters: AGENT_PARAMETERS,
@@ -274,7 +298,8 @@ export function createToolDefinitions({ service, resolveCaller }) {
       + 'This build implements "roles" (bounded role names, descriptions, sources, and availability), '
       + '"status" (real state, identifiers only once they exist, and the next actor; omit delegation_id to list the tree), '
       + 'and "result" (distinguishes unfinished, unknown, unavailable, and final outcomes with a sanitized summary or failure diagnostic). '
-      + 'Other defined actions report that they are not available in this build without changing anything.',
+      + 'cancel revokes a queued (unstarted) request, stop targets one execution and is not end evidence, resume continues the same child session (or confirms a frozen queued request without a message, re-queueing it with a new ready time), handoff is the only subagent action, and accept/close govern results. '
+      + 'Queueing, waiting and freezing are visible through status; a frozen request needs the Lead\'s explicit resume confirmation after its condition recovers.',
     parameters: CONTROL_PARAMETERS,
     output: {
       schema: CONTROL_OUTPUT_SCHEMA,

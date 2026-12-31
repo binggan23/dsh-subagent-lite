@@ -128,11 +128,15 @@ test('resume replies to a handoff with the same delegation and child session in 
   assert.equal(resumed.member_name, 'worker-a', 'no new member of the same role is created')
   assert.equal(host.activations.length, 2)
 
-  const call = host.startCalls.at(-1)
-  assert.equal(call.childId, child.id)
-  assert.equal(call.parent, host.root)
-  assert.match(call.prompt[0].text, /Keep the 0\.4 API stable\./)
-  assert.match(call.prompt[0].text, /Pick the compatibility target\./)
+  // Cold resume of the existing child session goes through the real host
+  // sendMessage path (no new child id, no startActivation).
+  assert.equal(host.startCalls.length, 1, 'no new child was created for the resume')
+  const call = host.messageCalls.at(-1)
+  assert.equal(call.targetId, child.id)
+  assert.equal(call.senderId, host.root.id)
+  assert.equal(call.coldResume, true)
+  assert.match(call.content[0].text, /Keep the 0\.4 API stable\./)
+  assert.match(call.content[0].text, /Pick the compatibility target\./)
 
   const record = host.storage.records('delegations')[0]
   assert.equal(record.status, 'running')
@@ -178,18 +182,18 @@ test('resume on an active execution is queued and serialized, producing separate
 
   // The running execution ends; the first queued resume drains in order.
   host.settleActivation(0, completed('first done'))
-  await host.waitFor(() => host.startCalls.length === 2)
-  const secondCall = host.startCalls[1]
-  assert.equal(secondCall.childId, child.id)
-  assert.match(secondCall.prompt[0].text, /reply one/)
+  await host.waitFor(() => host.messageCalls.length === 1)
+  const secondCall = host.messageCalls[0]
+  assert.equal(secondCall.targetId, child.id)
+  assert.match(secondCall.content[0].text, /reply one/)
   assert.equal(host.storage.records('delegations')[0].execution.id, 'r-1-2')
   assert.equal(host.storage.records('delegations')[0].resumeQueue.length, 1)
 
   // Second execution ends; the second queued resume starts and keeps the same
   // delegation and child session with a third execution id.
   host.settleActivation(1, completed('second done'))
-  await host.waitFor(() => host.startCalls.length === 3)
-  assert.match(host.startCalls[2].prompt[0].text, /reply two/)
+  await host.waitFor(() => host.messageCalls.length === 2)
+  assert.match(host.messageCalls[1].content[0].text, /reply two/)
   assert.equal(host.storage.records('delegations')[0].execution.id, 'r-1-3')
   assert.equal(host.storage.records('delegations')[0].resumeQueue.length, 0)
 
@@ -226,12 +230,12 @@ test('resume revalidates the role and trust and rejects a deleted or untrusted r
   host.ctx.subagentLite.revokeRoleTrust({ roleName: 'reviewer', projectRoot: host.projectRoot })
   const before = host.facts()
   await expectLiteError(resume(), 'ROLE_UNAVAILABLE', /reviewer|trust|role/i)
-  assert.equal(host.startCalls.length, 1 + 1, 'no third start was attempted')
+  assert.equal(host.messageCalls.length, 1, 'no third execution was sent')
   assert.equal(host.facts().notifications, before.notifications)
 
   host.deleteRoleFile('project', 'reviewer.md')
   await expectLiteError(resume(), 'ROLE_UNAVAILABLE', /reviewer|role/i)
-  assert.equal(host.startCalls.length, 2)
+  assert.equal(host.messageCalls.length, 1)
 })
 
 test('resume rejects an unknown delegation, no child session, and cross-tree targets', async () => {
@@ -243,6 +247,7 @@ test('resume rejects an unknown delegation, no child session, and cross-tree tar
   await expectLiteError(host.callTool('AgentControl', { action: 'resume', delegation_id: receipt.delegation_id, message: 'x' }, rootB), 'CROSS_TREE_DENIED', /tree/i)
 
   // A delegation whose start was refused has no child session and is not resumable.
+  host.failNextStart(Object.assign(new Error('provider unavailable'), { name: 'SubagentError', code: 'HOST_UNAVAILABLE' }))
   const refused = await host.callTool('Agent', { ...AGENT_ARGS, name: 'refused' }, host.root)
   assert.equal(refused.status, 'failed')
   await expectLiteError(host.callTool('AgentControl', { action: 'resume', delegation_id: refused.delegation_id, message: 'x' }, host.root), 'NOT_RESUMABLE', /no child session/i)
@@ -289,13 +294,13 @@ test('a resume requested before the handoff end evidence is queued and starts wh
   assert.equal(queued.state, 'queued')
   assert.equal(queued.wait_reason, 'execution-active')
   assert.equal(queued.status, 'waiting-lead')
-  assert.equal(host.startCalls.length, 1, 'the same member is never run concurrently')
+  assert.equal(host.messageCalls.length, 0, 'the same member is never run concurrently')
   assert.equal(host.storage.records('delegations')[0].resumeQueue.length, 1)
 
   host.settleChild(child.id, { output: [], stopReason: 'completed' })
-  await host.waitFor(() => host.startCalls.length === 2)
-  assert.equal(host.startCalls[1].childId, child.id)
-  assert.match(host.startCalls[1].prompt[0].text, /Proceed now\./)
+  await host.waitFor(() => host.messageCalls.length === 1)
+  assert.equal(host.messageCalls[0].targetId, child.id)
+  assert.match(host.messageCalls[0].content[0].text, /Proceed now\./)
   await host.waitFor(() => host.storage.records('delegations')[0].execution.id === 'r-1-2')
   const record = host.storage.records('delegations')[0]
   assert.equal(record.status, 'running')

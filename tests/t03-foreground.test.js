@@ -81,22 +81,34 @@ test('a foreground failure returns the real diagnostic once without a notificati
   assert.equal(result.outcome, 'failure')
 })
 
-test('foreground delegation that cannot start immediately returns a typed capacity error with no side effects', async () => {
+test('foreground delegation at capacity returns an immediate background conversion receipt', async () => {
   const host = await loadedHost({ capacityLimit: 1 })
   const root = host.root
   const background = await host.callTool('Agent', { ...AGENT_ARGS, name: 'slot-holder' }, root)
   assert.equal(background.status, 'running')
-  const before = host.facts()
 
-  await expectLiteError(
-    host.callTool('Agent', { ...AGENT_ARGS, name: 'blocked-foreground', run_in_background: false }, root),
-    'CAPACITY_UNAVAILABLE',
-    /foreground|capacity|slot/i,
-  )
+  const receipt = await host.callTool('Agent', { ...AGENT_ARGS, name: 'blocked-foreground', run_in_background: false }, root)
+  assert.equal(receipt.delegation_id, 'd-2')
+  assert.equal(receipt.status, 'waiting-capacity')
+  assert.equal(receipt.background, true)
+  assert.equal(receipt.converted_to_background, true)
+  assert.equal(receipt.queue_reason, 'waiting-capacity')
+  assert.equal(receipt.next_actor, 'lite')
+  assert.match(receipt.message, /converted to background/i)
+  assert.equal(receipt.member_name, undefined)
+  assert.equal(host.activations.length, 1, 'no second child is created while the tree is full')
+  assert.equal(host.notifications.length, 0, 'the conversion itself is not a result notification')
+  const queued = host.storage.records('delegations').find(record => record.delegationId === 'd-2')
+  assert.equal(queued.status, 'waiting-capacity')
+  assert.equal(queued.request.foregroundConverted.reason, 'waiting-capacity')
 
-  assert.deepEqual(host.facts(), before, 'no record, child, or notification is created')
-  assert.equal(host.storage.records('delegations').length, 1)
-  assert.equal(host.startCalls.length, 1)
+  // The converted request later runs and delivers its result once as a
+  // background notification (there is no foreground waiter left).
+  host.settleActivation(0, completed('slot-holder done'))
+  await host.waitFor(() => host.activations.length === 2)
+  host.settleActivation(1, completed('converted work done'))
+  await host.waitFor(() => host.notifications.length === 2)
+  assert.match(notificationText(host.notifications[1]), /converted work done/)
 })
 
 test('background results are still delivered exactly once when a foreground delegation is also present', async () => {
@@ -119,13 +131,13 @@ test('background results are still delivered exactly once when a foreground dele
   assert.equal(notificationText(host.notifications[0]).includes('Foreground done.'), false)
 })
 
-test('foreground delegation that would need task dependencies fails explicitly without side effects', async () => {
+test('a task-bound request without the Teams board is rejected without side effects', async () => {
   const host = await loadedHost()
   const before = host.facts()
   await expectLiteError(
     host.callTool('Agent', { ...AGENT_ARGS, task_id: 'task-1', run_in_background: false }, host.root),
-    'DEPENDENCY_UNAVAILABLE',
-    /dependenc|foreground/i,
+    'TEAMS_UNAVAILABLE',
+    /team|board/i,
   )
   assert.deepEqual(host.facts(), before)
   assert.deepEqual(host.storage.records('delegations'), [])
