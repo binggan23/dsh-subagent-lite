@@ -53,19 +53,21 @@ test('task facts are re-read from the native board at submission and invalid tar
   assert.deepEqual(deleted.storage.records('delegations'), [])
 })
 
-test('a ready task-bound delegation starts without claiming the task itself', async () => {
+test('a ready task-bound delegation claims its task natively before business work and refreshes the snapshot', async () => {
   const host = await loadedHost({ teams: true })
   const receipt = await host.callTool('Agent', { ...AGENT_ARGS, task_id: 'task-1', name: 'task-worker' }, host.root)
   assert.equal(receipt.status, 'running')
   assert.equal(receipt.task_id, 'task-1')
-  assert.equal(receipt.task_revision, 1)
+  assert.equal(receipt.task_revision, 2, 'the receipt carries the claimed revision')
   const record = recordOf(host, receipt.delegation_id)
   assert.equal(record.task.teamTaskId, 'task-1')
-  assert.equal(record.task.revision, 1)
-  assert.equal(record.task.status, 'pending')
-  assert.equal(record.task.ownerId, null)
-  assert.equal(host.getTask('task-1').ownerId ?? null, null, 'Lite did not claim or reserve the task owner')
-  assert.equal(host.getTask('task-1').status, 'pending')
+  assert.equal(record.task.revision, 2, 'the persisted snapshot follows the native claim revision')
+  assert.equal(record.task.status, 'in_progress')
+  assert.equal(record.task.ownerId, receipt.child_session_id)
+  assert.equal(record.taskClaim.state, 'claimed')
+  assert.equal(host.getTask('task-1').ownerId, receipt.child_session_id, 'the child claimed the task under its own identity')
+  assert.equal(host.getTask('task-1').status, 'in_progress')
+  assert.equal(host.taskUpdates.some(update => update.action === 'claim' && update.ok), true)
 })
 
 test('duplicate concurrent accepted delegations for the same task are rejected', async () => {
@@ -123,7 +125,8 @@ test('a blocked task waits without capacity or an owner, and upstream completion
   host.settleActivation(0, completed('plain done'))
   await host.waitFor(() => recordOf(host, waiting.delegation_id).status === 'running')
   assert.equal(recordOf(host, waiting.delegation_id).member.name, 'reviewer')
-  assert.equal(host.getTask('task-2').ownerId ?? null, null, 'starting does not pre-claim the task owner')
+  assert.equal(host.getTask('task-2').ownerId, recordOf(host, waiting.delegation_id).childSessionId, 'the started member claims the task under its own identity')
+  assert.equal(host.getTask('task-2').status, 'in_progress')
 })
 
 test('a dependency-waiting request submitted first does not jump ahead of a ready request when its blocker completes', async () => {
