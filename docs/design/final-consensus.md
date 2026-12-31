@@ -20,6 +20,7 @@
 
 ## 交付物
 
+- [实现规格](../spec.md)
 - [架构设计](architecture.md)
 - [角色格式](role-format.md)
 - [工具契约](tool-contracts.md)

@@ -29,6 +29,8 @@ Before a grilling session, review prior answers and follow the [append-only log 
 
 Before changing the design, specification, implementation, or tests, read the [final consensus](docs/design/final-consensus.md) and [architecture index](docs/design/architecture.md). Follow its reading table to each affected contract and check the corresponding [acceptance criteria](docs/design/acceptance.md).
 
+The implementation source of truth is [the executable specification](docs/spec.md). After reading the final consensus and architecture index, read the relevant sections of the spec before changing implementation or tests. If the spec conflicts with an older design note, preserve the ADR rationale but follow the spec's explicit contract and record any required correction before coding.
+
 Before designing, implementing, reviewing, or testing UI, read the [frontend contract](docs/design/frontend.md) for permissions and behavior, then the [DSH design guide](DESIGN.md) and [desktop](docs/design/visual/delegations.png), [narrow-screen](docs/design/visual/compact.png), and [settings](docs/design/visual/settings.png) mockups. Check A18 in the acceptance matrix. The contract takes precedence over mockups.
 
 When a decision, term, or requirement is unclear, consult [the complete Grill log](docs/grilllog/2026-12-30-dsh-subagent-lite.md) before asking the user again. For DSH behavior or compatibility claims, read the [native-runtime research](docs/research/global-delegation.md) and [compatibility contract](docs/design/compatibility.md), then verify against the installed runtime. Use the [community comparison](docs/research/subagent-comparison.md) for alternatives, not as test evidence.
