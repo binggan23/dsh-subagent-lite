@@ -339,6 +339,11 @@ export function parseDelegationRecord(value) {
     }
   }
   if (value.resumeBaseStatus !== undefined) assertNullableString(value.resumeBaseStatus, 'resumeBaseStatus')
+  if (value.resumeRequestSeq !== undefined) {
+    if (!Number.isInteger(value.resumeRequestSeq) || value.resumeRequestSeq < 0) {
+      invalid('resumeRequestSeq', 'a non-negative integer')
+    }
+  }
   if (value.resumeBaseDelivery !== undefined && value.resumeBaseDelivery !== null) {
     const base = assertRecord(value.resumeBaseDelivery, 'resumeBaseDelivery')
     assertOneOf(base.state, DELIVERY_STATES, 'resumeBaseDelivery.state')
@@ -622,6 +627,7 @@ export function createDelegationRecord({ delegationId, treeId, role, lifetime, r
     resumeQueue: [],
     resumeBaseStatus: null,
     resumeBaseDelivery: null,
+    resumeRequestSeq: 0,
     taskReturns: [],
     evidence: [],
     transitions: [],

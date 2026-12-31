@@ -1460,6 +1460,7 @@ function createFakeStorage(options) {
   const writes = []
   const failureRules = []
   const openCalls = []
+  let writeHold = null
   const storage = {
     writes,
     openCalls,
@@ -1472,6 +1473,25 @@ function createFakeStorage(options) {
         remaining: rule.times ?? 1,
       })
       return storage
+    },
+    /**
+     * Pause the next matching write inside `put` after the service has already
+     * decided its record state. Tests use it to interleave a caller abort with
+     * an in-flight result write.
+     */
+    holdNextWrite(rule = {}) {
+      let release
+      let markStarted
+      const gate = new Promise((resolve) => { release = resolve })
+      const started = new Promise((resolve) => { markStarted = resolve })
+      writeHold = { table: rule.table, key: rule.key, gate, markStarted }
+      return {
+        started,
+        release: () => {
+          writeHold = null
+          release()
+        },
+      }
     },
     records(table) {
       const domain = currentDomain
@@ -1519,6 +1539,14 @@ function createFakeStorage(options) {
       },
       async put(key, value) {
         writes.push({ table: name, key, value: structuredClone(value) })
+        if (writeHold !== null
+          && (writeHold.table === undefined || writeHold.table === name)
+          && (writeHold.key === undefined || writeHold.key === key)) {
+          const hold = writeHold
+          writeHold = null
+          hold.markStarted()
+          await hold.gate
+        }
         const failure = nextFailure(name, key)
         if (failure !== undefined) {
           if (failure.applied) map.set(key, structuredClone(value))

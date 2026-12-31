@@ -162,6 +162,24 @@ function createHostPort(ctx, runtime = {}) {
       return { ok: true }
     },
 
+    /**
+     * Capability check for continuing an existing child session. Unlike a new
+     * start this needs the host sendMessage path and the tool boundaries, but
+     * no live provider (a Fork-origin session resumes without a fork provider).
+     */
+    checkResume() {
+      const tools = readService(ctx, 'tools')
+      const subagents = readService(ctx, 'subagents')
+      const toolBoundary = tools !== undefined
+        && typeof tools.guard === 'function'
+        && typeof tools.restrict === 'function'
+      const canSend = subagents !== undefined && typeof subagents.sendMessage === 'function'
+      if (!toolBoundary || !canSend) {
+        return { ok: false, code: 'CAPABILITY_UNAVAILABLE', message: 'The host cannot continue an existing child session safely because the subagent sendMessage path or tool boundaries are unavailable. Nothing was resumed.' }
+      }
+      return { ok: true }
+    },
+
     async projectRoot(caller, signal) {
       const workingDirectory = readService(ctx, 'workingDirectory')
       const agent = agentOf(caller)

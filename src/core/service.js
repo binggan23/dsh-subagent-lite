@@ -87,6 +87,23 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     return `${treeId}|${delegationId}|${executionId ?? ''}`
   }
 
+  /**
+   * Allocate a monotonically increasing per-delegation resume request id.
+   * Ids must never be reused while an earlier request is still queued or in
+   * flight: removal is by exact id, so a reused id could withdraw the wrong
+   * message. Older records without `resumeRequestSeq` fall back to the
+   * highest id still present in `resumeQueue`.
+   */
+  function reserveResumeRequestId(record) {
+    let max = Number.isInteger(record.resumeRequestSeq) ? record.resumeRequestSeq : 0
+    for (const entry of record.resumeQueue ?? []) {
+      const match = /^q-(\d+)$/.exec(typeof entry.requestId === 'string' ? entry.requestId : '')
+      if (match !== null) max = Math.max(max, Number(match[1]))
+    }
+    const seq = max + 1
+    return { requestId: `q-${seq}`, seq }
+  }
+
   function createWaiter(token, signal) {
     let resolve
     const promise = new Promise((done) => { resolve = done })
@@ -470,14 +487,14 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
   async function addQueueEntry(treeId, entry) {
     const tree = (await readTree(treeId)) ?? createTreeRecord(treeId, now())
     const added = enqueueReady(tree, entry)
-    if (!added.added) return tree
+    if (!added.added) return { ok: true, tree }
     try {
       await store.write(TABLES.trees, treeId, added.tree)
     } catch (error) {
       log('warn', `subagent-lite: could not persist the ready queue entry for ${entry.delegationId}`, error)
-      return tree
+      return { ok: false, tree }
     }
-    return added.tree
+    return { ok: true, tree: added.tree }
   }
 
   async function removeQueueEntry(treeId, delegationId) {
@@ -861,13 +878,20 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       log('warn', `subagent-lite: could not record the capacity wait for ${delegationId}`, error)
     }
     if (!queueEntryAdded && record.status !== STATUS.WAITING_CAPACITY) {
-      await addQueueEntry(treeId, {
+      const added = await addQueueEntry(treeId, {
         delegationId,
         kind: kind === 'resume' ? 'resume' : 'new',
         readyAt: back.waitReason?.readyAt ?? at,
         ...(kind === 'resume' && resumeEntry !== undefined ? { requestId: resumeEntry.requestId } : {}),
         at,
       })
+      if (!added.ok) {
+        // The record itself is the durable retry source: pump reconciliation
+        // re-adds a missing FIFO entry, and a failed write here must not
+        // strand the request silently.
+        log('warn', `subagent-lite: the ready queue entry for ${delegationId} was not persisted; scheduling a retry`)
+        schedulePump(treeId)
+      }
     }
     const settings = await readSettings()
     ensureReminder(back, settings)
@@ -882,6 +906,8 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     const at = now()
     const entry = { requestId, message, at }
     const base = structuredClone(record)
+    const requestedSeq = Number(/^q-(\d+)$/.exec(typeof requestId === 'string' ? requestId : '')?.[1] ?? 0)
+    base.resumeRequestSeq = Math.max(Number.isInteger(base.resumeRequestSeq) ? base.resumeRequestSeq : 0, requestedSeq)
     // The pending message text stays stored while the host call is in flight
     // and is cleared only after inbox acceptance (running) or on a terminal
     // failure/cancellation, so an interrupted send keeps what cannot be
@@ -1266,6 +1292,27 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       clearReminders(treeId, next.delegationId)
     }
 
+    // Reconcile missing ready-queue entries from the durable waiting records:
+    // a failed or interrupted FIFO write (or a crash between the record and
+    // tree writes) must never strand a waiting-capacity request. Adding an
+    // entry is idempotent, so an unknown-outcome write that landed is safe.
+    for (const record of records) {
+      if (record.status !== STATUS.WAITING_CAPACITY) continue
+      const treeNow = (await readTree(treeId)) ?? createTreeRecord(treeId, now())
+      const present = (treeNow.queue ?? []).some(entry => entry.delegationId === record.delegationId)
+      if (present) continue
+      const isResume = record.childSessionId !== null && record.childSessionId !== undefined
+      if (isResume && (record.resumeQueue ?? []).length === 0) continue
+      const at = now()
+      await addQueueEntry(treeId, {
+        delegationId: record.delegationId,
+        kind: isResume ? 'resume' : 'new',
+        readyAt: record.waitReason?.readyAt ?? at,
+        ...(isResume ? { requestId: record.resumeQueue[0].requestId } : {}),
+        at,
+      })
+    }
+
     // Phase B: dispatch the ready FIFO head(s).
     let guard = 0
     while (guard < 200) {
@@ -1616,7 +1663,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         }
         const result = await startNewAttempt({ caller, record: accepted, key, plan, direct: true, foreground })
         if (result.kind === 'started') {
-          if (foreground) return { kind: 'await', waiter, delegationId, treeId }
+          if (foreground) return { kind: 'await', waiter, delegationId, treeId, executionId }
           return { kind: 'receipt', receipt: receiptFromRecord(result.record) }
         }
         if (result.kind === 'capacity') {
@@ -1671,10 +1718,12 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     if (outcome.kind === 'await') {
       const settled = await outcome.waiter.promise
       if (settled !== null && typeof settled === 'object' && settled.aborted === true) {
-        const current = await store.read(TABLES.delegations, delegationKey(outcome.treeId, outcome.delegationId)) ?? null
-        return current === null
-          ? { delegation_id: outcome.delegationId, status: 'starting', background: true, next_actor: 'lite', message: 'The foreground wait was interrupted; the delegation continues and its result will be delivered once as a background notification.' }
-          : foregroundAbortedReceipt(current)
+        return handleForegroundAbort({
+          caller,
+          treeId: outcome.treeId,
+          delegationId: outcome.delegationId,
+          executionId: outcome.executionId,
+        })
       }
       return foregroundReceipt(settled)
     }
@@ -1692,7 +1741,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       return { kind: 'receipt', receipt: directOutcome.receipt }
     }
     if (current.status === STATUS.STARTING || current.status === STATUS.RUNNING) {
-      if (foreground) return { kind: 'await', waiter, delegationId: current.delegationId, treeId: current.treeId }
+      if (foreground) return { kind: 'await', waiter, delegationId: current.delegationId, treeId: current.treeId, executionId: current.execution.id }
       return { kind: 'receipt', receipt: receiptFromRecord(current) }
     }
     if (current.status === STATUS.FAILED) {
@@ -2125,7 +2174,31 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       return blocked
     }
 
-    if (foreground) return next
+    if (foreground) {
+      const waiter = waiters.get(endToken)
+      if (waiter !== undefined && waiter.resolved !== true) {
+        // Resolve the tool call's waiter while the tree lock is still held so
+        // a caller abort cannot slip between the result write and the
+        // single foreground delivery.
+        resolveWaiter(endToken, next)
+        return next
+      }
+      // The caller aborted the foreground wait while the result was being
+      // persisted (the waiter is already gone). The tool call can no longer
+      // deliver the result, so deliver it once to the Lead as a background
+      // notification instead of persisting an undelivered `received` state.
+      const fallback = {
+        ...next,
+        result: { ...next.result, notification: 'pending-delivery', notifiedAt: null },
+        updatedAt: now(),
+      }
+      try {
+        await store.write(TABLES.delegations, key, fallback)
+      } catch (error) {
+        log('warn', `subagent-lite: could not persist the fallback notification state for ${delegationId}`, error)
+      }
+      return deliverNotification(fallback, key, caller)
+    }
     return deliverNotification(next, key, caller)
   }
 
@@ -2394,7 +2467,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         if (current.status === STATUS.RUNNING || current.status === STATUS.STARTING) return resumeRunningReceipt(current, current.execution.id)
         return resumeReceiptAfterPump(treeId, record.delegationId, requestId, receipt)
       }
-      const requestId = `q-${(record.resumeQueue?.length ?? 0) + 1}`
+      const { requestId } = reserveResumeRequestId(record)
       const result = await startResumeAttempt({
         caller,
         record,
@@ -2476,13 +2549,17 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     const next = structuredClone(record)
     let appendedRequestId = null
     next.frozen = null
-    next.resumeBaseStatus = null
-    next.resumeBaseDelivery = null
+    if (!hasChild) {
+      next.resumeBaseStatus = null
+      next.resumeBaseDelivery = null
+    }
     next.updatedAt = at
     next.role = roleSnapshot(plan.role, plan.projectRoot)
     if (task !== null) next.task = { ...next.task, ...taskSnapshotOf(task, at) }
     if (hasChild && message !== '') {
-      appendedRequestId = `q-${(next.resumeQueue?.length ?? 0) + 1}`
+      const reservation = reserveResumeRequestId(next)
+      appendedRequestId = reservation.requestId
+      next.resumeRequestSeq = reservation.seq
       next.resumeQueue = [...(next.resumeQueue ?? []), { requestId: appendedRequestId, message, at }]
       next.resumeBaseStatus = record.resumeBaseStatus ?? record.status
       next.resumeBaseDelivery = record.resumeBaseDelivery ?? record.delivery
@@ -2560,7 +2637,9 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
   async function enqueueResumeBehindExecution(record, key, message) {
     const at = now()
     const next = structuredClone(record)
-    next.resumeQueue = [...(next.resumeQueue ?? []), { requestId: `q-${(next.resumeQueue?.length ?? 0) + 1}`, message, at }]
+    const { requestId, seq } = reserveResumeRequestId(next)
+    next.resumeRequestSeq = seq
+    next.resumeQueue = [...(next.resumeQueue ?? []), { requestId, message, at }]
     next.delivery = { ...next.delivery, state: 'pending-delivery', messageId: null, updatedAt: at }
     next.updatedAt = at
     try {
@@ -2574,7 +2653,9 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
   async function appendResumeMessage(record, key, message) {
     const at = now()
     const next = structuredClone(record)
-    next.resumeQueue = [...(next.resumeQueue ?? []), { requestId: `q-${(next.resumeQueue?.length ?? 0) + 1}`, message, at }]
+    const { requestId, seq } = reserveResumeRequestId(next)
+    next.resumeRequestSeq = seq
+    next.resumeQueue = [...(next.resumeQueue ?? []), { requestId, message, at }]
     next.delivery = { ...next.delivery, state: 'pending-delivery', messageId: null, updatedAt: at }
     next.updatedAt = at
     try {
@@ -2588,8 +2669,9 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
   async function enqueueResumeRequest(record, key, message, { reason }) {
     const at = now()
     const wasQueued = record.status === STATUS.WAITING_CAPACITY
-    const requestId = `q-${(record.resumeQueue?.length ?? 0) + 1}`
+    const { requestId, seq } = reserveResumeRequestId(record)
     const next = structuredClone(record)
+    next.resumeRequestSeq = seq
     if (record.status !== STATUS.WAITING_CAPACITY) {
       const transitioned = applyTransition(record, {
         to: STATUS.WAITING_CAPACITY,
@@ -2859,6 +2941,53 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     return cancelledResult
   }
 
+  /**
+   * Shared stop path for AgentControl stop and for interrupting a foreground
+   * wait. It persists `stopping` before the host interrupt and only asks the
+   * host to stop the exact execution. A rejected interrupt reverts to
+   * `running`; neither outcome releases capacity or ownership.
+   */
+  async function stopExecutionLocked({ record, key, caller, executionId, by = 'lead' }) {
+    if (record.execution.id !== executionId) return { state: 'stale', record }
+    if (record.status === STATUS.STOPPING) return { state: 'already-stopping', record }
+    if (record.status !== STATUS.RUNNING) return { state: 'not-running', record }
+    const at = now()
+    const stopping = applyTransition(record, {
+      to: STATUS.STOPPING,
+      at,
+      reason: 'stop-requested',
+      callerScope: 'lead',
+      evidence: { kind: 'stop-requested', ref: executionId },
+    }).record
+    stopping.stop = { executionId, requestedAt: at, requestedBy: by }
+    stopping.waitReason = { kind: 'stop-pending', since: at }
+    try {
+      await store.write(TABLES.delegations, key, stopping)
+    } catch (error) {
+      return { state: 'storage-failed', record, error }
+    }
+    try {
+      await host.interrupt(caller, record.childSessionId, executionId)
+    } catch (error) {
+      const reverted = applyTransition(stopping, {
+        to: STATUS.RUNNING,
+        at: now(),
+        reason: 'stop-request-failed',
+        callerScope: 'lite',
+        evidence: { kind: 'stop-request-failed', ref: errorCodeOf(error) },
+      }).record
+      reverted.stop = null
+      reverted.waitReason = null
+      try {
+        await store.write(TABLES.delegations, key, reverted)
+      } catch {
+        // The persisted stopping record stays; T06 reconciles.
+      }
+      return { state: 'interrupt-failed', record: reverted, error }
+    }
+    return { state: 'stopping', record: stopping }
+  }
+
   async function stop(input, caller) {
     assertLead(caller, 'stop executions')
     const treeId = caller.rootId
@@ -2867,51 +2996,24 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       if (input.executionId === undefined || input.executionId === null) {
         throw new LiteError('INVALID_ARGUMENT', 'stop requires execution_id: it targets one specific active execution, for example {"action":"stop","delegation_id":"d-1","execution_id":"r-1-1"}. Nothing was changed.')
       }
-      if (record.execution.id !== input.executionId) {
+      const key = delegationKey(treeId, record.delegationId)
+      const outcome = await stopExecutionLocked({ record, key, caller, executionId: input.executionId, by: 'lead' })
+      if (outcome.state === 'stale') {
         throw new LiteError('STALE_EXECUTION', `Execution ${input.executionId} is not the current execution of delegation ${record.delegationId} (current: ${record.execution.id ?? 'none'}). Nothing was stopped and no newer execution or other member was affected.`)
       }
-      const key = delegationKey(treeId, record.delegationId)
-      if (record.status === STATUS.STOPPING) {
+      if (outcome.state === 'storage-failed') {
+        throw new LiteError('STORAGE_WRITE_FAILED', `Could not record the stop request for ${record.delegationId} (${describeError(outcome.error)}); the host interrupt was not sent.`, { cause: outcome.error })
+      }
+      if (outcome.state === 'interrupt-failed') {
+        throw new LiteError('INTERRUPT_FAILED', `The host rejected the stop request for execution ${input.executionId}: ${describeError(outcome.error)}. Nothing was stopped.`, { cause: outcome.error })
+      }
+      if (outcome.state === 'already-stopping') {
         return stopReceipt(record, 'stopping', `Stop was already requested for execution ${input.executionId}; it is still stopping and end evidence has not arrived. Capacity and ownership remain with this execution.`)
       }
-      if (record.status !== STATUS.RUNNING) {
+      if (outcome.state === 'not-running') {
         throw new LiteError('NOT_RUNNING', `Delegation ${record.delegationId} is ${record.status}; there is no running execution ${input.executionId} to stop. Nothing was changed.`)
       }
-      const at = now()
-      const stopping = applyTransition(record, {
-        to: STATUS.STOPPING,
-        at,
-        reason: 'stop-requested',
-        callerScope: 'lead',
-        evidence: { kind: 'stop-requested', ref: input.executionId },
-      }).record
-      stopping.stop = { executionId: input.executionId, requestedAt: at, requestedBy: 'lead' }
-      stopping.waitReason = { kind: 'stop-pending', since: at }
-      try {
-        await store.write(TABLES.delegations, key, stopping)
-      } catch (error) {
-        throw new LiteError('STORAGE_WRITE_FAILED', `Could not record the stop request for ${record.delegationId} (${describeError(error)}); the host interrupt was not sent.`, { cause: error })
-      }
-      try {
-        await host.interrupt(caller, record.childSessionId, input.executionId)
-      } catch (error) {
-        const reverted = applyTransition(stopping, {
-          to: STATUS.RUNNING,
-          at: now(),
-          reason: 'stop-request-failed',
-          callerScope: 'lite',
-          evidence: { kind: 'stop-request-failed', ref: errorCodeOf(error) },
-        }).record
-        reverted.stop = null
-        reverted.waitReason = null
-        try {
-          await store.write(TABLES.delegations, key, reverted)
-        } catch {
-          // The persisted stopping record stays; T06 reconciles.
-        }
-        throw new LiteError('INTERRUPT_FAILED', `The host rejected the stop request for execution ${input.executionId}: ${describeError(error)}. Nothing was stopped.`, { cause: error })
-      }
-      return stopReceipt(stopping, 'stopping', `Stop requested for execution ${input.executionId} of delegation ${record.delegationId}. A successful interrupt request is not end evidence: it remains stopping and keeps capacity and ownership until the host confirms the execution ended.`)
+      return stopReceipt(outcome.record, 'stopping', `Stop requested for execution ${input.executionId} of delegation ${record.delegationId}. A successful interrupt request is not end evidence: it remains stopping and keeps capacity and ownership until the host confirms the execution ended.`)
     })
   }
 
@@ -3317,9 +3419,15 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       throw new LiteError('MODEL_UNAVAILABLE', `Could not validate the model selection for continuation: ${describeError(error)}`, { cause: error })
     }
     const provider = record.request?.inheritContext === true ? 'fork' : 'spawn'
-    const capability = host.checkStart({ provider, inheritContext: provider === 'fork', needsAgentOptions: modelPlan.agentOptions !== undefined })
-    if (capability !== null && capability.ok === false) {
-      throw new LiteError(capability.code ?? 'CAPABILITY_UNAVAILABLE', capability.message ?? 'The host cannot continue this execution safely.', { cause: undefined })
+    // A continuation is delivered with `sendMessage` into the existing child
+    // session, not with a new provider activation: a Fork-origin session can
+    // resume even when no live fork provider remains. Only NEW Fork starts
+    // require the fork provider (checked by resolveNewPlan / acceptance).
+    if (typeof host.checkResume === 'function') {
+      const resumeCapability = host.checkResume()
+      if (resumeCapability !== null && resumeCapability.ok === false) {
+        throw new LiteError(resumeCapability.code ?? 'CAPABILITY_UNAVAILABLE', resumeCapability.message ?? 'The host cannot continue an existing child session safely.')
+      }
     }
     const grant = {
       tools: role.scope.tools.mode === 'inherit' ? null : new Set(role.scope.tools.names),
@@ -3697,7 +3805,45 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     }
   }
 
-  function foregroundAbortedReceipt(record) {
+  /**
+   * A foreground wait interrupted by the caller (tool abort) only requests a
+   * stop of the matching execution: it never stops the background or any
+   * other member. Ownership and capacity stay with the execution until end
+   * evidence; the real outcome is then delivered once as a background notice.
+   */
+  async function handleForegroundAbort({ caller, treeId, delegationId, executionId }) {
+    const key = delegationKey(treeId, delegationId)
+    return withTreeLock(treeId, async () => {
+      let record
+      try {
+        record = await store.read(TABLES.delegations, key)
+      } catch (error) {
+        log('warn', `subagent-lite: could not read ${delegationId} after a foreground wait was interrupted`, error)
+        return { delegation_id: delegationId, status: 'unknown', background: true, next_actor: 'lead', message: 'The foreground wait was interrupted and the delegation state could not be read; verify with AgentControl status. Nothing else was stopped.' }
+      }
+      if (record === undefined || record === null) {
+        return { delegation_id: delegationId, status: 'unknown', background: true, next_actor: 'lead', message: 'The foreground wait was interrupted but the delegation record was not found; nothing else was stopped.' }
+      }
+      if (record.execution.id !== executionId) {
+        // The execution already moved on; never stop a newer execution.
+        return foregroundAbortedReceipt(record)
+      }
+      if (record.status === STATUS.RUNNING || record.status === STATUS.STOPPING) {
+        const outcome = await stopExecutionLocked({ record, key, caller, executionId, by: 'lead' })
+        if (outcome.state === 'stopping' || outcome.state === 'already-stopping') {
+          return foregroundStopReceipt(outcome.record ?? record, outcome.state === 'already-stopping')
+        }
+        if (outcome.state === 'interrupt-failed' || outcome.state === 'storage-failed') {
+          log('warn', `subagent-lite: could not stop execution ${executionId} after a foreground wait was interrupted`, outcome.error)
+          return foregroundAbortedReceipt(outcome.record ?? record, outcome.state === 'interrupt-failed')
+        }
+        return foregroundAbortedReceipt(outcome.record ?? record)
+      }
+      return foregroundAbortedReceipt(record)
+    })
+  }
+
+  function foregroundStopReceipt(record, already) {
     const receipt = {
       delegation_id: record.delegationId,
       status: record.status,
@@ -3705,7 +3851,31 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       lifetime: record.lifetime,
       background: true,
       next_actor: nextActorOf(record.status),
-      message: `The foreground wait for delegation ${record.delegationId} was interrupted; the delegation is still ${record.status} and will deliver its result once as a background notification.`,
+      execution_id: record.execution.id,
+      wait_reason: 'stop-pending',
+      message: already
+        ? `The foreground wait for delegation ${record.delegationId} was interrupted; stop was already requested for execution ${record.execution.id}. It remains stopping, keeps capacity and ownership, and its real outcome will be delivered once as a background notification.`
+        : `The foreground wait for delegation ${record.delegationId} was interrupted; stop was requested for execution ${record.execution.id}. It remains stopping and keeps capacity and task ownership until the host confirms the end; its real outcome will be delivered once as a background notification.`,
+    }
+    if (record.member.name !== null) receipt.member_name = record.member.name
+    if (record.childSessionId !== null) receipt.child_session_id = record.childSessionId
+    return receipt
+  }
+
+  function foregroundAbortedReceipt(record, stopRejected = false) {
+    const hasResult = record.result !== null && record.result !== undefined && record.result.version > 0
+    const receipt = {
+      delegation_id: record.delegationId,
+      status: record.status,
+      role: record.role.name,
+      lifetime: record.lifetime,
+      background: true,
+      next_actor: nextActorOf(record.status),
+      message: stopRejected
+        ? `The foreground wait for delegation ${record.delegationId} was interrupted but the host rejected the stop request; the execution continues and its result will be delivered once as a background notification.`
+        : hasResult
+          ? `The foreground wait for delegation ${record.delegationId} was interrupted; the delegation is already ${record.status} and its outcome is delivered once as a background notification.`
+          : `The foreground wait for delegation ${record.delegationId} was interrupted; the delegation is ${record.status} and its result will be delivered once as a background notification.`,
     }
     if (record.member.name !== null) receipt.member_name = record.member.name
     if (record.childSessionId !== null) receipt.child_session_id = record.childSessionId
