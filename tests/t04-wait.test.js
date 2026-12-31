@@ -414,3 +414,42 @@ test('cancelling a frozen queued cold resume withdraws only the resume and keeps
   assert.equal(treeOf(host, root).queue.length, 0)
   assert.equal(host.messageCalls.length, 0)
 })
+
+test('confirming a frozen queued resume preserves its base status and delivery for a later cancel', async () => {
+  const host = await loadedHost({ capacityLimit: 1, manualTime: true })
+  const root = host.root
+  const first = await host.callTool('Agent', { ...AGENT_ARGS, name: 'worker' }, root)
+  const child = host.activations[0].child
+  await host.callTool('AgentControl', { action: 'handoff', question: 'Decide.' }, child)
+  host.settleChild(child.id, { output: [], stopReason: 'completed' })
+  await host.waitFor(() => host.storage.records('delegations')[0].handoff.endedAt !== null)
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'blocker' }, root)
+  await host.callTool('AgentControl', { action: 'resume', delegation_id: first.delegation_id, message: 'held message' }, root)
+  const oldRoot = host.projectRoot
+  host.setProjectRoot('/fake/other-project')
+  host.clock.advance(5 * 60 * 1000)
+  await host.waitFor(() => recordOf(host, 'd-1').status === 'frozen')
+  const frozen = recordOf(host, 'd-1')
+  assert.equal(frozen.resumeBaseStatus, 'waiting-lead')
+  assert.equal(frozen.resumeBaseDelivery.state, 'received')
+  host.setProjectRoot(oldRoot)
+
+  host.clock.advance(1000)
+  const confirmed = await host.callTool('AgentControl', { action: 'resume', delegation_id: 'd-1' }, root)
+  assert.equal(confirmed.state, 'queued', 'the blocker still holds the only slot')
+  const requeued = recordOf(host, 'd-1')
+  assert.equal(requeued.resumeBaseStatus, 'waiting-lead', 'confirmation without a message preserves the base status')
+  assert.equal(requeued.resumeBaseDelivery.state, 'received', 'confirmation without a message preserves the base delivery')
+  assert.equal(requeued.resumeQueue.length, 1)
+
+  const cancel = await host.callTool('AgentControl', { action: 'cancel', delegation_id: 'd-1' }, root)
+  assert.equal(cancel.state, 'cancelled')
+  assert.equal(cancel.cancellation, 'queued-resume')
+  const withdrawn = recordOf(host, 'd-1')
+  assert.equal(withdrawn.status, 'waiting-lead', 'cancel restores the original base status, not pending-acceptance')
+  assert.equal(withdrawn.delivery.state, 'received', 'cancel restores the original delivery state, not pending-delivery')
+  assert.equal(withdrawn.childSessionId, child.id)
+  assert.equal(withdrawn.resumeQueue.length, 0)
+  assert.equal(treeOf(host, root).queue.length, 0)
+  assert.equal(host.messageCalls.length, 0)
+})
