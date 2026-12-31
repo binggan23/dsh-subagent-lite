@@ -136,6 +136,11 @@ test('stop requests the host interrupt for the matching execution and waits for 
   assert.equal(host.subagents.capacityOf(root).running, 1, 'capacity is still held while stopping')
   assert.equal(host.facts().activations, before.activations)
 
+  // Repeating the same stop is idempotent and does not interrupt twice.
+  const repeated = await host.callTool('AgentControl', { action: 'stop', delegation_id: 'd-1', execution_id: receipt.execution_id }, root)
+  assert.equal(repeated.state, 'stopping')
+  assert.equal(host.interruptCalls.length, 1)
+
   const status = await host.callTool('AgentControl', { action: 'status', delegation_id: 'd-1' }, root)
   assert.equal(status.delegation.status, 'stopping')
   const result = await host.callTool('AgentControl', { action: 'result', delegation_id: 'd-1' }, root)

@@ -522,14 +522,21 @@ export function createLiteService({ clock, store, host, roles, log = () => {} })
 
   function pickBase(stored, fallback) {
     if (stored === undefined || stored === null) return fallback
+    // A record whose current execution is already a different (newer) one is
+    // authoritative over this execution's fallback. Only a stale `starting`
+    // record for the *same* execution is older than the in-memory running
+    // record (the running write may have failed after creation).
+    if (stored.execution.id !== null && stored.execution.id !== undefined
+      && fallback !== undefined && fallback !== null
+      && stored.execution.id !== fallback.execution.id) {
+      return stored
+    }
     if (stored.result.version > 0) {
       // A newer execution in progress is always the newer record, even when
       // its result version is still the previous one.
-      if (fallback !== undefined && fallback !== null && stored.execution.id !== fallback.execution.id) return stored
       return stored
     }
     if (stored.status === STATUS.RUNNING
-      || stored.status === STATUS.STARTING
       || stored.status === STATUS.STOPPING
       || stored.status === STATUS.WAITING_LEAD
       || stored.status === STATUS.PENDING_ACCEPTANCE || stored.status === STATUS.FAILED

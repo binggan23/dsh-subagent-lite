@@ -264,7 +264,7 @@ test('resume resets the per-execution max_steps budget instead of carrying the e
   host.settleChild(child.id, { output: [], stopReason: 'completed' })
   await host.waitFor(() => typeof host.storage.records('delegations')[0].handoff.endedAt === 'number')
 
-  const resumed = await host.callTool('AgentControl', { action: 'resume', delegation_id: receipt.delegation_id, message: 'Yes, continue.' }, host.root)
+  const resumed = await host.callTool('AgentControl', { action: 'resume', delegation_id: receipt.delegation_id, question: 'Yes, continue.' }, host.root)
   assert.equal(resumed.state, 'running')
   assert.equal(resumed.execution_id, 'r-1-2')
 
@@ -278,4 +278,27 @@ test('resume resets the per-execution max_steps budget instead of carrying the e
   assert.equal(record.status, 'pending-acceptance')
   assert.equal(record.result.outcome, 'success')
   assert.equal(record.execution.id, 'r-1-2')
+})
+
+test('a resume requested before the handoff end evidence is queued and starts when the host confirms the end', async () => {
+  const host = await loadedHost()
+  const { receipt, child } = await started(host)
+  await host.callTool('AgentControl', { action: 'handoff', question: 'Proceed?' }, child)
+
+  const queued = await host.callTool('AgentControl', { action: 'resume', delegation_id: receipt.delegation_id, message: 'Proceed now.' }, host.root)
+  assert.equal(queued.state, 'queued')
+  assert.equal(queued.wait_reason, 'execution-active')
+  assert.equal(queued.status, 'waiting-lead')
+  assert.equal(host.startCalls.length, 1, 'the same member is never run concurrently')
+  assert.equal(host.storage.records('delegations')[0].resumeQueue.length, 1)
+
+  host.settleChild(child.id, { output: [], stopReason: 'completed' })
+  await host.waitFor(() => host.startCalls.length === 2)
+  assert.equal(host.startCalls[1].childId, child.id)
+  assert.match(host.startCalls[1].prompt[0].text, /Proceed now\./)
+  await host.waitFor(() => host.storage.records('delegations')[0].execution.id === 'r-1-2')
+  const record = host.storage.records('delegations')[0]
+  assert.equal(record.status, 'running')
+  assert.equal(record.resumeQueue.length, 0)
+  assert.equal(record.execution.history[0].outcome, 'handoff')
 })
