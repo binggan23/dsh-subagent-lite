@@ -1,0 +1,30 @@
+{
+  "name": "dsh-subagent-lite",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Managed delegation layer for DSH subagents: roles, stable delegation ids, reliable background results, and status control.",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "src",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test \"tests/*.test.js\""
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
