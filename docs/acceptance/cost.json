@@ -2,7 +2,7 @@
   "method": {
     "host": "fake host (tests/fake-host.js) with the real plugin code (index.js -> src/host/plugin.js)",
     "tool_definitions": "the definitions actually visible to the Lead agent after registration, read via ctx.tools.getAll() and ctx.visibleToolNames(root); priced as the canonical request tool list {name, description, parameters}",
-    "prompt_sections": "the system-prompt sections actually registered by the plugin for the Lead (subagent-lite:managed-entry), read via host.assembleSystemPrompt(root)",
+    "prompt_sections": "the system-prompt text actually attributable to the plugin for the Lead, read via host.assembleSystemPrompt(root): the corrected `team:policy` text this plugin registers on the managed Agent’s own scope (B2). It REPLACES the native Teams policy of the same name rather than adding a section beside it, so this number is not an addition to the native prompt.",
     "estimator": "installed host @deepseek-ai/dsh-token-meter/estimate (estimateSystemMessage + estimateToolsTokens); resolved relative to the running node binary, not recorded as a local path",
     "estimator_constants": {
       "chars_per_token": 4,
@@ -91,17 +91,17 @@
       "tool_definition_chars": 10423,
       "tool_definition_tokens": 2610,
       "lite_prompt_sections": 1,
-      "lite_prompt_chars": 667,
-      "lite_prompt_tokens": 171,
-      "total_first_request_tokens": 2781,
-      "surface_digest": "4206ae4837de85ba",
+      "lite_prompt_chars": 970,
+      "lite_prompt_tokens": 247,
+      "total_first_request_tokens": 2857,
+      "surface_digest": "35eea3fa5c5bd1c2",
       "lite_tool_names": [
         "Agent",
         "AgentControl"
       ],
       "lite_tool_tokens": 2213,
       "lite_tool_chars": 8836,
-      "lite_attributable_tokens": 2384,
+      "lite_attributable_tokens": 2460,
       "visible_tool_names": [
         "Agent",
         "AgentControl",
@@ -125,8 +125,8 @@
         "subagent",
         "subagent_fork"
       ],
-      "total_tokens": 2781,
-      "net_delta_vs_disabled": 2336
+      "total_tokens": 2857,
+      "net_delta_vs_disabled": 2412
     },
     {
       "configuration": "100-custom-roles",
@@ -151,17 +151,17 @@
       "tool_definition_chars": 10423,
       "tool_definition_tokens": 2610,
       "lite_prompt_sections": 1,
-      "lite_prompt_chars": 667,
-      "lite_prompt_tokens": 171,
-      "total_first_request_tokens": 2781,
-      "surface_digest": "4206ae4837de85ba",
+      "lite_prompt_chars": 970,
+      "lite_prompt_tokens": 247,
+      "total_first_request_tokens": 2857,
+      "surface_digest": "35eea3fa5c5bd1c2",
       "lite_tool_names": [
         "Agent",
         "AgentControl"
       ],
       "lite_tool_tokens": 2213,
       "lite_tool_chars": 8836,
-      "lite_attributable_tokens": 2384,
+      "lite_attributable_tokens": 2460,
       "visible_tool_names": [
         "Agent",
         "AgentControl",
@@ -185,8 +185,8 @@
         "subagent",
         "subagent_fork"
       ],
-      "total_tokens": 2781,
-      "net_delta_vs_disabled": 2336
+      "total_tokens": 2857,
+      "net_delta_vs_disabled": 2412
     }
   ],
   "discovery": {
@@ -231,7 +231,7 @@
       "notification_chars": 434,
       "child_prompt_chars": 14,
       "role_body_in_lead_context": false,
-      "lead_context_chars": 1953,
+      "lead_context_chars": 2256,
       "llm_calls": {},
       "no_completion_api_on_host": true
     },
@@ -242,7 +242,7 @@
       "notification_chars": 427,
       "child_prompt_chars": 94,
       "role_body_in_lead_context": false,
-      "lead_context_chars": 1918,
+      "lead_context_chars": 2221,
       "llm_calls": {},
       "no_completion_api_on_host": true
     }

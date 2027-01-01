@@ -79,7 +79,7 @@ After a crash (process death) and a restart over the same durable store:
 tools (all) 16, Agent/AgentControl
 0/0, guards
 0, listeners 0, routes
-0, prompt sections 0,
+0, prompt sections 1,
 timers 0; after the restart: tools
 18, guards 2, listeners
 13, routes 2, prompt
@@ -97,6 +97,8 @@ Checks:
 | timers stable | true |
 | unload clears plugin registrations | true |
 | crash clears plugin registrations | true |
+| crash retains agent scoped policy | true |
+| restart adopts instead of stacking | true |
 | restart restores same counts | true |
 
 ## Checks

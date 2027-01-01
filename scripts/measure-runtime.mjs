@@ -60,9 +60,16 @@ function countBy(items, keyOf) {
 
 /** Counts of every registration surface the plugin owns. */
 function surfaceCounts(host) {
-  const sections = typeof host.ctx.systemPrompt?.sections === 'function'
+  // Plugin-global sections plus the per-Agent scope sections it registers (the
+  // B2 `team:policy` override lives on each managed Agent's own scope, so it is
+  // this plugin's surface even though `sections()` only lists the global layer).
+  const globalSections = typeof host.ctx.systemPrompt?.sections === 'function'
     ? host.ctx.systemPrompt.sections().map(section => section.name)
     : []
+  const scopedSections = typeof host.ctx.systemPrompt?.agentScopedSections === 'function'
+    ? host.roots.flatMap(root => host.ctx.systemPrompt.agentScopedSections(root).map(section => section.name))
+    : []
+  const sections = [...globalSections, ...scopedSections]
   return {
     tools: {
       total: host.toolNames().length,
@@ -74,6 +81,11 @@ function surfaceCounts(host) {
     routes: host.fetchRoutes.size,
     prompt_sections: sections.length,
     prompt_section_names: sections,
+    // Split so a cycle check can state the real contract: a plugin unload or a
+    // process crash clears the plugin's OWN (global) registrations, while an
+    // Agent-scoped registration belongs to the Agent's fiber and survives it.
+    prompt_sections_global: globalSections.length,
+    prompt_sections_agent_scoped: scopedSections.length,
     timers: host.scheduler.pendingCount(),
   }
 }
@@ -173,7 +185,8 @@ async function cycleMeasurements() {
   const stable = (key) => enabled.every(item => JSON.stringify(item[key]) === JSON.stringify(enabled[0][key]))
   const shapeOf = item => ({ ...item, round: undefined })
   const cleanOnDisable = disabled.every(item => item.tools.agent === 0 && item.tools.agent_control === 0
-    && item.guards === 0 && item.routes === 0 && item.prompt_sections === 0 && item.timers === 0)
+    && item.guards === 0 && item.routes === 0 && item.prompt_sections === 0
+    && item.prompt_sections_agent_scoped === 0 && item.timers === 0)
   return {
     cycles: CYCLES,
     enabled,
@@ -188,7 +201,14 @@ async function cycleMeasurements() {
       prompt_section_count_stable: stable('prompt_sections'),
       timers_stable: stable('timers'),
       unload_clears_plugin_registrations: cleanOnDisable,
-      crash_clears_plugin_registrations: afterCrash.tools.agent === 0 && afterCrash.guards === 0 && afterCrash.routes === 0 && afterCrash.prompt_sections === 0,
+      // A crash clears what the plugin itself registered. The Agent-scoped Teams
+      // policy belongs to the still-live Agent's fiber (exactly like the
+      // agent-scoped role restrictions), so it is retained and then adopted by
+      // the restart instead of being stacked — see the restart row below.
+      crash_clears_plugin_registrations: afterCrash.tools.agent === 0 && afterCrash.guards === 0 && afterCrash.routes === 0 && afterCrash.prompt_sections_global === 0,
+      crash_retains_agent_scoped_policy: afterCrash.prompt_sections_agent_scoped === enabled[0].prompt_sections_agent_scoped,
+      restart_adopts_instead_of_stacking: afterRestart.prompt_sections === enabled[0].prompt_sections
+        && afterRestart.prompt_sections_agent_scoped === enabled[0].prompt_sections_agent_scoped,
       restart_restores_same_counts: JSON.stringify(shapeOf(afterRestart)) === JSON.stringify(shapeOf({ ...surfaceCounts(host), round: enabled[0].round })),
     },
   }

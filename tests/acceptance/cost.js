@@ -114,12 +114,33 @@ export function measureSurface({ tools, promptTexts, estimator, label }) {
   }
 }
 
-/** The Lite-owned prompt section texts currently registered for an agent. */
+/**
+ * The Lite-owned prompt text one agent actually reads.
+ *
+ * B2 replaced the additive `subagent-lite:*` section with a same-name
+ * `team:policy` override on the Agent's own scope. So the attributable text is
+ * no longer a section added beside the native one: it is the corrected Teams
+ * policy that REPLACES the native text for a managed Agent, and only while
+ * Teams is enabled for it. A managed Agent with Teams off contributes nothing.
+ * @param {object} host - the fake host.
+ * @param {object} agent - the Agent whose prompt is measured.
+ * @returns {string[]} the Lite-attributable section texts.
+ */
 export function litePromptTexts(host, agent) {
-  return host
-    .assembleSystemPrompt(agent)
-    .filter(section => section.name.startsWith('subagent-lite'))
-    .map(section => section.text)
+  const sections = host.assembleSystemPrompt(agent)
+  const attributable = []
+  for (const section of sections) {
+    if (section.name.startsWith('subagent-lite')) {
+      attributable.push(section.text)
+      continue
+    }
+    // The Teams policy is Lite's text only when Lite registered the override on
+    // this Agent's own scope; the native global section is not Lite's surface.
+    if (section.name === 'team:policy' && host.ctx.systemPrompt.agentScopedSections(agent).some(item => item.name === 'team:policy')) {
+      attributable.push(section.text)
+    }
+  }
+  return attributable
 }
 
 /** The tool definitions the plugin itself registered (not the native ones). */

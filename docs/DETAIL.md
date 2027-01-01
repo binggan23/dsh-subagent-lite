@@ -28,6 +28,7 @@ Subagent lite gives a DSH Lead one managed way to hand work to subagents and get
 - The delegation is saved before the host starts a subagent. If saving definitely fails, nothing starts. If the save outcome is unknown, the delegation stays in `needs-verification` and nothing starts; verify before retrying.
 - Only the tree root (the Lead) may create delegations or query/manage this tree. Subagents cannot delegate recursively or see another tree's delegations.
 - A delegation waiting for creation shows no member name or child session; identifiers appear only after the host creates them.
+- While managed mode hides the native `subagent`/`subagent_fork` entry, every managed Agent (the Lead and each descendant) reads a Teams policy whose one stale sentence names the real owner sources — the `member_name` returned by `Agent`, a name from `list_agents`, or an existing task's owner — instead of the hidden tools. It is the native `team:policy` section replaced in that Agent's own scope, so there is one Teams statement, not two; the rest of the native text is unchanged, it renders nothing when Teams is not enabled for that Agent, and unloading restores the native section.
 - If the host lacks the subagent service, a continuable spawn provider, enforced tool boundaries, or reliable storage, Subagent lite takes no action and leaves the native entry as it was.
 
 ## Current limits
