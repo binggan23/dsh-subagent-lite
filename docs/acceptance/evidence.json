@@ -44,7 +44,7 @@
   "status_counts": {
     "pass": 30
   },
-  "unverified_parts": 6,
+  "unverified_parts": 7,
   "compat": {
     "skipped": false,
     "evaluator": "installed host evaluatePluginCompatibility (dsh-app-boot)",
@@ -1451,7 +1451,7 @@
       "title": "Disable/upgrade-failure/uninstall: no replacement creation entry, no auto re-dispatch, no permission widening; cleanup blocks on unresolved work and preserves native facts",
       "group": "acceptance",
       "source": "A19 / Q72–73",
-      "pass_condition": "Unload refuses new work and restores native tools; a failed storage open registers nothing and keeps data; cleanup is blocked while unresolved; native sessions and role files are never deleted",
+      "pass_condition": "Unload refuses new work and restores native tools; a failed storage open registers nothing and keeps data; cleanup is blocked while unresolved; native sessions and role files are never deleted; a Spawn child records a Lite preset that is unregistered on unload, so its cold resume is refused instead of running wider",
       "host": {
         "dsh": "0.4.0-rc.2",
         "kind": "research-environment",
@@ -1470,6 +1470,13 @@
       ],
       "tasks": [],
       "native_actions": [
+        {
+          "action": "cold-resume-refused",
+          "detail": {
+            "preset": "lite:standard",
+            "reason": "agent preset is unavailable"
+          }
+        },
         {
           "action": "unload",
           "detail": {
@@ -1499,12 +1506,12 @@
             "start_calls": 2,
             "continuation_sends": 0,
             "cold_resumes": 0,
-            "interrupts": 2,
+            "interrupts": 1,
             "activations": 2,
             "task_updates": [],
-            "notifications": 0,
+            "notifications": 1,
             "agents_created": 3,
-            "storage_writes": 11,
+            "storage_writes": 13,
             "business_side_effects": {
               "writes": 0,
               "commands": 0,
@@ -1517,14 +1524,19 @@
         }
       ],
       "observed": [
+        "unload unregistered the derived preset, so a cold resume of that child was refused with no native start",
         "unload removed Lite registrations and restored the native entry; the live child kept its role constraint",
         "failed upgrade registered nothing, left the native entry intact and did not overwrite data",
         "cleanup was blocked by unresolved work and deleted no native session, task or role file"
       ],
       "unverified": [
         {
-          "part": "Cold resume of a disposed managed child after unload keeps the recorded role grant",
-          "reason": "release blocker B1: the loaded host has no post-restore restriction hook for an unloaded plugin (tests/t09-lifecycle.test.js pins the gap)"
+          "part": "Cold resume of a disposed SUBAGENT-LITE SPAWN child after unload keeps the recorded role grant on a real host",
+          "reason": "the fail-closed path is verified on the fake host (tests/t11-preset-protection.test.js, and this scenario), but the formal 0.4.x real-uninstall run is still unverified"
+        },
+        {
+          "part": "Cold resume of a FORK child after unload keeps the recorded role grant",
+          "reason": "release blocker B1 (Fork half): a fork provider sets agentPreset:false, so a Fork cannot carry the Lite preset; every Fork receipt/status now warns instead (fork_protection_warning)"
         },
         {
           "part": "Hot disable/upgrade/uninstall inside a real host process",
@@ -1532,7 +1544,7 @@
         }
       ],
       "status": "pass",
-      "reason": "reachable pass conditions verified; 2 part(s) unverified in this environment"
+      "reason": "reachable pass conditions verified; 3 part(s) unverified in this environment"
     },
     {
       "scenario": "W",

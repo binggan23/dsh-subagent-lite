@@ -19,7 +19,7 @@ loader).
 - Suite: `tests/t10-acceptance.test.js` (30 scenarios: A01–A19, the
   cross-module walkthrough `W`, the failure branch `F`, the
   cancellation/reassignment branch `C`, and the regression matrix `R1`–`R8`).
-- Result: **30 pass, 0 fail, 6 unverified parts recorded with reasons.** Every
+- Result: **30 pass, 0 fail, 7 unverified parts recorded with reasons.** Every
   unverified part is a live-host/live-client or formal-0.4.x behaviour; none is
   counted as a pass.
 - Full suite at the final review-fix head: **446 tests pass** (the T10 suite
@@ -59,7 +59,7 @@ no machine-specific ids: random fake-host session ids are stored as
 | A16 | interrupt before acceptance (reject); after native accept (needs-verification/adopt); result write (restore) | **pass** | — |
 | A17 | Teams off / project change / authorization loss freeze only affected work; Lead confirm; hidden trees/sessions | **pass** | — |
 | A18 | panel + settings entries independent; no model trust path; user route refuses Lead-only accept/close/resume/handoff | **pass** | live client interaction/a11y/theme/narrow/keyboard/touch/locale |
-| A19 | unload restores native entry; failed upgrade leaves data; cleanup blocked; native facts preserved | **pass** | cold resume after unload (B1); real hot disable/upgrade/uninstall |
+| A19 | unload restores native entry; failed upgrade leaves data; cleanup blocked; native facts preserved | **pass** | Fork cold resume after unload (warned B1 gap); real hot disable/upgrade/uninstall |
 | W | cross-module walkthrough: B queued behind A, handoff, Lead reply at capacity, native unlock, accept at 12, reclaim at 50, restart without re-creating B | **pass** | live Lead model walkthrough |
 | F | failure branch: itemized returns, failed session inspectable, close keeps failure, no fake success | **pass** | — |
 | C | cancel and reassignment before dequeue: no child/claim/queue entry; frozen target refuses confirmation | **pass** | — |
@@ -79,7 +79,7 @@ no machine-specific ids: random fake-host session ids are stored as
 | A02 | Live browser refresh showing one queued row | no live client/browser; the view model contract is covered by A18 and `tests/t08-view.test.js` |
 | A18 | Sidebar open, unpin, More menu, theme switching, narrow-screen `useMediaQuery`, 200% zoom | no live client/browser and no installed bundle |
 | A18 | Keyboard order, Esc/focus trap/return, 44px touch targets, screen-reader labels, live zh/en switching, measured contrast | no live client/browser; only registration, dictionaries, scoped CSS and the pure view model are exercised |
-| A19 | Cold resume of a disposed managed child after unload keeps the recorded role grant | **release blocker B1** (below) |
+| A19 | Cold resume of a disposed managed child after unload keeps the recorded role grant | **Spawn: covered by `t11-preset-protection` (fail-closed via the Lite preset). Fork: release blocker B1** (below) |
 | A19 | Hot disable/upgrade/uninstall inside a real host process | no bundle installation or profile change is authorized; unload is modelled by the fake host |
 | W | The same walkthrough driven by a live Lead model through a real host and browser | no formal 0.4.x host, no live client, no bundle installation |
 
@@ -148,14 +148,23 @@ host: none was installed, so every behavioural item is unverified for formal
 
 ## Remaining blockers (release-blocking unless stated)
 
-1. **B1 — cold resume after unload cannot be intercepted.** Once Lite is
-   unloaded, a disposed managed child resumed from native history gets the
-   host/preset tools, potentially wider than its recorded role. Live children
-   keep their agent-scoped mask/guard/budget; cold resume is only safe while
-   Lite is loaded. The host exposes no post-restore, pre-step hook for an
-   unloaded plugin. **Release-blocking** for any claim that role hard
-   constraints survive uninstall. See
-   [COMPATIBILITY.md §4](../COMPATIBILITY.md#b1--cold-resume-after-unload-cannot-be-intercepted-release-blocking)
+1. **B1 — cold resume after unload: Spawn is now fail-closed, Fork remains a warned gap.**
+   A **Spawn** child records a Lite-owned preset (`lite:<parentId>`, rows copied
+   verbatim from the delegating root's preset). The plugin unregisters it on
+   unload, so the host refuses the restore (`agent-preset/not-found` →
+   `SubagentError(…, 'NOT_RESUMABLE')`) instead of reviving the child with the
+   host/preset tools; re-enabling re-registers the same deterministic id
+   (including from existing children's records) so the resume works again.
+   Verified on the fake host by `tests/t11-preset-protection.test.js` (no native
+   start occurs on the refused resume; one registration per parent preset per
+   lifecycle). A **Fork** child cannot carry a preset (its provider sets
+   `agentPreset: false`), so it keeps the old exposure; every Fork receipt,
+   status/result view and T08 payload now carries a bounded
+   `fork_protection_warning` (zh/en client copy), so the gap is warned rather
+   than silent. **Release-blocking** only for a blanket "role hard constraints
+   survive uninstall" claim and specifically for Fork children; the formal 0.4.x
+   real-uninstall run is still unverified. See
+   [COMPATIBILITY.md §4](../COMPATIBILITY.md#b1--cold-resume-after-unload-spawn-now-fail-closed-fork-remains-a-warned-gap)
    and the pinned gap test in `tests/t09-lifecycle.test.js`.
 2. **B2 — native Teams guidance naming the hidden tools: fixed in the plugin.**
    Managed mode used to add an *additive* corrective section
@@ -208,8 +217,10 @@ host: none was installed, so every behavioural item is unverified for formal
   bounded at 100 roles, it makes no model call for discovery, arms no timer
   while idle, writes 8 records for a settled delegation, and does not duplicate
   registrations across enable/disable/restart cycles.
-- **What is blocked:** B1 (cold resume after unload) blocks any claim that role
-  hard constraints survive uninstall for cold sessions. Every formal-0.4.x and
+- **What is blocked:** B1 blocks any claim that role hard constraints survive
+  uninstall for cold sessions — now only for **Fork** children (a Spawn child
+  fails closed through its Lite preset); the formal 0.4.x real-uninstall run
+  still has to confirm the Spawn path on a real host. Every formal-0.4.x and
   live-client behaviour listed above is unverified and blocks a release claim
   until executed on a real 0.4.x host with the bundle installed.
 - **Not offered:** reducing MVP scope to make these blockers go away. The

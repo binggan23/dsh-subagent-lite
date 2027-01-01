@@ -83,8 +83,8 @@ contract is named where it exists.
 | 2 | **Restart required** (host asks to restart to finish disabling) | Disable, accept the host's restart prompt, restart | Pre-restart waiting/queued work is `frozen` with reason `plugin-stopped`, gated behind Lead confirmation; running work is `stopping`; nothing auto-dispatches; after re-enable the Lead must confirm | **unverified** (fake host: `t09-lifecycle`, `t06-recovery`) |
 | 3 | **Upgrade failure** (validation rejects the new version) | Corrupt or bump the stored domain version so the open fails, then enable | Open rejected; nothing overwritten/auto-started; native entry untouched; failure surfaced with its real code through `capabilities()` and the state route `failure` block | **unverified** (fake host: `t09-lifecycle` storage-open and malformed-record cases) |
 | 4 | **Uninstall** | Remove the bundle and restart the host | Lite data kept (disable/uninstall never deletes user data); no Lite tool/guard/route/prompt section/timer left (including the per-Agent `team:policy` override); native entry, native Teams policy and native collaboration intact | **unverified** (fake host: `t09-lifecycle` repeated-cycle and policy-override release cases, `b2-team-policy`) |
-| 5 | **Reopen native history with a role** | After unload, open an old child session from native history and continue it | A live managed child keeps its captured grant (mask + agent-scoped guard) for the rest of that execution; a **cold** resume cannot be intercepted (see blocker B1) | **unverified**; live case partially covered by fake host (`t09-lifecycle` "cannot exceed its grant after unload") |
-| 6 | **Cold resume after unload** | With Lite unloaded, resume a *disposed* managed child through native history or a native message | No wider tool/skill grant than the recorded role | **unverified and release-blocking** (B1) |
+| 5 | **Reopen native history with a role** | After unload, open an old child session from native history and continue it | A live managed child keeps its captured grant (mask + agent-scoped guard) for the rest of that execution; a cold resume of a **Spawn** child fails closed through its Lite preset, while a directly revived session is outside that guarantee | **partially verified**: live case by fake host (`t09-lifecycle` "cannot exceed its grant after unload"); Spawn cold resume by `t11-preset-protection`. A session revived directly (`host.addSubagent`), bypassing its recorded preset, is not covered |
+| 6 | **Cold resume after unload** | With Lite unloaded, resume a *disposed* managed child through native history or a native message | No wider tool/skill grant than the recorded role | **Spawn: verified on the fake host** (`t11-preset-protection`: the derived preset is unregistered on teardown and the resume is refused `NOT_RESUMABLE` with no native start). **Fork: unverified and release-blocking** — a Fork cannot carry a preset and is warned through `fork_protection_warning`. Formal 0.4.x and a real uninstall remain unverified |
 | 7 | **Client slots / accessibility** | Load the panel and settings page in the real client, switch theme, narrow the window, run with a keyboard and a screen reader | Panel and settings entry appear; no DOM/CSS leakage outside the Lite root; focus order and return; 44px touch targets; contrast; zh/en switching | **unverified** (T08 covered the contract and the pure view model only) |
 | 8 | **Capability missing** | Boot with `subagents`, `tools`, `storageDomain` or `connection` absent, or with a non-continuable spawn provider | Managed mode off, no tool/guard registered, native entry untouched, a notice naming the missing capability | **unverified** (fake host: `t01-agent`, `t06-capability`) |
 | 9 | **Teams guidance consistency** | Ask the Lead to delegate with Agent Teams enabled | The Lead's prompt does not tell it to use hidden `subagent`/`subagent_fork`; it names `member_name` (from `Agent`), `list_agents` or an existing owner; `team_task_*`, `send_message`, `list_agents`, `wait_agent` keep working | **verified on the fake host** (`tests/b2-team-policy.test.js`): managed mode now overrides the `team:policy` section in each managed Agent's own scope, so the stale sentence is replaced rather than contradicted. The **native source text still hardcodes the hidden names**, so formal 0.4.x re-verification remains required (B2) |
@@ -94,31 +94,73 @@ contract is named where it exists.
 
 ## 4. Release blockers
 
-### B1 — Cold resume after unload cannot be intercepted (release-blocking)
+### B1 — Cold resume after unload (Spawn now fail-closed; Fork remains a warned gap)
 
 **Claim.** Once Lite is unloaded, a *cold* resume (a disposed child session restored
-by the host) cannot be given the recorded role grant by this plugin.
+by the host) must not run wider than the role it was created under.
 
-**Why.** Per the verified host model recorded in the native-runtime research
-([global delegation research §9](research/global-delegation.md)) and the installed
-host sources:
+**Why the host makes this hard.** Per the verified host model recorded in the
+native-runtime research ([global delegation research §9](research/global-delegation.md))
+and the installed host sources:
 
 - `agent.ctx.tools.restrict` / `agent.ctx.tools.guard` are effects on the **Agent's
   own fiber**. They hold for a **live** Agent after the plugin unloads (this build
   keeps them and re-adopts them on re-enable), but a disposed Agent's scope is gone.
-- The host restores a cold session from its **saved preset definition**, not from
-  any plugin registration. A preset ID is a soft constraint that a user or another
-  plugin can change, and the shipped `dsh-subagent` only reapplies a historical
-  `toolFilter` from its own descriptor.
+- The host restores a cold session from the **preset the session recorded**, not
+  from any plugin registration. `restoreTarget` calls `agentPresets.mount(childCtx, id)`,
+  `retain()` throws `agent-preset/not-found` when the definition is not registered,
+  and `restoreTarget` wraps that as `SubagentError('…is unavailable', 'NOT_RESUMABLE')`.
+- Only `agentPresets.register(definition)` creates a definition, and its returned
+  disposer unregisters it.
 - The host exposes no "post-restore, pre-step" hook that an unloaded plugin could
-  use, and an unloaded plugin has no fiber to register one on. Re-registering on
-  `agent/created` requires the plugin to be **loaded**, which contradicts "unload".
+  use, and an unloaded plugin has no fiber to register one on.
 
-**Consequence.** With Lite unloaded, a cold resume of a previously managed child
-gets whatever the host and its preset allow — potentially wider than its role. The
-spec (§9, §11) says such a combination *blocks the release*.
+**What this build does now for Spawn (fail-closed).** The recorded preset is a hook
+this plugin *can* own, so a Spawn child is created under a **Lite-owned preset**:
 
-**What this build does instead (and does not hide):**
+- The delegating root's current preset id is read from
+  `ctx.agentPresets.composedPreset(rootAgent.ctx)` (falling back to
+  `presetForSession(rootAgent.session)`), and its child rows are read from the
+  profile (`configEditor.configuration()`, the `@deepseek-ai/dsh-agent-preset` row
+  whose `config.id` matches).
+- A derived definition with the stable id **`lite:<parentId>`** is registered once
+  per parent preset per lifecycle, with the parent's `plugins` rows copied
+  **verbatim** (so the registry audits the composition it already audited, and no
+  second composition is invented). Only the id, name and description differ.
+- The derived id is passed as `startActivation({ agentPreset })`, which writes it
+  into the child session header.
+- On plugin teardown the disposer unregisters it, so a later cold resume is refused
+  by the host (`NOT_RESUMABLE`) instead of starting with wider grants. Re-enabling
+  re-registers the same deterministic id — including from the records of existing
+  managed children — so their cold resume works again.
+
+Verified by `tests/t11-preset-protection.test.js` on the fake host (which models
+`register`/disposer, the recorded session preset, and the `NOT_RESUMABLE` refusal):
+a Spawn records the derived preset; unloading unregisters it and a cold resume
+fails closed with **no native start**; re-enabling re-registers the same id so the
+same child resumes; and repeated enable/disable registers once per lifecycle
+without stacking definitions.
+
+**What is deliberately not claimed.** Preset protection is *optional hardening*, not
+a precondition: a host without `agentPresets`, a preset-free tree, or a parent preset
+the profile does not declare still delegates, and the receipt/status/record say
+`preset_protection: false` with a reason. It also does not narrow the child below
+its role — it keeps the host's own composition and relies on the host refusing an
+unregistered definition, so it is a fail-closed *availability* guarantee, not a
+second permission system.
+
+**Fork remains a documented, warned gap (still a release blocker).** A Fork's
+provider sets `agentPreset: false`, and `assertCapabilities` rejects `agentPreset`
+for a provider with `inheritsParentContext` or without `capabilities.agentPreset`.
+A Fork child therefore cannot carry the Lite preset and gets **no** fail-closed cold
+resume. Every Fork receipt, `AgentControl status`/`result` view and T08 payload now
+carries a bounded `fork_protection_warning` (client copy in zh/en), so the gap is
+never a silent fact. Because the gap cannot be closed with a supported host
+mechanism, a build that claims "role hard constraints survive uninstall" *for Fork
+children* remains blocked; the release note must say Spawn is fail-closed and Fork
+is not.
+
+**What still holds for every child:**
 
 - Live managed children keep a hard constraint after unload: the agent-scoped mask,
   the agent-scoped monotonic guard and the budget listeners stay on the Agent's
@@ -139,20 +181,21 @@ spec (§9, §11) says such a combination *blocks the release*.
   path revalidates the role, trust, model, project and task before dispatch) or for
   sessions whose role happens to equal the host default.
 
-**Evidence in the suite.** `tests/t09-lifecycle.test.js` pins the gap explicitly:
-"a cold resume of a disposed managed child while unloaded is NOT constrained
-(documented release blocker B1)" asserts that the revived child sees `write` and
-`subagent` again, and that re-enabling Lite re-binds the recorded grant and
-installs the agent-scoped hard constraint. "a rebuilt inherit grant is intersected
-with the start-time snapshot, not the current catalog" proves the `role.captured`
-contract: a business tool registered after the execution started is denied to a
-rebuilt session. Both tests exist so the limitation and its mitigation are visible
-in CI rather than discovered in a live host.
+**Evidence in the suite.** `tests/t11-preset-protection.test.js` covers the Spawn
+fail-closed path, the deterministic re-registration and the no-stacking guarantee;
+`tests/t09-lifecycle.test.js` still pins what a *directly revived* session
+(`host.addSubagent` after unload, bypassing the recorded preset) exposes, which is
+the residual case preset protection does not cover by itself. "a rebuilt inherit
+grant is intersected with the start-time snapshot, not the current catalog" proves
+the `role.captured` contract: a business tool registered after the execution started
+is denied to a rebuilt session.
 
-**Release decision.** Do not ship a build that claims "role hard constraints survive
-uninstall" without either (a) a supported host mechanism for post-restore
-restriction, or (b) a documented product statement that managed roles end at
-unload for cold sessions. Recorded as a blocker for T10.
+**Release decision.** Spawn cold resume now fails closed on the *verified* host
+semantics above. Still **unverified**: the formal 0.4.x behaviour with a real
+uninstall (this evidence is from the fake host, which mirrors the source-confirmed
+`retain`/`restoreTarget` path) and the Fork gap, which has no supported host
+mechanism. Do not ship a blanket "role hard constraints survive uninstall" claim;
+ship "Spawn fails closed, Fork is a warned gap" and re-verify on a real host.
 
 ### B2 — Native Teams guidance still names the hidden creation tools (resolved in the plugin)
 

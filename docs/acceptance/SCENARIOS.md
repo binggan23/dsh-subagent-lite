@@ -10,7 +10,7 @@ table: records contain no wall-clock time and no machine-specific session ids
   no bundle installation, no formal 0.4.x host.
 - Scenarios: 30 (pass 30, fail 0,
   unverified 0); unverified parts recorded with reasons:
-  6.
+  7.
 
 ## Scenarios
 
@@ -34,7 +34,7 @@ table: records contain no wall-clock time and no machine-specific session ids
 | A16 | acceptance | pass | 0 | root-1 | d-1 | r-1-1 | — | adopt, restore-result |
 | A17 | acceptance | pass | 0 | root-1 | d-1, d-2, d-3 | r-1-1 | — | route-refusal |
 | A18 | acceptance | pass (partial) | 2 | root-1 | d-1 | r-1-1 | — | route-refusal, client-registration |
-| A19 | acceptance | pass (partial) | 2 | root-1 | d-1, d-2 | r-1-1 | — | unload, upgrade-failure, cleanup-blocked |
+| A19 | acceptance | pass (partial) | 3 | root-1 | d-1, d-2 | r-1-1 | — | cold-resume-refused, unload, upgrade-failure, cleanup-blocked |
 | W | walkthrough | pass (partial) | 1 | root-1 | d-1, d-2, d-3 | r-1-1, r-3-1, r-1-2, r-2-1 | task-dev@2, task-review@2 | dependency-wait, handoff, sendMessage, task-complete, task-claim, restart |
 | F | failure-branch | pass | 0 | root-1 | d-1 | r-1-1 | task-1@2 | task-return, catalog, close |
 | C | walkthrough | pass | 0 | root-1 | d-1, d-2, d-3 | r-1-1 | — | cancel, reassignment |
@@ -54,7 +54,8 @@ table: records contain no wall-clock time and no machine-specific session ids
 | A02 | Live browser refresh showing one queued row | no live client/browser in this phase; the view model contract is covered by A18 and tests/t08-view.test.js |
 | A18 | Sidebar open, unpin, More menu, theme switching, narrow-screen useMediaQuery, 200% zoom | no live client/browser and no installed bundle in this phase |
 | A18 | Keyboard order, Esc/focus trap/return, 44px touch targets, screen-reader labels, live zh/en switching, measured contrast | no live client/browser; only registration, dictionaries, scoped CSS and the pure view model are exercised |
-| A19 | Cold resume of a disposed managed child after unload keeps the recorded role grant | release blocker B1: the loaded host has no post-restore restriction hook for an unloaded plugin (tests/t09-lifecycle.test.js pins the gap) |
+| A19 | Cold resume of a disposed SUBAGENT-LITE SPAWN child after unload keeps the recorded role grant on a real host | the fail-closed path is verified on the fake host (tests/t11-preset-protection.test.js, and this scenario), but the formal 0.4.x real-uninstall run is still unverified |
+| A19 | Cold resume of a FORK child after unload keeps the recorded role grant | release blocker B1 (Fork half): a fork provider sets agentPreset:false, so a Fork cannot carry the Lite preset; every Fork receipt/status now warns instead (fork_protection_warning) |
 | A19 | Hot disable/upgrade/uninstall inside a real host process | no bundle installation or profile change is authorized in this phase; unload is modelled by the fake host |
 | W | The same walkthrough driven by a live Lead model through a real host and browser | no formal 0.4.x host, no live client and no bundle installation in this phase |
 
