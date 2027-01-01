@@ -1,0 +1,68 @@
+{
+  "scenario": "A01",
+  "title": "Empty role directory; missing required attribute; unknown role never falls back to general-purpose",
+  "group": "acceptance",
+  "source": "A01 / Q14,26,47",
+  "pass_condition": "First call errors with no side effect; second call (general-purpose) executes; unknown role is not replaced by general-purpose",
+  "host": {
+    "dsh": "0.4.0-rc.2",
+    "kind": "research-environment",
+    "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+    "detected": "0.4.0-rc.2"
+  },
+  "client": "none",
+  "fake_host": true,
+  "tree": "root-1",
+  "delegations": [
+    "d-1"
+  ],
+  "executions": [
+    "r-1-1"
+  ],
+  "tasks": [],
+  "native_actions": [
+    {
+      "action": "startActivation",
+      "detail": {
+        "provider": "spawn",
+        "delegation_id": "d-1"
+      }
+    },
+    {
+      "action": "host-facts",
+      "detail": {
+        "start_calls": 1,
+        "continuation_sends": 0,
+        "cold_resumes": 0,
+        "interrupts": 0,
+        "activations": 1,
+        "task_updates": [],
+        "notifications": 0,
+        "agents_created": 2,
+        "storage_writes": 5,
+        "business_side_effects": {
+          "writes": 0,
+          "commands": 0,
+          "businessCalls": 0,
+          "skillCalls": 0
+        },
+        "routes": [
+          "/api/subagent-lite/state",
+          "/api/subagent-lite/action"
+        ],
+        "timers_pending": 0
+      }
+    }
+  ],
+  "observed": [
+    "invalid request: no host fact changed, no record written",
+    "unknown role refused; never substituted with general-purpose",
+    "valid general-purpose delegation created exactly one child"
+  ],
+  "unverified": [],
+  "status": "pass",
+  "reason": "all documented pass conditions verified on the fake host",
+  "child_sessions": [
+    "session-1"
+  ]
+}

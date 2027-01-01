@@ -1,0 +1,68 @@
+{
+  "scenario": "A17",
+  "title": "Queued work freezing: Teams off / project change / authorization loss freeze only the affected requests; restoring the condition still requires Lead confirmation; unauthorized trees and sessions are hidden",
+  "group": "acceptance",
+  "source": "A17 / Q58,65",
+  "pass_condition": "Only the related work freezes; unrelated waiting work continues; each restore re-checks and still needs explicit Lead confirmation; the state route refuses inaccessible trees and sessions",
+  "host": {
+    "dsh": "0.4.0-rc.2",
+    "kind": "research-environment",
+    "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+    "detected": "0.4.0-rc.2"
+  },
+  "client": "none",
+  "fake_host": true,
+  "tree": "root-1",
+  "delegations": [
+    "d-1",
+    "d-2",
+    "d-3"
+  ],
+  "executions": [
+    "r-1-1"
+  ],
+  "tasks": [],
+  "native_actions": [
+    {
+      "action": "route-refusal",
+      "detail": {
+        "tree": "archived",
+        "session": "session-1"
+      }
+    },
+    {
+      "action": "host-facts",
+      "detail": {
+        "start_calls": 6,
+        "continuation_sends": 0,
+        "cold_resumes": 0,
+        "interrupts": 0,
+        "activations": 1,
+        "task_updates": [],
+        "notifications": 0,
+        "agents_created": 2,
+        "storage_writes": 30,
+        "business_side_effects": {
+          "writes": 0,
+          "commands": 0,
+          "businessCalls": 0,
+          "skillCalls": 0
+        },
+        "routes": [
+          "/api/subagent-lite/state",
+          "/api/subagent-lite/action"
+        ],
+        "timers_pending": 3
+      }
+    }
+  ],
+  "observed": [
+    "Teams off froze only task-bound work; restoring the board still needed Lead confirmation",
+    "project change froze the queued request; the new project could not run it; restoring still needed confirmation",
+    "authorization loss froze the queued request; re-approval alone did not dispatch it",
+    "archived tree and child details are refused by the state and action routes"
+  ],
+  "unverified": [],
+  "status": "pass",
+  "reason": "all documented pass conditions verified on the fake host"
+}

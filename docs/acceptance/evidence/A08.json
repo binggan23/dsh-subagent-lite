@@ -1,0 +1,69 @@
+{
+  "scenario": "A08",
+  "title": "Queued Fork: pre-explained inheritance boundary; native history at actual start without the unfinished step; role hard constraint effective",
+  "group": "acceptance",
+  "source": "A08 / Q21,33",
+  "pass_condition": "Queue receipt warns about Fork history and exclusion; actual Fork start inherits conversation up to start time minus the open step; the Fork child is restricted by its role and is never converted to Spawn",
+  "host": {
+    "dsh": "0.4.0-rc.2",
+    "kind": "research-environment",
+    "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+    "detected": "0.4.0-rc.2"
+  },
+  "client": "none",
+  "fake_host": true,
+  "tree": "root-1",
+  "delegations": [
+    "d-1",
+    "d-2"
+  ],
+  "executions": [
+    "r-1-1"
+  ],
+  "tasks": [],
+  "native_actions": [
+    {
+      "action": "startActivation",
+      "detail": {
+        "provider": "fork",
+        "inheritedHistory": [
+          "Lead: earlier conversation",
+          "Lead: added while the Fork waited"
+        ]
+      }
+    },
+    {
+      "action": "host-facts",
+      "detail": {
+        "start_calls": 3,
+        "continuation_sends": 0,
+        "cold_resumes": 0,
+        "interrupts": 0,
+        "activations": 2,
+        "task_updates": [],
+        "notifications": 1,
+        "agents_created": 3,
+        "storage_writes": 17,
+        "business_side_effects": {
+          "writes": 0,
+          "commands": 0,
+          "businessCalls": 0,
+          "skillCalls": 0
+        },
+        "routes": [
+          "/api/subagent-lite/state",
+          "/api/subagent-lite/action"
+        ],
+        "timers_pending": 0
+      }
+    }
+  ],
+  "observed": [
+    "the queue receipt warned about the Fork inheritance boundary",
+    "Fork inherited the conversation as of its actual start, excluding the unfinished step",
+    "the Fork child carries the role hard constraint"
+  ],
+  "unverified": [],
+  "status": "pass",
+  "reason": "all documented pass conditions verified on the fake host"
+}

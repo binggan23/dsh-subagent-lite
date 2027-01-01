@@ -849,8 +849,11 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
           base.resumeQueue = (base.resumeQueue ?? []).slice(1)
           base.resumeBaseStatus = null
           base.resumeBaseDelivery = null
-          base.task = { ...base.task, text: null }
         }
+        // The host has confirmed delivery for a creation as well: the stored
+        // prompt copy is no longer pending and must not outlive the run
+        // (same rule as the ordinary starting -> running transition, T10).
+        base.task = { ...base.task, text: null }
         let next = base
         if (base.status === STATUS.STARTING || base.status === STATUS.NEEDS_VERIFICATION) {
           next = applyTransition(base, {

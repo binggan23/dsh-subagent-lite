@@ -24,7 +24,10 @@
   ],
   "scripts": {
     "test": "node --test \"tests/*.test.js\"",
-    "verify:compat": "node scripts/verify-compat.mjs"
+    "verify:compat": "node scripts/verify-compat.mjs",
+    "acceptance": "node scripts/acceptance.mjs",
+    "measure:cost": "node scripts/measure-cost.mjs",
+    "measure:runtime": "node scripts/measure-runtime.mjs"
   },
   "dsh": {
     "bundle": {

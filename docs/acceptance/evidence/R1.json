@@ -1,0 +1,61 @@
+{
+  "scenario": "R1",
+  "title": "Native vs Lite competing for the last slot: no over-admission, no lost request",
+  "group": "regression",
+  "source": "design/acceptance.md non-functional evidence / Q75–Q82 regression list",
+  "pass_condition": "The native child takes the slot; the Lite request becomes a durable capacity wait; when the native execution ends the Lite request starts once",
+  "host": {
+    "dsh": "0.4.0-rc.2",
+    "kind": "research-environment",
+    "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+    "detected": "0.4.0-rc.2"
+  },
+  "client": "none",
+  "fake_host": true,
+  "tree": "root-1",
+  "delegations": [
+    "d-1"
+  ],
+  "executions": [],
+  "tasks": [],
+  "native_actions": [
+    {
+      "action": "native-start",
+      "detail": {
+        "child": "child-1",
+        "capacity": 1
+      }
+    },
+    {
+      "action": "host-facts",
+      "detail": {
+        "start_calls": 3,
+        "continuation_sends": 0,
+        "cold_resumes": 0,
+        "interrupts": 0,
+        "activations": 2,
+        "task_updates": [],
+        "notifications": 0,
+        "agents_created": 3,
+        "storage_writes": 9,
+        "business_side_effects": {
+          "writes": 0,
+          "commands": 0,
+          "businessCalls": 0,
+          "skillCalls": 0
+        },
+        "routes": [
+          "/api/subagent-lite/state",
+          "/api/subagent-lite/action"
+        ],
+        "timers_pending": 0
+      }
+    }
+  ],
+  "observed": [
+    "no over-admission (capacity stayed 1), the losing Lite request stayed queued and then ran exactly once"
+  ],
+  "unverified": [],
+  "status": "pass",
+  "reason": "all documented pass conditions verified on the fake host"
+}

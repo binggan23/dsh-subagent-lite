@@ -81,6 +81,29 @@ test('an interrupted creation whose reserved child exists is adopted after item 
   assert.equal(host.startCalls.length, 1, 'still exactly one native creation')
 })
 
+test('an adopted creation clears the pending prompt copy once the host confirmed delivery', async () => {
+  const host = await loadedHost()
+  const root = host.root
+  const hold = host.holdNextStartResult()
+  const pending = host.callTool('Agent', { ...AGENT_ARGS, name: 'adopted-copy' }, root)
+  await host.waitFor(() => host.activations.length === 1)
+  const starting = recordOf(host, 'd-1')
+  assert.equal(starting.task.text, 'Review the module.', 'the prompt copy exists while delivery is unconfirmed')
+  await host.dispose()
+  hold.release()
+  await settle()
+  await restart(host)
+
+  const status = await host.callTool('AgentControl', { action: 'status', delegation_id: 'd-1' }, root)
+  assert.equal(status.delegation.recovery.category, 'possibly-executed')
+  const confirmed = await host.callTool('AgentControl', { action: 'resume', delegation_id: 'd-1', confirm: true }, root)
+  assert.equal(confirmed.status, 'running')
+  const adopted = recordOf(host, 'd-1')
+  assert.equal(adopted.delivery.state, 'received')
+  assert.equal(adopted.task.text, null, 'an adopted creation no longer keeps a pending prompt copy')
+  assert.equal(host.startCalls.length, 1, 'nothing was created again')
+})
+
 test('an interrupted creation whose host call never created the child is provably unstarted and batch-confirmable', async () => {
   const host = await loadedHost()
   const root = host.root
