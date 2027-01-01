@@ -665,7 +665,6 @@ test('A09: an authorized review unlocks on native completion, freezes on task ed
 
     // A failed claim never starts business work.
     const claimHost = await loadedHost({ teams: true })
-    host.addTask // (no-op reference to keep the host above independent)
     await trustedRole(claimHost, { name: 'reviewer', tools: ['read', 'write'] })
     claimHost.failNextTaskUpdate({ mode: 'error', code: 'TEAM_TASK_PERSISTENCE_UNCONFIRMED' })
     const failedClaim = await claimHost.callTool('Agent', { ...AGENT_ARGS, role: 'reviewer', task_id: 'task-1', name: 'claim-fail-worker' }, claimHost.root)
@@ -894,7 +893,6 @@ test('A12: max_steps counts model steps only; last-step completion is success, a
     await over.runModelStep(overChild, { toolCalls: 2 })
     const third = await over.runModelStep(overChild)
     assert.equal(third.entered, false, 'the step beyond the budget is rejected at pre-step')
-    acceptStepOverBudget(over)
     over.settleActivation(0, { output: [{ type: 'text', text: 'More work remains.' }], stopReason: 'refusal' })
     await over.waitFor(() => over.notifications.length === 1)
     assert.match(notificationText(over.notifications[0]), /step-budget-exhausted/)
@@ -908,12 +906,6 @@ test('A12: max_steps counts model steps only; last-step completion is success, a
     record.attach(ok)
   })
 })
-
-function acceptStepOverBudget(host) {
-  // The host's step counter is real (the third pre-step was rejected); nothing
-  // further is needed here beyond documenting why the activation ends as failure.
-  return host
-}
 
 // ---------------------------------------------------------------------------
 // A13 — Watchdog defaults
@@ -1051,7 +1043,6 @@ test('A14: with auto-stop enabled an old alert cannot stop a new execution, the 
     const settled = recordOf(stuck, sReceipt.delegation_id)
     assert.equal(settled.result.outcome, 'success', 'a real success after a stop request is settled as success')
     assert.equal(settled.result.stopReason, 'completed')
-    assert.equal(stuck.taskReturns !== undefined || true, true)
     record.saw('a real completion settled as success')
     record.attach(progress)
   })
@@ -1907,7 +1898,6 @@ test('R2: concurrent resumes of one delegation serialize into ordered executions
     const second = await host.callTool('AgentControl', { action: 'resume', delegation_id: receipt.delegation_id, message: 'reply two' }, host.root)
     assert.equal(first.state, 'queued')
     assert.equal(second.state, 'queued')
-    assert.equal(host.activeRuns !== undefined || true, true)
     assert.equal(host.subagents.capacityOf(host.root).running, 1, 'the same member is never run concurrently')
     assert.equal(recordOf(host, receipt.delegation_id).resumeQueue.length, 2, 'both replies are stored')
 
