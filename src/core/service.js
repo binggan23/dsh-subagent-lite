@@ -121,6 +121,32 @@ function isRecord(value) {
 }
 
 /**
+ * Host start/send error codes that prove the request was rejected before any
+ * child existed or any message was accepted. Only these become a definite
+ * `failed` delegation. Every other start/send error is ambiguous: the host may
+ * have created the child or accepted the message and then failed to report
+ * it, so the intent is preserved as needs-verification for the Lead to check.
+ */
+const PROVABLY_PRE_DISPATCH_CODES = Object.freeze([
+  'UNAUTHORIZED',
+  'UNSUPPORTED_CAPABILITY',
+  'NO_PROVIDER',
+  'INVALID_AGENT_NAME',
+  'DUPLICATE_AGENT_NAME',
+  'EXEC_HOST_CWD_UNSUPPORTED',
+  'INVALID_ARGUMENT',
+  'INVALID_REQUEST',
+])
+
+function isProvablyPreDispatch(error) {
+  const code = errorCodeOf(error)
+  if (typeof code !== 'string' || code === '') return false
+  if (PROVABLY_PRE_DISPATCH_CODES.includes(code)) return true
+  // Model resolution rejects before any host start.
+  return code.startsWith('MODEL_')
+}
+
+/**
  * Create the Lite service over injected ports.
  * @param {object} ports - `clock`, `store`, `host`, `roles`, `scheduler`, `ids`,
  *   optional `log`.
@@ -2355,6 +2381,23 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         const queued = await requeueAfterCapacity({ record, starting, key, treeId, delegationId, executionId, queueEntryAdded, kind: 'new' })
         return { kind: 'capacity', record: queued }
       }
+      if (!isProvablyPreDispatch(error)) {
+        // The host may have created the child and failed to report it
+        // (DUPLICATE_CHILD means a child with the durable id exists): never
+        // collapse that into a terminal failure.
+        const uncertain = await recordDispatchUncertain({
+          key,
+          delegationId,
+          starting,
+          error,
+          executionId,
+          kind: 'new',
+          notify: notifyOnFailure,
+          foreground,
+          caller,
+        })
+        return { kind: 'verification', record: uncertain.record, receipt: uncertain.receipt }
+      }
       const failure = await recordStartFailure({ key, delegationId, starting, error, notify: notifyOnFailure, foreground, caller, treeId })
       return { kind: 'failed', record: failure.record, receipt: failure.receipt }
     }
@@ -2628,6 +2671,22 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
           resumeEntry: entry,
         })
         return { kind: 'capacity', record: queuedRecord }
+      }
+      if (!isProvablyPreDispatch(error)) {
+        // The message may already be in the child's inbox: keep the queued
+        // message and the pre-send run baseline, and let the Lead verify.
+        const uncertain = await recordDispatchUncertain({
+          key,
+          delegationId,
+          starting,
+          error,
+          executionId,
+          kind: 'resume',
+          notify: notifyOnFailure,
+          foreground: false,
+          caller,
+        })
+        return { kind: 'verification', record: uncertain.record, receipt: uncertain.receipt }
       }
       const failure = await recordResumeFailure({ record, starting, key, error, notify: notifyOnFailure, caller, treeId, foreground: false })
       return { kind: 'failed', record: failure.record, receipt: failure.receipt }
@@ -3797,6 +3856,84 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         task_claim: taskClaimView(failed),
         ...(taskReturnsView(failed).length > 0 ? { task_returns: taskReturnsView(failed) } : {}),
         message,
+      },
+    }
+  }
+
+  /**
+   * A start or continuation host call failed with an error that does NOT prove
+   * the request was rejected before dispatch. The child may exist (the
+   * reserved id is the child's real id on DUPLICATE_CHILD) or the message may
+   * already be in the inbox. Preserve the durable intent, record
+   * needs-verification with a possibly-executed recovery block, and never
+   * report or notify it as a terminal failure; the Lead verifies with native
+   * facts and confirms with `resume {confirm:true}`.
+   */
+  async function recordDispatchUncertain({ key, delegationId, starting, error, executionId, kind, notify = false, foreground = false, caller }) {
+    const at = now()
+    const isResume = kind === 'resume'
+    const code = errorCodeOf(error) ?? 'HOST_CALL_UNKNOWN'
+    const diagnostic = sanitizeText(describeError(error), LIMITS.RESULT_DIAGNOSTIC_MAX)
+    const transitioned = applyTransition(starting, {
+      to: STATUS.NEEDS_VERIFICATION,
+      at,
+      reason: isResume ? 'resume-outcome-unknown' : 'start-outcome-unknown',
+      callerScope: 'lite',
+      evidence: { kind: isResume ? 'resume-outcome-unknown' : 'start-outcome-unknown', ref: code },
+    }).record
+    const next = {
+      ...transitioned,
+      waitReason: null,
+      frozen: null,
+      delivery: { ...starting.delivery, state: 'unknown', messageId: null, updatedAt: at, code, detail: diagnostic },
+      updatedAt: at,
+    }
+    next.recovery = buildRecoveryBlock({
+      category: 'possibly-executed',
+      state: 'needs-verification',
+      requires: 'item-verification',
+      evidence: [
+        { kind: 'dispatch-intent', detail: `the ${isResume ? 'continuation message' : 'creation'} intent was durably recorded before the host call`, ref: executionId },
+        ...(isResume
+          ? [{ kind: 'prior-run', detail: 'the target session run baseline captured before the send', ref: starting.execution.priorRunId ?? null }]
+          : [{ kind: 'reserved-child', detail: 'the child may exist under the reserved child id', ref: starting.execution.reservedChildId ?? null }]),
+        { kind: 'host-error', detail: `${code}: ${diagnostic}`, ref: code },
+      ],
+      verify: isResume
+        ? 'The host call that continues this child failed ambiguously, so the message may already be in its inbox. Review the native session/run facts, then confirm individually with AgentControl resume {delegation_id, confirm:true}. Nothing was resent automatically.'
+        : 'The host start call failed ambiguously, so a child may exist under the reserved child id. Review the native member/session facts, then confirm individually with AgentControl resume {delegation_id, confirm:true}. Nothing was recreated or resent automatically.',
+      detail: `the ${isResume ? 'continuation' : 'start'} host call failed with an ambiguous error (${code})`,
+    }, at)
+    try {
+      await store.write(TABLES.delegations, key, next)
+    } catch (writeError) {
+      log('warn', `subagent-lite: could not record the uncertain outcome for ${delegationId}`, writeError)
+    }
+    if (notify && caller !== undefined) {
+      const text = boundText(
+        `[subagent-lite] Delegation ${delegationId}: the host ${isResume ? 'continuation' : 'start'} call failed with an ambiguous error (${code}). Work may already be present, so it was NOT reported as a terminal failure and nothing was retried. Review the native facts with AgentControl status {delegation_id:"${delegationId}"}, then confirm with AgentControl resume {delegation_id:"${delegationId}", confirm:true}.`,
+        LIMITS.NOTIFICATION_MAX,
+      )
+      try {
+        await host.notifyLead(caller, text)
+      } catch (notifyError) {
+        log('warn', `subagent-lite: could not deliver the verification notice for ${delegationId}`, notifyError)
+      }
+    }
+    return {
+      record: next,
+      receipt: {
+        ...(isResume ? { action: 'resume' } : {}),
+        ...(isResume ? { state: STATUS.NEEDS_VERIFICATION } : {}),
+        delegation_id: delegationId,
+        status: STATUS.NEEDS_VERIFICATION,
+        role: next.role.name,
+        lifetime: next.lifetime,
+        background: !foreground,
+        next_actor: 'lead',
+        error_code: code,
+        error: diagnostic,
+        message: `Delegation ${delegationId}: the host ${isResume ? 'continuation' : 'start'} call failed with an ambiguous error (${code}), so the outcome needs verification. Review the native facts, then confirm with AgentControl resume {delegation_id:"${delegationId}", confirm:true}. Nothing was retried automatically. ${diagnostic}`,
       },
     }
   }

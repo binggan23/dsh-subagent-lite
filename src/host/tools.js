@@ -147,6 +147,8 @@ const CONTROL_OUTPUT_SCHEMA = {
     state: { type: 'string' },
     message: { type: 'string' },
     delegation_id: { type: 'string' },
+    error_code: { type: 'string' },
+    error: { type: 'string' },
     delegation: { type: 'object' },
     delegations: { type: 'array', items: { type: 'object' } },
     total: { type: 'integer' },

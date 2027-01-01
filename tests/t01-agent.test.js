@@ -167,9 +167,12 @@ test('an unknown storage write outcome that did not land is reported without inv
 
 test('a known host start failure is reported once with a stable id and no notification', async () => {
   const host = await loadedHost()
-  host.failNextStart(Object.assign(new Error('subagent limit reached (active child limit: 1)'), {
+  // A provably pre-dispatch rejection (the host has no provider for the
+  // request). An ambiguous host error is needs-verification, not a failure;
+  // that contract is pinned in tests/t06-delivery.test.js.
+  host.failNextStart(Object.assign(new Error('no subagent provider is registered'), {
     name: 'SubagentError',
-    code: 'HOST_UNAVAILABLE',
+    code: 'NO_PROVIDER',
   }))
 
   const receipt = await host.callTool('Agent', AGENT_ARGS, host.root)
@@ -177,8 +180,8 @@ test('a known host start failure is reported once with a stable id and no notifi
   assert.equal(receipt.delegation_id, 'd-1')
   assert.equal(receipt.status, 'failed')
   assert.equal(receipt.next_actor, 'lead')
-  assert.equal(receipt.error_code, 'HOST_UNAVAILABLE')
-  assert.match(receipt.message, /failed|unavailable|error/i)
+  assert.equal(receipt.error_code, 'NO_PROVIDER')
+  assert.match(receipt.message, /failed|unavailable|error|provider/i)
   assert.equal(host.notifications.length, 0)
 
   const record = host.storage.records('delegations')[0]
@@ -189,7 +192,7 @@ test('a known host start failure is reported once with a stable id and no notifi
   const result = await host.callTool('AgentControl', { action: 'result', delegation_id: 'd-1' }, host.root)
   assert.equal(result.state, 'final')
   assert.equal(result.outcome, 'failure')
-  assert.match(result.diagnostic, /HOST_UNAVAILABLE|unavailable/i)
+  assert.match(result.diagnostic, /NO_PROVIDER|unavailable|provider/i)
 })
 
 test('a subagent cannot call Agent, so recursion is denied', async () => {
