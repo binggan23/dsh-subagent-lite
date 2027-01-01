@@ -38,6 +38,31 @@ export async function openLiteStorage(storageDomain) {
         const parsed = parse(value)
         await handleOf(table).put(key, parsed)
       },
+      /**
+       * Atomic read-modify-write on one record, run at the host domain's write
+       * chain slot (`KvTable.update`). `mutate` sees the fresh stored record;
+       * returning `undefined` leaves it untouched. Used by the T09 shutdown
+       * pass, which cannot take the tree lock while an in-flight operation may
+       * be holding it across a hung host call.
+       * @returns {Promise<{applied: boolean, record: object|undefined}>}
+       */
+      async update(table, key, mutate) {
+        const parse = STORAGE_SPEC.tables[table]?.valueSchema?.parse
+        if (typeof parse !== 'function') throw new Error(`subagent-lite: unknown storage table ${JSON.stringify(table)}`)
+        let applied = false
+        let next
+        const record = await handleOf(table).update(key, (current) => {
+          const candidate = mutate(current)
+          if (candidate === undefined || candidate === null) {
+            applied = false
+            return current
+          }
+          applied = true
+          next = candidate
+          return parse(candidate)
+        })
+        return { applied, record: applied ? next : record }
+      },
       async remove(table, key) {
         return handleOf(table).delete(key)
       },
