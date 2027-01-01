@@ -885,6 +885,16 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         }
         next.updatedAt = at
         await persist(next)
+        // The adopted run was not started by this process (a real restart
+        // dropped every in-memory role session): bind the live child back to
+        // its captured grant and task state through the host adapter.
+        if (typeof host.attachRoleSession === 'function') {
+          try {
+            await host.attachRoleSession(next)
+          } catch (error) {
+            log('warn', `subagent-lite: could not bind adopted child ${next.childSessionId} to its role session`, error)
+          }
+        }
         if (next.status === STATUS.RUNNING) armWatchdog()
         if (next.status === STATUS.STOPPING) await armStopEscalation(next)
         return {
@@ -1880,7 +1890,13 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     }
   }
 
-  /** Persisted records that still reference a child session (for enforcement reattach). */
+  /**
+   * Persisted records that reference a native child (for enforcement reattach).
+   * A creation interrupted after the host created the child but before Lite
+   * recorded it only carries `execution.reservedChildId`, which is the child's
+   * real id; it must be covered too or the adopted live child would run with
+   * no role session after a real restart.
+   */
   async function managedChildRecords() {
     let all
     try {
@@ -1888,7 +1904,10 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     } catch {
       return []
     }
-    return all.filter(record => typeof record?.childSessionId === 'string' && record.childSessionId !== '')
+    return all.filter((record) => {
+      const childId = record?.childSessionId ?? record?.execution?.reservedChildId
+      return typeof childId === 'string' && childId !== ''
+    })
   }
 
   function dispose() {

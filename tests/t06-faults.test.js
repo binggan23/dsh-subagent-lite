@@ -502,3 +502,58 @@ test('an unreadable native catalog is never treated as proof that nothing was cr
   assert.equal(record.recovery.disposition, 'requeued')
   assert.equal(record.execution.attempt, 2)
 })
+
+test('an adopted live child is bound to a role session after a real process restart', async () => {
+  const host = await loadedHost()
+  host.setRoleFile('project', 'bounded.md', '---\nname: bounded\ndescription: Bounded work.\ntools: [read, write]\nmax_steps: 1\n---\nBounded body.')
+  const role = (await host.callTool('AgentControl', { action: 'roles' }, host.root)).roles.find(item => item.name === 'bounded')
+  await host.ctx.subagentLite.approveRoleTrust({ roleName: 'bounded', fingerprint: role.fingerprint, projectRoot: host.projectRoot, approvedBy: 'user' })
+
+  // Interrupt the creation: the child exists natively, the record only has the
+  // reserved child id.
+  const hold = host.holdNextStartResult()
+  const pending = host.callTool('Agent', { ...AGENT_ARGS, role: 'bounded', name: 'bounded-worker' }, host.root).catch(() => {})
+  await host.waitFor(() => host.activations.length === 1)
+  const child = host.activations[0].child
+  await host.dispose()
+  hold.release()
+  await pending
+  await settle()
+  assert.equal(recordOf(host, 'd-1').status, 'starting')
+  assert.equal(recordOf(host, 'd-1').childSessionId, null)
+  assert.equal(recordOf(host, 'd-1').execution.reservedChildId, child.id)
+
+  // A real process restart drops every in-memory role session and the scope
+  // Lite installed on the Agent; only native host facts survive.
+  host.resetSessionRegistry()
+  assert.equal(host.agentGuardCount(child), 0, 'the simulated restart removed the agent-scoped role guard')
+  await restart(host)
+  assert.equal(recordOf(host, 'd-1').status, 'starting', 'the interrupted creation is still unconfirmed')
+
+  // Startup reattach now covers the interrupted creation through its reserved id.
+  assert.equal(host.agentGuardCount(child) >= 1, true, 'the live child is bound to a role session at startup')
+  assert.equal(host.visibleToolNames(child).includes('read'), true)
+  assert.equal(host.visibleToolNames(child).includes('write'), true)
+  assert.equal(host.visibleToolNames(child).includes('bash'), false, 'the role grant bounds the adopted child')
+  await assert.rejects(host.callToolBypassingMask('bash', {}, child), error => error.code === 'ROLE_TOOL_DENIED')
+
+  // Lead confirmation adopts the live run and binds the same role session.
+  const confirmed = await host.callTool('AgentControl', { action: 'resume', delegation_id: 'd-1', confirm: true }, host.root)
+  assert.equal(confirmed.state, 'running')
+  const record = recordOf(host, 'd-1')
+  assert.equal(record.childSessionId, child.id)
+  assert.equal(record.recovery.disposition, 'adopted-live-run')
+  assert.equal(host.agentGuardCount(child) >= 1, true, 'the adopted child keeps its agent-scoped guard')
+  assert.equal(host.visibleToolNames(child).includes('bash'), false)
+
+  // Revalidated on its next tool call: narrowing the role drops write at once.
+  host.setRoleFile('project', 'bounded.md', '---\nname: bounded\ndescription: Bounded work.\ntools: [read]\nmax_steps: 1\n---\nBounded body.')
+  await assert.rejects(host.callToolBypassingMask('write', {}, child), error => error.code === 'ROLE_TOOL_DENIED')
+  assert.equal(host.visibleToolNames(child).includes('write'), false)
+
+  // The recorded step budget is enforced from step 0 for the adopted run.
+  const first = await host.runModelStep(child)
+  assert.equal(first.entered, true)
+  const second = await host.runModelStep(child)
+  assert.equal(second.entered, false, 'max_steps bounds the adopted run')
+})

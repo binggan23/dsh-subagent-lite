@@ -1870,6 +1870,36 @@ export function createFakeHost(options = {}) {
     setSessionTitle(sessionId, title) {
       sessionTitles.set(sessionId, title)
     },
+    /**
+     * Simulate a real process restart for the Lite role sessions: the
+     * process-wide role-session registry is empty and every live Agent has lost
+     * the scope Lite installed on its own fiber (the host restores a child's
+     * native session, never another plugin's registrations). Native Agents,
+     * sessions and host-owned events stay as they are.
+     */
+    resetSessionRegistry() {
+      delete globalThis[Symbol.for('dsh-subagent-lite.role-sessions.v1')]
+      for (const agent of agentsById.values()) {
+        for (const [name, set] of [...listeners.entries()]) {
+          for (const entry of [...set]) {
+            if (entry.scope === agent) set.delete(entry)
+          }
+          if (set.size === 0) listeners.delete(name)
+        }
+        for (const dispose of [...(agentScopeDisposers.get(agent) ?? [])]) {
+          try {
+            dispose()
+          } catch {
+            // best effort, like the real fiber
+          }
+        }
+        agentScopeDisposers.delete(agent)
+        agentListeners.delete(agent)
+        agent.restrictions.length = 0
+        agentGuards.delete(agent)
+      }
+      return host
+    },
     /** Simulate a workspace leaving the native registry. */
     removeWorkspace(workspaceId) {
       const index = workspaceList.findIndex(workspace => workspace.id === workspaceId)
