@@ -471,7 +471,7 @@ test('child steps never count as Lead steps and counters are per tree', async ()
   assert.equal(host.storage.records('counters').find(item => item.treeId === rootB.id)?.leadSteps, 1)
 })
 
-test('one alert covers the whole stalled episode even when the anomaly kind changes', async () => {
+test('a tool dispatch is visible progress and starts a separate 45-minute anomaly', async () => {
   const host = await loadedHost({ manualTime: true })
   await host.callTool('Agent', { ...AGENT_ARGS, name: 'mixed-worker' }, host.root)
   const child = host.activations[0].child
@@ -479,20 +479,23 @@ test('one alert covers the whole stalled episode even when the anomaly kind chan
   await host.waitFor(() => host.notifications.length === 1)
   assert.equal(recordOf(host, 'd-1').watchdog.alert.kind, 'no-progress')
 
-  // A very long tool call begins after the alert: it is the same stalled
-  // episode, so it must not produce a second alert.
+  // A new tool dispatch is visible activity: the earlier alert is cleared,
+  // and the call itself is governed by the 45-minute rule (not at 20 minutes).
   const call = host.startToolCall(child, 'bash')
-  host.clock.advance(50 * MINUTE)
-  await host.waitFor(() => false, { attempts: 12 }).catch(() => {})
-  assert.equal(host.notifications.length, 1, 'still one alert for one episode')
-
-  // Real progress (the tool result) clears it; only then can a new kind alert.
-  host.finishToolCall(child, call.callId)
   await host.waitFor(() => recordOf(host, 'd-1').watchdog.alert === null)
-  host.startToolCall(child, 'bash')
-  host.clock.advance(45 * MINUTE)
+  host.clock.advance(44 * MINUTE)
+  await host.waitFor(() => false, { attempts: 12 }).catch(() => {})
+  assert.equal(host.notifications.length, 1, 'the in-flight tool does not alert at 20 or at 44 minutes')
+  host.clock.advance(1 * MINUTE)
   await host.waitFor(() => host.notifications.length === 2)
   assert.equal(recordOf(host, 'd-1').watchdog.alert.kind, 'same-tool')
+
+  // The result resets it; a later stall is a new anomaly again.
+  host.finishToolCall(child, call.callId)
+  await host.waitFor(() => recordOf(host, 'd-1').watchdog.alert === null)
+  host.clock.advance(20 * MINUTE)
+  await host.waitFor(() => host.notifications.length === 3)
+  assert.equal(recordOf(host, 'd-1').watchdog.alert.kind, 'no-progress')
 })
 
 test('the result view exposes the same bounded retention and watchdog state as status', async () => {

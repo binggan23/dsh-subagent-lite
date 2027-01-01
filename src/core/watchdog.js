@@ -84,12 +84,19 @@ export function markProgress(state, at) {
   state.chain = null
 }
 
-/** A tool dispatch. Known wait tools become waits instead of a tool chain. */
+/**
+ * A tool dispatch is visible progress: it resets the no-progress clock (and any
+ * earlier alert), and starts/extends the continuous same-tool chain whose
+ * 45-minute rule replaces the 20-minute rule while the call is in flight.
+ * A known wait tool (`wait_agent`) becomes a teammate wait instead.
+ */
 export function markToolCall(state, { callId, name, at }) {
   if (isWaitToolName(name)) {
+    state.progressAt = at
     addWait(state, { id: `tool:${callId}`, kind: 'teammate', at })
     return
   }
+  state.progressAt = at
   state.inFlight = state.inFlight.filter(item => item.callId !== callId)
   state.inFlight.push({ callId, name, since: at })
   if (state.chain !== null && state.chain.name === name) return

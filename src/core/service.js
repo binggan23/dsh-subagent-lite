@@ -5429,6 +5429,9 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         const callId = typeof event.data?.callId === 'string' ? event.data.callId : `${name}-${event.seq ?? 0}`
         if (state !== undefined) {
           markToolCall(state, { callId, name, at })
+          Promise.resolve()
+            .then(() => persistWatchdogProgress(token, state.progressAt, 'tool/call'))
+            .catch(error => log('warn', 'subagent-lite: could not record the Watchdog tool dispatch', error))
           armWatchdog()
         }
         return
