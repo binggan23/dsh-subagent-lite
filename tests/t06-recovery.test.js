@@ -1,0 +1,112 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { AGENT_ARGS, completed, loadedHost, restart, settle } from './support.js'
+
+function recordOf(host, delegationId) {
+  return host.storage.records('delegations').find(record => record.delegationId === delegationId)
+}
+
+test('a restart does not auto-start a provably unstarted request; the Lead confirms it in a batch', async () => {
+  const host = await loadedHost({ capacityLimit: 1 })
+  const root = host.root
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'holder' }, root)
+  const queued = await host.callTool('Agent', { ...AGENT_ARGS, name: 'queued' }, root)
+  assert.equal(queued.status, 'waiting-capacity')
+  const before = host.facts()
+
+  await restart(host)
+  const freshRoot = host.root
+  assert.equal(host.facts().startCalls, before.startCalls, 'startup does not dispatch')
+  assert.equal(host.facts().activations, before.activations)
+
+  const status = await host.callTool('AgentControl', { action: 'status', delegation_id: 'd-2' }, freshRoot)
+  assert.equal(status.delegation.recovery.category, 'unstarted')
+  assert.equal(status.delegation.recovery.state, 'pending-confirmation')
+  assert.equal(status.delegation.recovery.requires, 'lead-confirmation')
+  assert.ok(Array.isArray(status.delegation.recovery.evidence), 'the Lead sees the dispatch evidence')
+  assert.equal(typeof status.delegation.recovery.verify, 'string')
+
+  // Capacity frees up: the previous process's request must still wait for the Lead.
+  host.settleChild(host.activations[0].child.id, completed('holder done'))
+  await settle()
+  assert.equal(host.facts().startCalls, before.startCalls, 'capacity alone never re-dispatches pre-restart work')
+  assert.equal(host.activations.length, 1)
+
+  // A batch confirmation of provably-unstarted requests re-enters them with a new ready time.
+  const confirmed = await host.callTool('AgentControl', { action: 'resume', delegation_ids: ['d-2'] }, freshRoot)
+  assert.equal(confirmed.action, 'resume')
+  assert.equal(confirmed.state, 'confirmed')
+  assert.equal(confirmed.confirmed.length, 1)
+  assert.equal(confirmed.confirmed[0].delegation_id, 'd-2')
+  await host.waitFor(() => host.activations.length === 2)
+  await host.waitFor(() => recordOf(host, 'd-2').status === 'running')
+  assert.equal(host.activations.length, 2, 'exactly one new child was created')
+  const record = recordOf(host, 'd-2')
+  assert.equal(record.recovery.state, 'confirmed')
+  assert.equal(record.recovery.confirmedBy, 'lead')
+  assert.equal(record.recovery.category, 'unstarted')
+})
+
+test('batch confirmation refuses requests that are not provably unstarted and changes nothing', async () => {
+  const host = await loadedHost({ capacityLimit: 1 })
+  const root = host.root
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'holder' }, root)
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'queued' }, root)
+  await restart(host)
+  const freshRoot = host.root
+  const before = host.facts()
+  await assert.rejects(
+    host.callTool('AgentControl', { action: 'resume', delegation_ids: ['d-1', 'd-2'] }, freshRoot),
+    (error) => {
+      assert.equal(error.code, 'NOT_BATCH_CONFIRMABLE')
+      assert.match(error.message, /d-1/)
+      return true
+    },
+  )
+  assert.deepEqual(host.facts(), before, 'a rejected batch has no side effects')
+  assert.equal(recordOf(host, 'd-2').recovery.state, 'pending-confirmation')
+  assert.equal(recordOf(host, 'd-2').status, 'waiting-capacity')
+})
+
+test('an individually confirmed unstarted request revalidates and re-enters the queue with a new ready time', async () => {
+  const host = await loadedHost({ capacityLimit: 1, manualTime: true })
+  const root = host.root
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'holder' }, root)
+  const queued = await host.callTool('Agent', { ...AGENT_ARGS, name: 'queued' }, root)
+  const oldReadyAt = queued.ready_at
+  await restart(host)
+  const freshRoot = host.root
+  host.clock.advance(1000)
+  const confirmed = await host.callTool('AgentControl', { action: 'resume', delegation_id: 'd-2' }, freshRoot)
+  assert.equal(confirmed.action, 'resume')
+  assert.equal(confirmed.state, 'queued')
+  assert.equal(confirmed.status, 'waiting-capacity')
+  const record = recordOf(host, 'd-2')
+  assert.equal(record.recovery.state, 'confirmed')
+  assert.equal(record.recovery.confirmedBy, 'lead')
+  assert.equal(record.waitReason.readyAt > oldReadyAt, true, 'the confirmed request gets a new ready time, not its old priority')
+  const tree = host.storage.records('trees')[0]
+  const entry = tree.queue.find(item => item.delegationId === 'd-2')
+  assert.equal(entry.readyAt, record.waitReason.readyAt)
+})
+
+test('a confirmed unstarted request whose role or project no longer validates stays frozen for the Lead', async () => {
+  const host = await loadedHost({ capacityLimit: 1 })
+  const root = host.root
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'holder' }, root)
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'queued' }, root)
+  await restart(host)
+  const freshRoot = host.root
+  host.setProjectRoot('/fake/other-project')
+  await assert.rejects(
+    host.callTool('AgentControl', { action: 'resume', delegation_ids: ['d-2'] }, freshRoot),
+    (error) => {
+      assert.equal(error.code, 'PROJECT_CHANGED')
+      return true
+    },
+  )
+  const record = recordOf(host, 'd-2')
+  assert.equal(record.status, 'frozen')
+  assert.equal(record.frozen.reason, 'project-changed')
+  assert.equal(record.recovery.state, 'pending-confirmation', 'a failed revalidation does not count as confirmation')
+})

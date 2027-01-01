@@ -161,9 +161,14 @@ export function createFakeHost(options = {}) {
   let childSeq = 0
   let rootSeq = 0
   let pendingHold = null
+  let pendingResultHold = null
+  let pendingSendHold = null
+  let pendingSendResultHold = null
   let pendingStartFailure = null
   let interruptFailure = null
   let sendFailure = null
+  /** Native run ledger per child session (survives plugin restarts). */
+  const runsByChild = new Map()
   let disposed = false
   let sendSeq = 0
   const conversation = []
@@ -810,6 +815,15 @@ export function createFakeHost(options = {}) {
       settle(resultValue) {
         if (record.settled) return
         record.settled = true
+        if (record.runEntry !== undefined) {
+          record.runEntry.endedAt = clock.now()
+          record.runEntry.stopReason = typeof resultValue?.stopReason === 'string' ? resultValue.stopReason : 'completed'
+          record.runEntry.outputText = Array.isArray(resultValue?.output)
+            ? resultValue.output.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n')
+            : ''
+          record.runEntry.active = false
+        }
+        if (child !== undefined && child !== null) child.status = 'idle'
         emit('subagent/end', {
           runId,
           id: childId,
@@ -824,10 +838,32 @@ export function createFakeHost(options = {}) {
       reject(error) {
         if (record.settled) return
         record.settled = true
+        if (record.runEntry !== undefined) {
+          record.runEntry.endedAt = clock.now()
+          record.runEntry.stopReason = 'error'
+          record.runEntry.active = false
+        }
+        if (child !== undefined && child !== null) child.status = 'idle'
         rejectResult(error)
       },
     }
     activations.push(record)
+    if (child !== undefined && child !== null) child.status = 'running'
+    let runs = runsByChild.get(childId)
+    if (runs === undefined) {
+      runs = []
+      runsByChild.set(childId, runs)
+    }
+    const runEntry = {
+      runId,
+      startedAt: clock.now(),
+      endedAt: null,
+      stopReason: null,
+      outputText: null,
+      active: true,
+    }
+    runs.push(runEntry)
+    record.runEntry = runEntry
     emit('subagent/start', {
       runId,
       provider: spec.provider,
@@ -910,7 +946,13 @@ export function createFakeHost(options = {}) {
     const child = addAgent({ id: childId, parent, memberName: path })
     emit('agent/created', { agent: child, source: 'startup' })
     spec.inheritedHistory = chosen.inheritsParentContext === true ? inheritedHistoryOf(parent) : []
-    return publishActivation({ spec, parent, child, name: path, childId })
+    const activation = publishActivation({ spec, parent, child, name: path, childId })
+    if (pendingResultHold !== null) {
+      const hold = pendingResultHold
+      pendingResultHold = null
+      await hold.promise
+    }
+    return activation
   }
 
   const subagents = {
@@ -938,6 +980,11 @@ export function createFakeHost(options = {}) {
      * inbox acceptance only; subagent/start and subagent/end report the run.
      */
     async sendMessage(sender, targetId, content, _options) {
+      if (pendingSendHold !== null) {
+        const hold = pendingSendHold
+        pendingSendHold = null
+        await hold.promise
+      }
       const target = agentsById.get(targetId)
       if (target === undefined) throw hostError('SubagentError', 'UNAUTHORIZED', `no member ${targetId}`)
       if (sender.id === targetId) throw hostError('SubagentError', 'UNAUTHORIZED', 'sendMessage requires another agent in the subagent tree')
@@ -955,6 +1002,11 @@ export function createFakeHost(options = {}) {
         // Resident member or the root: ordinary steer into the live inbox.
         target.steers.push({ content })
         messageCalls.push({ senderId: sender.id, targetId, content, messageId, coldResume: false })
+        if (pendingSendResultHold !== null) {
+          const hold = pendingSendResultHold
+          pendingSendResultHold = null
+          await hold.promise
+        }
         return messageId
       }
       // Cold resume of an existing child session.
@@ -982,6 +1034,11 @@ export function createFakeHost(options = {}) {
       })
       target.steers.push({ content })
       messageCalls.push(call)
+      if (pendingSendResultHold !== null) {
+        const hold = pendingSendResultHold
+        pendingSendResultHold = null
+        await hold.promise
+      }
       return messageId
     },
     interrupt(targetSessionId, authority) {
@@ -992,7 +1049,34 @@ export function createFakeHost(options = {}) {
         throw failure
       }
     },
-    listDescendants: async () => [],
+    async listDescendants(rootSessionId) {
+      // Durable descendant catalog: walk the recorded parent/child edges from
+      // the requested root. Activity is derived from live unsettled runs.
+      let root = agentsById.get(rootSessionId)
+      if (root === undefined) root = rootList.find(candidate => candidate.id === rootSessionId)
+      if (root === undefined || root === null) return []
+      const rows = []
+      const walk = (parent, depth, pathPrefix) => {
+        for (const child of childrenOf.get(parent) ?? []) {
+          const name = child.memberName ?? child.id
+          const path = pathPrefix === '' ? name : `${pathPrefix}/${name}`
+          const running = activations.some(item => !item.settled && item.child?.id === child.id)
+          rows.push({
+            id: child.id,
+            parentId: parent.id,
+            depth,
+            path,
+            kind: 'child',
+            mode: 'continuable',
+            hasChildren: (childrenOf.get(child)?.size ?? 0) > 0,
+            activity: running ? 'running' : 'inactive',
+          })
+          walk(child, depth + 1, path)
+        }
+      }
+      walk(root, 1, '')
+      return rows
+    },
     startActivation,
     /** Test hook: make the next sendMessage reject (cold resume failure). */
     failNextSend(error) {
@@ -1396,6 +1480,25 @@ export function createFakeHost(options = {}) {
     liteRoleFs,
     liteClock: clock,
     liteScheduler: scheduler,
+    liteSessionFacts: {
+      sessionFacts(id) {
+        const runs = runsByChild.get(id) ?? []
+        const active = [...runs].reverse().find(run => run.active === true)
+        const last = runs.length === 0 ? undefined : runs[runs.length - 1]
+        const agent = agentsById.get(id)
+        return {
+          available: true,
+          exists: agent !== undefined || runs.length > 0 || [...childrenOf.values()].some(set => [...set].some(child => child.id === id)),
+          live: agent !== undefined,
+          status: agent?.status === 'running' ? 'running' : 'idle',
+          lastRunId: last?.runId ?? null,
+          activeRunId: active?.runId ?? null,
+          lastStopReason: last !== undefined && last.active !== true ? (last.stopReason ?? null) : null,
+          lastOutputText: last !== undefined && last.active !== true ? (last.outputText ?? null) : null,
+          runs: runs.length,
+        }
+      },
+    },
   }
 
   function getService(name) {
@@ -1656,6 +1759,42 @@ export function createFakeHost(options = {}) {
         },
       }
     },
+    /** Pause after the host created the child and published its run, before startActivation returns. */
+    holdNextStartResult() {
+      let release
+      const promise = new Promise((resolve) => { release = resolve })
+      pendingResultHold = { promise }
+      return {
+        release: () => {
+          pendingResultHold = null
+          release()
+        },
+      }
+    },
+    /** Pause a continuation message before the host accepts it. */
+    holdNextSend() {
+      let release
+      const promise = new Promise((resolve) => { release = resolve })
+      pendingSendHold = { promise }
+      return {
+        release: () => {
+          pendingSendHold = null
+          release()
+        },
+      }
+    },
+    /** Pause a continuation message after inbox acceptance, before sendMessage returns its id. */
+    holdNextSendResult() {
+      let release
+      const promise = new Promise((resolve) => { release = resolve })
+      pendingSendResultHold = { promise }
+      return {
+        release: () => {
+          pendingSendResultHold = null
+          release()
+        },
+      }
+    },
     failNextStart(error) {
       pendingStartFailure = error instanceof Error ? error : hostError('SubagentError', 'HOST_ERROR', String(error))
     },
@@ -1708,6 +1847,8 @@ export function createFakeHost(options = {}) {
 
 function createFakeStorage(options) {
   const writes = []
+  /** Domain name -> table map, surviving close()/open() like a durable backend. */
+  const durableTables = new Map()
   const failureRules = []
   const openCalls = []
   let writeHold = null
@@ -1825,9 +1966,17 @@ function createFakeStorage(options) {
     if (spec === null || typeof spec !== 'object' || typeof spec.name !== 'string') {
       throw new Error('fake-host: invalid storage domain spec')
     }
-    const tables = new Map()
     const handles = new Map()
-    for (const name of Object.keys(spec.tables ?? {})) tables.set(name, new Map())
+    // Durable per-record backend: closing and reopening the same domain keeps
+    // its tables (the real JSON backend persists to disk).
+    let tables = durableTables.get(spec.name)
+    if (tables === undefined) {
+      tables = new Map()
+      durableTables.set(spec.name, tables)
+    }
+    for (const name of Object.keys(spec.tables ?? {})) {
+      if (!tables.has(name)) tables.set(name, new Map())
+    }
     return {
       spec,
       name: spec.name,

@@ -355,7 +355,101 @@ function createHostPort(ctx, runtime = {}) {
     return { ok: true, task: confirmed, persistence: 'confirmed' }
   }
 
+  function treeCallerOf(treeId) {
+    const agents = readService(ctx, 'agents')
+    const subagents = readService(ctx, 'subagents')
+    if (agents === undefined || typeof agents.get !== 'function'
+      || subagents === undefined || typeof subagents.rootOf !== 'function') return undefined
+    const root = agents.get(treeId)
+    if (root === undefined || root === null) return undefined
+    try {
+      if (subagents.rootOf(root) !== root) return undefined
+    } catch {
+      return undefined
+    }
+    return { id: root.id, rootId: root.id, agent: root, root }
+  }
+
+  /**
+   * Native facts used by restart recovery: durable member catalog
+   * (`listDescendants`), live agents (`agents.get`), optional run facts and the
+   * task owner/revision. Everything is best-effort; `available:false` means the
+   * host could not answer and recovery stays conservative.
+   */
+  async function nativeFactsOf(request) {
+    const facts = { available: true, member: null, session: null, task: null }
+    const treeId = typeof request?.treeId === 'string' ? request.treeId : null
+    const subagents = readService(ctx, 'subagents')
+    const agents = readService(ctx, 'agents')
+    let catalog
+    if (treeId === null || subagents === undefined || typeof subagents.listDescendants !== 'function') {
+      facts.available = false
+    } else {
+      try {
+        catalog = await subagents.listDescendants(treeId)
+      } catch (error) {
+        facts.available = false
+        catalog = undefined
+        warn(ctx?.logger, 'subagent-lite: could not list native descendants during recovery', error)
+      }
+    }
+    const candidateId = request?.childSessionId ?? request?.reservedChildId ?? null
+    if (candidateId !== null && candidateId !== undefined) {
+      const row = Array.isArray(catalog)
+        ? catalog.find(entry => entry !== null && entry !== undefined && entry.id === candidateId)
+        : undefined
+      const live = typeof agents?.get === 'function' ? agents.get(candidateId) : undefined
+      facts.member = {
+        present: row !== undefined || (live !== undefined && live !== null),
+        live: live !== undefined && live !== null,
+        running: live?.status === 'running',
+        name: (row !== undefined && typeof row.path === 'string' && row.path !== '') ? row.path : (live?.memberName ?? null),
+      }
+      const seam = readService(ctx, 'liteSessionFacts')
+      if (seam !== undefined && seam !== null && typeof seam.sessionFacts === 'function') {
+        try {
+          const session = await seam.sessionFacts(candidateId)
+          facts.session = session === undefined || session === null ? { available: false } : session
+        } catch {
+          facts.session = { available: false }
+        }
+      } else {
+        // Fall back to live-agent liveness only; run ids are unavailable.
+        facts.session = {
+          available: live !== undefined && live !== null,
+          exists: row !== undefined || (live !== undefined && live !== null),
+          activeRunId: live?.status === 'running' ? null : null,
+          lastRunId: null,
+          lastStopReason: null,
+        }
+      }
+    }
+    if (typeof request?.taskId === 'string' && request.taskId !== '') {
+      const caller = treeCallerOf(treeId)
+      if (caller === undefined) {
+        facts.task = { available: false }
+      } else {
+        const taskFacts = await taskFactsOf(caller, request.taskId)
+        if (taskFacts.available !== true) facts.task = { available: false }
+        else if (taskFacts.enabled !== true) facts.task = { available: false }
+        else if (taskFacts.task === null || taskFacts.task === undefined) facts.task = { available: true, exists: false }
+        else {
+          facts.task = {
+            available: true,
+            exists: true,
+            ownerId: taskFacts.task.ownerId ?? null,
+            status: taskFacts.task.status ?? null,
+            revision: taskFacts.task.revision ?? null,
+          }
+        }
+      }
+    }
+    return facts
+  }
+
   return {
+    nativeFacts: nativeFactsOf,
+
     checkStart({ provider, needsAgentOptions }) {
       const tools = readService(ctx, 'tools')
       const subagents = readService(ctx, 'subagents')
@@ -500,6 +594,7 @@ function createHostPort(ctx, runtime = {}) {
           provider: request.provider,
           label: request.label,
           ...(request.name === undefined ? {} : { name: request.name }),
+          ...(request.childId === undefined ? {} : { childId: request.childId }),
           prompt: request.prompt,
           parent: caller.agent,
           signal,
@@ -587,18 +682,7 @@ function createHostPort(ctx, runtime = {}) {
     releaseTask: releaseTaskOf,
 
     treeCaller(treeId) {
-      const agents = readService(ctx, 'agents')
-      const subagents = readService(ctx, 'subagents')
-      if (agents === undefined || typeof agents.get !== 'function'
-        || subagents === undefined || typeof subagents.rootOf !== 'function') return undefined
-      const root = agents.get(treeId)
-      if (root === undefined || root === null) return undefined
-      try {
-        if (subagents.rootOf(root) !== root) return undefined
-      } catch {
-        return undefined
-      }
-      return { id: root.id, rootId: root.id, agent: root, root }
+      return treeCallerOf(treeId)
     },
 
     resolveMemberTree(info) {
@@ -821,6 +905,7 @@ export async function apply(ctx, config = {}) {
     const service = createLiteService({
       clock: testClock ?? { now: () => Date.now() },
       scheduler: testScheduler ?? createNodeScheduler(),
+      ids: { reserveChildId: () => randomUUID() },
       store: storage.port,
       host: hostPort,
       roles: catalog,
@@ -835,6 +920,9 @@ export async function apply(ctx, config = {}) {
       },
     })
     serviceForCleanup = service
+    // Restart recovery: classify persisted work and gate it behind the Lead.
+    // Nothing is auto-dispatched or auto-continued here.
+    await service.reconcileOnStartup()
     runtime.onTaskAuthorizationLost = (info) => {
       Promise.resolve()
         .then(() => service.noteTaskAuthorizationLost(info))

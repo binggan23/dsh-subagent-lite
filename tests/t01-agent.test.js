@@ -63,7 +63,11 @@ test('acceptance is persisted before dispatch and no native identity is shown be
   const receipt = await pending
   assert.equal(receipt.status, 'running')
   assert.equal(receipt.member_name, 'agent-1')
-  assert.equal(receipt.child_session_id, 'child-1')
+  // T06: creation reserves the child session id before the host call and
+  // passes it as `startActivation({childId})`; the host confirms that same id.
+  assert.equal(receipt.child_session_id, host.activations[0].child.id)
+  assert.equal(starting.execution.reservedChildId, receipt.child_session_id)
+  assert.equal(host.startCalls[0].childId, receipt.child_session_id)
 })
 
 test('omitted name lets the host assign the member name', async () => {

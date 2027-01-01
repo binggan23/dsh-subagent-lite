@@ -18,7 +18,7 @@ export const CONTROL_ACTIONS = ['roles', 'status', 'cancel', 'stop', 'resume', '
 /** Actions this build implements. */
 export const IMPLEMENTED_CONTROL_ACTIONS = ['roles', 'status', 'cancel', 'stop', 'resume', 'handoff', 'accept', 'close', 'result']
 
-const CONTROL_FIELDS = new Set(['action', 'delegation_id', 'execution_id', 'result_version', 'question', 'message'])
+const CONTROL_FIELDS = new Set(['action', 'delegation_id', 'delegation_ids', 'execution_id', 'result_version', 'question', 'message', 'confirm'])
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -180,5 +180,37 @@ export function validateControlArgs(raw) {
     }
     message = raw.message
   }
-  return { action: raw.action, delegationId, executionId, resultVersion, question, message }
+  let delegationIds
+  if (raw.delegation_ids !== undefined) {
+    if (raw.action !== 'resume') {
+      throw new LiteError('INVALID_ARGUMENT', 'delegation_ids is only valid for AgentControl action "resume" (batch-confirm provably-unstarted requests after a restart).')
+    }
+    if (!Array.isArray(raw.delegation_ids) || raw.delegation_ids.length === 0) {
+      throw new LiteError('INVALID_ARGUMENT', 'delegation_ids must be a non-empty array of delegation ids such as ["d-1","d-2"].')
+    }
+    if (raw.delegation_ids.length > 100) {
+      throw new LiteError('INVALID_ARGUMENT', 'delegation_ids is limited to 100 ids per batch.')
+    }
+    if (delegationId !== undefined) {
+      throw new LiteError('INVALID_ARGUMENT', 'Use either delegation_id or delegation_ids for resume, not both.')
+    }
+    delegationIds = []
+    for (const id of raw.delegation_ids) {
+      if (typeof id !== 'string' || id.trim() === '') {
+        throw new LiteError('INVALID_ARGUMENT', 'delegation_ids must contain non-empty delegation id strings.')
+      }
+      if (!delegationIds.includes(id.trim())) delegationIds.push(id.trim())
+    }
+  }
+  let confirm
+  if (raw.confirm !== undefined) {
+    if (typeof raw.confirm !== 'boolean') {
+      throw new LiteError('INVALID_ARGUMENT', 'confirm must be true or false (it confirms an individually verified recovery record).')
+    }
+    if (raw.action !== 'resume') {
+      throw new LiteError('INVALID_ARGUMENT', 'confirm is only valid for AgentControl action "resume".')
+    }
+    confirm = raw.confirm
+  }
+  return { action: raw.action, delegationId, delegationIds, executionId, resultVersion, question, message, confirm }
 }

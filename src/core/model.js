@@ -66,6 +66,22 @@ export const DELIVERY_STATES = Object.freeze(['none', 'pending-delivery', 'recei
 /** Result notification states (same vocabulary; `none` before a result exists). */
 export const NOTIFICATION_STATES = DELIVERY_STATES
 
+/**
+ * Restart recovery classification (T06). Every persisted delegation that existed
+ * before this process started is classified into one of these three categories:
+ * `unstarted` (no external action could have happened), `possibly-executed`
+ * (a dispatch intent exists without a durable outcome), or `terminal` (a known
+ * final result/closure is already persisted). `gated` recovery states still
+ * require the Lead before any dispatch.
+ */
+export const RECOVERY_CATEGORIES = Object.freeze(['unstarted', 'possibly-executed', 'terminal'])
+
+export const RECOVERY_STATES = Object.freeze(['pending-confirmation', 'needs-verification', 'not-required', 'confirmed', 'restored'])
+
+export const RECOVERY_REQUIRES = Object.freeze(['lead-confirmation', 'item-verification', 'none'])
+
+export const RECOVERY_GATED_STATES = Object.freeze(['pending-confirmation', 'needs-verification'])
+
 /** Host tools replaced by the managed creation entry while managed mode is active. */
 export const NATIVE_CREATE_TOOL_NAMES = Object.freeze(['subagent', 'subagent_fork'])
 
@@ -262,6 +278,10 @@ export function parseDelegationRecord(value) {
   assertNullableString(execution.nativeRunId, 'execution.nativeRunId')
   assertNullableNumber(execution.startedAt, 'execution.startedAt')
   assertNullableNumber(execution.endedAt, 'execution.endedAt')
+  if (execution.reservedChildId !== undefined) assertNullableString(execution.reservedChildId, 'execution.reservedChildId')
+  if (execution.intentAt !== undefined) assertNullableNumber(execution.intentAt, 'execution.intentAt')
+  if (execution.priorRunId !== undefined) assertNullableString(execution.priorRunId, 'execution.priorRunId')
+  if (execution.adopted !== undefined) assertNullableBoolean(execution.adopted, 'execution.adopted')
   if (execution.history !== undefined) {
     assertArray(execution.history, 'execution.history')
     for (const [index, entry] of execution.history.entries()) {
@@ -280,6 +300,9 @@ export function parseDelegationRecord(value) {
   assertOneOf(delivery.state, DELIVERY_STATES, 'delivery.state')
   assertNullableString(delivery.messageId, 'delivery.messageId')
   assertNullableNumber(delivery.updatedAt, 'delivery.updatedAt')
+  if (delivery.code !== undefined) assertNullableString(delivery.code, 'delivery.code')
+  if (delivery.detail !== undefined) assertNullableString(delivery.detail, 'delivery.detail')
+  if (delivery.intentAt !== undefined) assertNullableNumber(delivery.intentAt, 'delivery.intentAt')
 
   const result = assertRecord(value.result, 'result')
   assertNumber(result.version, 'result.version')
@@ -350,6 +373,27 @@ export function parseDelegationRecord(value) {
     assertOneOf(base.state, DELIVERY_STATES, 'resumeBaseDelivery.state')
     assertNullableString(base.messageId, 'resumeBaseDelivery.messageId')
     assertNullableNumber(base.updatedAt, 'resumeBaseDelivery.updatedAt')
+  }
+
+  if (value.recovery !== undefined && value.recovery !== null) {
+    const recovery = assertRecord(value.recovery, 'recovery')
+    assertOneOf(recovery.category, RECOVERY_CATEGORIES, 'recovery.category')
+    assertOneOf(recovery.state, RECOVERY_STATES, 'recovery.state')
+    assertOneOf(recovery.requires, RECOVERY_REQUIRES, 'recovery.requires')
+    assertNumber(recovery.at, 'recovery.at')
+    assertString(recovery.verify, 'recovery.verify')
+    assertNullableNumber(recovery.confirmedAt, 'recovery.confirmedAt')
+    assertNullableString(recovery.confirmedBy, 'recovery.confirmedBy')
+    if (recovery.disposition !== undefined) assertNullableString(recovery.disposition, 'recovery.disposition')
+    if (recovery.detail !== undefined) assertNullableString(recovery.detail, 'recovery.detail')
+    assertArray(recovery.evidence, 'recovery.evidence')
+    for (const [index, item] of recovery.evidence.entries()) {
+      assertRecord(item, `recovery.evidence[${index}]`)
+      assertString(item.kind, `recovery.evidence[${index}].kind`)
+      if (item.detail !== undefined) assertNullableString(item.detail, `recovery.evidence[${index}].detail`)
+      if (item.ref !== undefined) assertNullableString(item.ref, `recovery.evidence[${index}].ref`)
+      if (item.at !== undefined) assertNullableNumber(item.at, `recovery.evidence[${index}].at`)
+    }
   }
 
   assertArray(value.taskReturns, 'taskReturns')
@@ -644,6 +688,10 @@ export function createDelegationRecord({ delegationId, treeId, role, lifetime, r
       nativeRunId: null,
       startedAt: null,
       endedAt: null,
+      reservedChildId: null,
+      intentAt: null,
+      priorRunId: null,
+      adopted: false,
       history: [],
     },
     delivery: { state: 'none', messageId: null, updatedAt: null },
