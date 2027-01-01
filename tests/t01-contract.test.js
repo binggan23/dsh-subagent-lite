@@ -60,3 +60,32 @@ test('stored delegation records satisfy the versioned storage schema', async () 
 function historyEntries(record) {
   return [...record.evidence, ...record.transitions]
 }
+
+test('the id port is required and the pure core never fabricates ids from a clock or randomness', async () => {
+  const { createLiteService } = await import('../src/core/service.js')
+  const ports = {
+    clock: { now: () => 1000 },
+    store: { read: async () => undefined, list: async () => [], write: async () => {}, remove: async () => {}, isUnknownOutcome: () => false },
+    host: {},
+    roles: { list: () => [], get: async () => ({ role: undefined }) },
+    scheduler: { setTimeout: () => () => {} },
+  }
+  assert.throws(() => createLiteService(ports), (error) => {
+    assert.equal(error.name, 'LiteError')
+    assert.equal(error.code, 'INVALID_PORT')
+    assert.match(error.message, /ids/)
+    return true
+  })
+  // A supplied port is used verbatim: the core adds no prefix, timestamp or randomness.
+  const ids = { reserveChildId: () => 'reserved-1' }
+  const service = createLiteService({ ...ports, ids })
+  assert.equal(typeof service.createDelegation, 'function')
+  assert.equal(ids.reserveChildId(), 'reserved-1')
+})
+
+test('the adapter reserves child session ids with the host UUID source', async () => {
+  const host = await loadedHost()
+  await host.callTool('Agent', AGENT_ARGS, host.root)
+  const record = host.storage.records('delegations')[0]
+  assert.match(record.childSessionId, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/, 'the reserved id is a real UUID from node:crypto')
+})

@@ -122,15 +122,24 @@ function isRecord(value) {
 
 /**
  * Create the Lite service over injected ports.
- * @param {object} ports - `clock`, `store`, `host`, `roles`, `scheduler`, optional `log`.
+ * @param {object} ports - `clock`, `store`, `host`, `roles`, `scheduler`, `ids`,
+ *   optional `log`.
+ * @param {{ now: () => number }} ports.clock - all timestamps.
+ * @param {{ read: Function, list: Function, write: Function, remove: Function, isUnknownOutcome: Function }} ports.store - persistence; `isUnknownOutcome(error)` decides unknown vs known write failure.
+ * @param {object} ports.host - host adapter (subagents, tasks, notifications, native facts, ...).
+ * @param {object} ports.roles - role catalog and trust store.
+ * @param {{ setTimeout: (fn: Function, ms: number) => Function }} ports.scheduler - timers.
+ * @param {{ reserveChildId: () => string }} ports.ids - required child-session id port. The pure core has no clock or randomness of its own: the host adapter supplies `node:crypto.randomUUID()`, tests supply a deterministic counter. Missing or malformed ports fail fast at construction.
+ * @param {Function} [ports.log] - `(level, message, error)` logging sink.
  * @returns the managed delegation API.
  */
 export function createLiteService({ clock, store, host, roles, scheduler, log = () => {}, ids }) {
   const chains = new Map()
   /** Reserved child session ids for creations (internal until the host confirms). */
-  const idPort = ids ?? {
-    reserveChildId: () => `lite-child-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+  if (ids === undefined || ids === null || typeof ids.reserveChildId !== 'function') {
+    throw new LiteError('INVALID_PORT', 'subagent-lite: createLiteService requires an `ids` port with reserveChildId(). The pure core has no clock or randomness of its own; the host adapter supplies node:crypto randomUUID and tests supply a deterministic counter.')
   }
+  const idPort = ids
   /** Set once the startup recovery classification over persisted work has run. */
   let startupReconciled = false
   /** Latest bounded host capability/notice snapshot (set by the host adapter). */
