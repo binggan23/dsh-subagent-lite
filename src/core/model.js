@@ -109,8 +109,6 @@ export const UNSTARTED_STATUSES = Object.freeze([
 ])
 
 /** Statuses that hold a place in the per-tree ready queue. */
-export const READY_QUEUE_STATUSES = Object.freeze([STATUS.WAITING_CAPACITY])
-
 /** Lite-owned default queue/reminder/watchdog/retention settings (persisted in the settings table). */
 export const DEFAULT_SETTINGS = Object.freeze({
   maxUnstartedPerTree: 100,
