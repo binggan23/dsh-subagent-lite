@@ -31,25 +31,35 @@ export function reviewOf(record) {
   return null
 }
 
-/** Whether the minimum Lead-step retention captured for the result elapsed. */
+/** True when this record captured a retention threshold and baseline. */
+export function hasRetentionBaseline(retention) {
+  return retention !== null && retention !== undefined
+    && retention.resultReturnedAt !== null && retention.resultReturnedAt !== undefined
+    && Number.isInteger(retention.minLeadSteps)
+    && Number.isInteger(retention.baseLeadStep)
+}
+
+/**
+ * Whether the minimum Lead-step retention captured for the result elapsed.
+ * A record that never captured a threshold (written before T07) is never
+ * treated as elapsed: the service stamps a fresh baseline instead.
+ */
 export function retentionSatisfied(retention, leadSteps) {
-  if (retention === null || retention === undefined) return false
-  if (retention.resultReturnedAt === null || retention.resultReturnedAt === undefined) return false
-  const min = Number.isInteger(retention.minLeadSteps) ? retention.minLeadSteps : 0
+  if (!hasRetentionBaseline(retention)) return false
+  const min = retention.minLeadSteps
   if (min <= 0) return true
-  const base = Number.isInteger(retention.baseLeadStep) ? retention.baseLeadStep : 0
   if (!Number.isFinite(leadSteps)) return false
-  return leadSteps - base >= min
+  return leadSteps - retention.baseLeadStep >= min
 }
 
 /** Lead steps remaining before the retention elapses (0 when elapsed). */
 export function retentionRemaining(retention, leadSteps) {
   if (retention === null || retention === undefined || retention.resultReturnedAt === null || retention.resultReturnedAt === undefined) return null
-  const min = Number.isInteger(retention.minLeadSteps) ? retention.minLeadSteps : 0
+  if (!hasRetentionBaseline(retention)) return null
+  const min = retention.minLeadSteps
   if (min <= 0) return 0
-  const base = Number.isInteger(retention.baseLeadStep) ? retention.baseLeadStep : 0
   if (!Number.isFinite(leadSteps)) return null
-  return Math.max(0, base + min - leadSteps)
+  return Math.max(0, retention.baseLeadStep + min - leadSteps)
 }
 
 /**
@@ -80,9 +90,11 @@ export function retentionView(record, leadSteps) {
     ? 'reclaimed'
     : review === null
       ? 'review-required'
-      : remaining === 0
-        ? 'satisfied'
-        : 'pending'
+      : remaining === null
+        ? 'not-captured'
+        : remaining === 0
+          ? 'satisfied'
+          : 'pending'
   return {
     state,
     result_returned_at: retention.resultReturnedAt,

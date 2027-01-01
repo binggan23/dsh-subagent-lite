@@ -61,9 +61,10 @@ import {
   markToolResult,
 } from './watchdog.js'
 import {
+  hasRetentionBaseline,
   reclaimDecision,
-  retentionSatisfied,
   retentionView,
+  reviewOf,
 } from './retention.js'
 
 const PUMP_TICK_MS = 5 * 60 * 1000
@@ -5208,7 +5209,11 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       if (record.treeId !== treeId) continue
       if (record.lifetime !== 'temporary') continue
       const decision = reclaimDecision(record, leadSteps)
-      if (decision.reclaim !== true) continue
+      const legacyReviewed = ['in-retention', 'accepted-result', 'closed'].includes(record.status)
+        && (record.result?.version ?? 0) > 0
+        && reviewOf(record) !== null
+        && !hasRetentionBaseline(record.retention)
+      if (decision.reclaim !== true && !legacyReviewed) continue
       const at = now()
       const key = delegationKey(treeId, record.delegationId)
       const run = async () => {
@@ -5219,6 +5224,26 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
           return null
         }
         if (current === undefined || current === null) return null
+        // A reviewed temporary record written before T07 has no captured
+        // threshold: stamp one from now (never retroactive) instead of
+        // reclaiming it on the first Lead step after the upgrade.
+        if (current.lifetime === 'temporary'
+          && ['in-retention', 'accepted-result', 'closed'].includes(current.status)
+          && (current.result?.version ?? 0) > 0
+          && reviewOf(current) !== null
+          && !hasRetentionBaseline(current.retention)) {
+          const settings = await readSettings()
+          const stamped = structuredClone(current)
+          stamped.retention = {
+            ...retentionBaseline(current, { at, minLeadSteps: retentionMinOf(settings), leadSteps }),
+            acceptedAt: current.retention?.acceptedAt ?? null,
+            closedAt: current.retention?.closedAt ?? null,
+            reclaimedAt: null,
+          }
+          stamped.updatedAt = at
+          await storeAgree(key, stamped)
+          return null
+        }
         if (reclaimDecision(current, leadSteps).reclaim !== true) return null
         const transitioned = applyTransition(current, {
           to: STATUS.RECLAIMED,

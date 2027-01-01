@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { AGENT_ARGS, completed, loadedHost, notificationText, restart, settle } from './support.js'
+import { AGENT_ARGS, completed, loadedHost, notificationText, restart, settle, watchdogNotices } from './support.js'
 
 const MINUTE = 60 * 1000
 
@@ -422,4 +422,46 @@ test('recovery-gated and stopped work never produces a Watchdog alert', async ()
   assert.match(notificationText(stopping.notifications[0]), /Stop escalation/i)
   assert.equal(/no visible progress/i.test(notificationText(stopping.notifications[0])), false)
   assert.equal(stopping.interruptCalls.length, 1, 'a stopping execution is never auto-stopped twice')
+})
+
+test('a handoff waiting-lead execution is not reported as stalled', async () => {
+  const host = await loadedHost({ manualTime: true })
+  await host.ctx.subagentLite.updateSettings({ watchdog_auto_stop_enabled: true })
+  const receipt = await host.callTool('Agent', { ...AGENT_ARGS, name: 'questioning-worker' }, host.root)
+  const child = host.activations[0].child
+  await host.callTool('AgentControl', { action: 'handoff', question: 'Which branch?' }, child)
+  host.settleChild(child.id, { output: [], stopReason: 'completed' })
+  await host.waitFor(() => recordOf(host, 'd-1').execution.endedAt !== null)
+  host.clock.advance(120 * MINUTE)
+  await host.waitFor(() => false, { attempts: 12 }).catch(() => {})
+  assert.equal(watchdogNotices(host).length, 0, 'a handoff is a Lead wait, not a stall')
+  assert.equal(host.interruptCalls.length, 0)
+  const record = recordOf(host, 'd-1')
+  assert.equal(record.status, 'waiting-lead')
+  assert.equal(record.execution.endedAt !== null, true)
+  assert.equal(record.taskReturns.length, 0)
+  assert.equal(receipt.status, 'running')
+})
+
+test('child steps never count as Lead steps and counters are per tree', async () => {
+  const host = await loadedHost({ manualTime: true, roots: 2 })
+  const [rootA, rootB] = host.roots
+  const child = await host.callTool('Agent', { ...AGENT_ARGS, name: 'worker' }, rootA)
+  host.settleActivation(0, completed('done'))
+  await host.waitFor(() => recordOf(host, 'd-1').status === 'pending-acceptance')
+  const childAgent = host.agents.get(child.child_session_id)
+
+  // A child model step is progress for the Watchdog, never a Lead step.
+  await host.runModelStep(childAgent)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(host.storage.records('counters').length, 0, 'a child step does not create a Lead step counter')
+
+  // A Lead step on another tree does not advance this tree's counter.
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'worker-b' }, rootB)
+  host.leadStep(rootB)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(host.storage.records('counters').some(item => item.treeId === rootA.id), false)
+  host.leadStep(rootA)
+  await host.waitFor(() => host.storage.records('counters').some(item => item.treeId === rootA.id && item.leadSteps === 1))
+  assert.equal(host.storage.records('counters').find(item => item.treeId === rootB.id)?.leadSteps, 1)
 })

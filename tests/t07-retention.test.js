@@ -267,3 +267,39 @@ test('a failure with a prior success cannot be closed, so it never reaches recla
   )
   assert.equal(recordOf(host, 'd-1').status, 'reclaimed')
 })
+
+test('a reviewed record without a captured threshold (pre-T07) gets a fresh baseline', async () => {
+  const host = await loadedHost({ manualTime: true })
+  const receipt = await startResult(host)
+  await host.callTool('AgentControl', { action: 'accept', delegation_id: receipt.delegation_id, result_version: 1 }, host.root)
+  // Simulate a record accepted before T07: the baseline was never captured.
+  const map = host.storage.tableMap('delegations')
+  const key = `${host.root.id}__d-1`
+  const stored = structuredClone(map.get(key))
+  stored.retention.baseLeadStep = null
+  stored.retention.minLeadSteps = null
+  map.set(key, stored)
+
+  await runLeadSteps(host, 10)
+  await new Promise(resolve => setImmediate(resolve))
+  const stamped = recordOf(host, 'd-1')
+  assert.equal(stamped.status, 'accepted-result', 'no retroactive reclaim from an uncaptured threshold')
+  assert.equal(stamped.retention.minLeadSteps, 50, 'the current threshold is captured from now')
+  assert.equal(stamped.retention.baseLeadStep, 1, 'the baseline starts at the first Lead step after the upgrade')
+  await runLeadSteps(host, 41)
+  await host.waitFor(() => recordOf(host, 'd-1').status === 'reclaimed')
+})
+
+test('a reclaimed delegation keeps its acceptance and does not re-alert or re-deliver', async () => {
+  const host = await loadedHost({ manualTime: true, manualTime2: true })
+  await host.ctx.subagentLite.updateSettings({ retention_min_lead_steps: 1 })
+  const receipt = await startResult(host)
+  await host.callTool('AgentControl', { action: 'accept', delegation_id: receipt.delegation_id, result_version: 1 }, host.root)
+  await runLeadSteps(host, 1)
+  await host.waitFor(() => recordOf(host, 'd-1').status === 'reclaimed')
+  const notifications = host.notifications.length
+  await runLeadSteps(host, 10)
+  await host.waitFor(() => false, { attempts: 8 }).catch(() => {})
+  assert.equal(host.notifications.length, notifications, 'reclaim itself sends no notification')
+  assert.equal(recordOf(host, 'd-1').status, 'reclaimed')
+})
