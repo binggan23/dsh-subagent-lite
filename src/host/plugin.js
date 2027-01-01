@@ -15,6 +15,7 @@ import { createRoleFileSystem } from './roles-fs.js'
 import { boundText } from '../shared/text.js'
 import { openLiteStorage } from './storage.js'
 import { createToolDefinitions } from './tools.js'
+import { createUiHostPorts, registerLiteUiRoutes } from './ui.js'
 
 /** Cordis plugin name. */
 export const name = 'subagent-lite'
@@ -958,6 +959,17 @@ export async function apply(ctx, config = {}) {
     } catch (error) {
       warn(logger, 'subagent-lite: could not expose the degraded capability notice', error)
     }
+    // The UI half still loads; serve a degraded state so the panel can say why
+    // managed delegation is off instead of failing to read.
+    if (typeof ctx.inject === 'function') {
+      try {
+        ctx.inject(['connection'], (scope) => {
+          registerLiteUiRoutes(scope, { degraded: view })
+        })
+      } catch (error) {
+        warn(logger, 'subagent-lite: could not register the degraded UI routes', error)
+      }
+    }
     return snapshot
   }
   if (problems.length > 0) {
@@ -1126,10 +1138,22 @@ export async function apply(ctx, config = {}) {
       capabilities: async () => service.getCapabilities(),
       notices: async () => service.getCapabilities()?.notices ?? [],
       recoveryStatus: async () => service.getRecoveryStatus(),
+      // T08 user-only cleanup seams (also reachable through the UI route).
+      cleanupPlan: async ({ projectRoot } = {}) => service.cleanupPlan({ projectRoot }),
+      runCleanup: async ({ kind, confirmed, projectRoot } = {}) => service.runCleanup({ kind, confirmed, projectRoot }),
     }
     registered.push(ctx.effect(() => ctx.provide('subagentLite', userApi), 'subagent-lite:user-api'))
     registered.push(ctx.effect(() => ctx.provide('subagentLiteService', service), 'subagent-lite:service'))
     registered.push(ctx.effect(() => ctx.provide('subagentLiteEnforcement', enforcement), 'subagent-lite:enforcement'))
+    // T08: exact Fetch routes for the global panel and the settings page. The
+    // connection service is optional: without it Lite tools still run and no
+    // UI API is exposed.
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['connection'], (scope) => {
+        const ports = createUiHostPorts(scope, { service, hostPort, catalog })
+        registerLiteUiRoutes(scope, { service, ports })
+      })
+    }
   } catch (error) {
     if (serviceForCleanup !== undefined) serviceForCleanup.dispose()
     for (const dispose of registered.reverse()) {

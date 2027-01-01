@@ -24,6 +24,12 @@ src/core/                pure rules; no node:* imports, no DSH imports
                          the auto-stop gate (T07)
   retention.js           pure retention/reclaim rules: review of the latest result,
                          Lead-step threshold, reclaim decision and bounded view (T07)
+  ui-view.js             pure UI state model: deterministic group of one record,
+                         wait-reason ids, bounded row entries with verifiable
+                         identities, per-tree grouping/counts, read-only role
+                         entries and the trust diff (T08)
+  cleanup.js             pure Lite cleanup eligibility: unresolved work, unknown
+                         delivery, security associations, ended-record targets (T08)
   service.js             createLiteService: accept, dispatch, settle, notify, views,
                          foreground waiters, handoff, resume, per-tree ready FIFO pump,
                          dependency/capacity waits, reminders/settings, freeze/unfreeze,
@@ -32,7 +38,9 @@ src/core/                pure rules; no node:* imports, no DSH imports
                          triggerTerminalFailure seam for T07, restart recovery
                          classification/confirmation and capability notices (T06),
                          Watchdog checks/alerts/auto-stop, stop escalation, Lead-step
-                         counting and logical reclaim (T07)
+                         counting and logical reclaim (T07), and the T08 user seams
+                         (userCancelQueued, userStopExecution, uiRecords/uiTreeView,
+                         trustRecords, cleanupPlan, runCleanup)
 src/shared/text.js       sanitize/bound text, credential redaction, block text extraction
 src/host/
   plugin.js              apply(): capability detection, tool/guard/mask registration,
@@ -42,6 +50,14 @@ src/host/
   roles-fs.js            read-only role directory port (project/user Markdown)
   model.js               single-run model/thinking resolution + host authorization
   enforcement.js         per-agent role sessions: restrict/guard/pre-step, budget
+  ui.js                  T08 native-fact port (accessible projects/Lead trees,
+                         session access, role catalog, monitored-only native
+                         children, tree caller) + exact Fetch route registration
+  ui-routes.js           T08 payload/action handlers: state assembly, settings view,
+                         user-action validation, error/status mapping (no typert)
+client.js                T08 browser half: module-loader registration, panel,
+                         settings page, locale dictionaries, scoped .dsl-* styles
+                         and the pure view model exported for tests
 tests/fake-host.js       shared fake DSH host (tools, restrictions, guards, subagents,
                          activation settle/interrupt/end evidence, sendMessage cold
                          resume, per-tree capacity, turn conclusion, storage failure
