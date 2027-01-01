@@ -8,6 +8,11 @@ function recordOf(host, delegationId) {
   return host.storage.records('delegations').find(record => record.delegationId === delegationId)
 }
 
+/** Visible progress from a stopping execution (assistant message + tool result). */
+function emitProgress(host, child) {
+  host.emitSessionEvent(child, 'assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [] }, stream: [] })
+}
+
 test('a stalled execution alerts the Lead once at 20 minutes of no progress, not at 19', async () => {
   const host = await loadedHost({ manualTime: true })
   const receipt = await host.callTool('Agent', { ...AGENT_ARGS, name: 'slow-worker' }, host.root)
@@ -518,4 +523,96 @@ test('the result view exposes the same bounded retention and watchdog state as s
   assert.equal(finalResult.retention.state, 'review-required')
   assert.equal(finalResult.retention.remaining_lead_steps, 50)
   assert.equal(finalResult.execution_id, receipt.execution_id)
+})
+
+test('progress while stopping never erases the escalation and never re-fires it', async () => {
+  const host = await loadedHost({ manualTime: true })
+  await host.ctx.subagentLite.updateSettings({ watchdog_auto_stop_enabled: true })
+  const receipt = await host.callTool('Agent', { ...AGENT_ARGS, name: 'watched-stopper' }, host.root)
+  const child = host.activations[0].child
+
+  // Alert at 20 minutes, Watchdog auto-stop at 30, escalation at 35.
+  host.clock.advance(30 * MINUTE)
+  await host.waitFor(() => host.interruptCalls.length === 1)
+  assert.equal(recordOf(host, 'd-1').status, 'stopping')
+  host.clock.advance(5 * MINUTE)
+  await host.waitFor(() => host.notifications.filter(note => /Stop escalation/i.test(notificationText(note))).length === 1)
+  const escalations = () => host.notifications.filter(note => /Stop escalation/i.test(notificationText(note))).length
+  const recordAfterEscalation = recordOf(host, 'd-1')
+  assert.equal(recordAfterEscalation.watchdog.escalation.executionId, receipt.execution_id)
+  assert.equal(host.subagents.capacityOf(host.root).running, 1, 'the stop still holds its slot')
+
+  // The execution keeps producing visible progress while stopping: this is
+  // not a new anomaly and must not resurrect the one-shot escalation.
+  emitProgress(host, child)
+  host.clock.advance(5 * MINUTE)
+  await new Promise(resolve => setImmediate(resolve))
+  emitProgress(host, child)
+  host.clock.advance(10 * MINUTE)
+  await host.waitFor(() => false, { attempts: 12 }).catch(() => {})
+
+  assert.equal(escalations(), 1, 'exactly one escalation reminder per stop request')
+  const record = recordOf(host, 'd-1')
+  assert.equal(record.status, 'stopping', 'progress does not settle the stopping execution')
+  assert.equal(record.stop.requestedBy, 'watchdog', 'the stop request marker is preserved')
+  assert.equal(record.watchdog.stopRequest.at, recordAfterEscalation.watchdog.stopRequest.at)
+  assert.equal(record.watchdog.escalation.at, recordAfterEscalation.watchdog.escalation.at)
+  assert.equal(record.result.version, 0, 'progress is not end evidence')
+  assert.equal(host.interruptCalls.length, 1, 'no second stop is requested')
+  assert.equal(host.subagents.capacityOf(host.root).running, 1, 'capacity is still held')
+
+  // Real end evidence still settles by the real outcome.
+  host.settleActivation(0, { output: [], stopReason: 'aborted' })
+  await host.waitFor(() => recordOf(host, 'd-1').status === 'failed')
+  assert.equal(recordOf(host, 'd-1').result.failureKind, 'watchdog-stop-confirmed')
+})
+
+test('a Lead-requested stop with an outstanding alert keeps its single escalation', async () => {
+  const host = await loadedHost({ manualTime: true })
+  const receipt = await host.callTool('Agent', { ...AGENT_ARGS, name: 'lead-stopper' }, host.root)
+  const child = host.activations[0].child
+  host.clock.advance(20 * MINUTE)
+  await host.waitFor(() => host.notifications.length === 1)
+  assert.equal(recordOf(host, 'd-1').watchdog.alert.kind, 'no-progress')
+
+  await host.callTool('AgentControl', { action: 'stop', delegation_id: 'd-1', execution_id: receipt.execution_id }, host.root)
+  host.clock.advance(5 * MINUTE)
+  await host.waitFor(() => host.notifications.filter(note => /Stop escalation/i.test(notificationText(note))).length === 1)
+  const escalations = () => host.notifications.filter(note => /Stop escalation/i.test(notificationText(note))).length
+
+  emitProgress(host, child)
+  host.clock.advance(15 * MINUTE)
+  await host.waitFor(() => false, { attempts: 12 }).catch(() => {})
+  assert.equal(escalations(), 1, 'progress while stopping never re-arms the escalation')
+  const record = recordOf(host, 'd-1')
+  assert.equal(record.status, 'stopping')
+  assert.equal(record.stop.requestedBy, 'lead')
+  assert.equal(record.watchdog.escalation.executionId, receipt.execution_id)
+})
+
+test('a stop escalation pending across a restart is delivered once, not lost', async () => {
+  const host = await loadedHost({ manualTime: true })
+  const receipt = await host.callTool('Agent', { ...AGENT_ARGS, name: 'restarted-stopper' }, host.root)
+  await host.callTool('AgentControl', { action: 'stop', delegation_id: 'd-1', execution_id: receipt.execution_id }, host.root)
+  assert.equal(host.notifications.length, 0)
+
+  // Restart inside the 5-minute window: the in-memory timer is gone.
+  host.clock.advance(1 * MINUTE)
+  await restart(host)
+  const escalations = () => host.notifications.filter(note => /Stop escalation/i.test(notificationText(note))).length
+  assert.equal(escalations(), 0, 'the restart itself is not an escalation')
+
+  host.clock.advance(30 * MINUTE)
+  await host.waitFor(() => escalations() === 1)
+  const record = recordOf(host, 'd-1')
+  assert.equal(record.status, 'stopping', 'the restarted record still waits for end evidence')
+  assert.equal(record.watchdog.escalation.executionId, receipt.execution_id)
+  assert.match(notificationText(host.notifications.find(note => /Stop escalation/i.test(notificationText(note)))), /not end evidence/i)
+
+  // It is still one-shot: more time and another restart do not repeat it.
+  host.clock.advance(30 * MINUTE)
+  await restart(host)
+  host.clock.advance(30 * MINUTE)
+  await host.waitFor(() => false, { attempts: 12 }).catch(() => {})
+  assert.equal(escalations(), 1, 'a restart never duplicates an escalation that was already sent')
 })

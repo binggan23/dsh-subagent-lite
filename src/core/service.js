@@ -436,7 +436,30 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         failures,
       }
     }
+    // A stop request that was still awaiting end evidence when the process
+    // stopped keeps its one-shot escalation: re-arm it for the remaining
+    // window (recovery gating is preserved; the reminder is not end evidence).
+    await armPendingStopEscalations()
     return { ok: true, failures: [] }
+  }
+
+  /** Arm one escalation timer for every stopping record without a sent one. */
+  async function armPendingStopEscalations() {
+    let all
+    try {
+      all = await store.list(TABLES.delegations)
+    } catch {
+      return
+    }
+    for (const record of all) {
+      if (record.status !== STATUS.STOPPING) continue
+      const stop = record.stop
+      if (stop === null || stop === undefined) continue
+      const watchdog = record.watchdog ?? emptyWatchdogBlock()
+      if (watchdog.escalation !== null && watchdog.escalation !== undefined
+        && watchdog.escalation.executionId === record.execution.id) continue
+      await armStopEscalation(record)
+    }
   }
 
   function recoveryStatusView() {
@@ -837,6 +860,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         next.updatedAt = at
         await persist(next)
         if (next.status === STATUS.RUNNING) armWatchdog()
+        if (next.status === STATUS.STOPPING) await armStopEscalation(next)
         return {
           action: 'resume',
           state: next.status === STATUS.STOPPING ? 'stopping' : 'running',
@@ -5375,12 +5399,18 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         // baseline, so a busy execution does not write on every tool result.
         return
       }
-      // Real progress after an alert clears the anomaly (a later stall alerts again).
+      // Real progress after an alert clears the anomaly (a later stall alerts
+      // again), but it must never erase the durable stop markers: the
+      // escalation is one-shot per stop request and the auto-stop request is
+      // what makes the eventual abnormal end a Watchdog-confirmed return.
       const next = structuredClone(record)
       next.watchdog = {
-        ...emptyWatchdogBlock(),
+        ...watchdog,
         executionId,
         progressAt,
+        alert: null,
+        rechecks: 0,
+        waitKind: null,
       }
       if (kind !== undefined) {
         next.evidence = [...next.evidence, {
@@ -5861,7 +5891,6 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       if (record.execution.id !== executionId) return
       const stop = record.stop
       if (stop === null || stop === undefined || stop.executionId !== executionId || stop.requestedAt !== requestedAt) return
-      if (isRecoveryGated(record)) return
       const watchdog = record.watchdog ?? emptyWatchdogBlock()
       if (watchdog.escalation !== null && watchdog.escalation !== undefined
         && watchdog.escalation.executionId === executionId) return
@@ -5886,11 +5915,15 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       const caller = await callerOfTree(treeId)
       if (caller === undefined) return
       const minutes = Math.max(1, Math.round((at - requestedAt) / 60000))
-      const text = boundText([
+      const lines = [
         `[subagent-lite] Stop escalation: delegation ${delegationId} is still stopping ${minutes} minute(s) after the stop request (execution ${executionId}, member ${record.member.name ?? 'unknown'}).`,
         'This reminder is not end evidence: capacity and task ownership stay with this execution, no task was returned, and no new execution was dispatched.',
-        `Next: check the host member/session and confirm whether execution ${executionId} ended; end evidence settles it by the real outcome (a real success still counts as success).`,
-      ].join('\n'), LIMITS.NOTIFICATION_MAX)
+      ]
+      if (isRecoveryGated(record)) {
+        lines.push('This record came from before a restart and is waiting for the Lead to verify it with AgentControl resume confirm:true; the stop escalation is sent once and never duplicates.')
+      }
+      lines.push(`Next: check the host member/session and confirm whether execution ${executionId} ended; end evidence settles it by the real outcome (a real success still counts as success).`)
+      const text = boundText(lines.join('\n'), LIMITS.NOTIFICATION_MAX)
       try {
         await host.notifyLead(caller, text)
       } catch (error) {
@@ -5909,10 +5942,8 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     }
     for (const record of all) {
       if (record.status !== STATUS.STOPPING) continue
-      if (isRecoveryGated(record)) continue
       const stop = record.stop
       if (stop === null || stop === undefined) continue
-      if (stop.escalationSentAt !== undefined && stop.escalationSentAt !== null) continue
       const watchdog = record.watchdog ?? emptyWatchdogBlock()
       if (watchdog.escalation !== null && watchdog.escalation !== undefined
         && watchdog.escalation.executionId === record.execution.id) continue
