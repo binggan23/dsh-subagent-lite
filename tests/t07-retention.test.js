@@ -255,12 +255,14 @@ test('accepting a stale result after a newer result stays rejected even when rev
   assert.equal(recordOf(host, 'd-1').status, 'pending-acceptance')
 })
 
-test('a failure with a prior success cannot be closed, so it never reaches reclaim', async () => {
+test('an already-accepted, reclaimed result can never be closed', async () => {
   const host = await loadedHost({ manualTime: true })
   await host.ctx.subagentLite.updateSettings({ retention_min_lead_steps: 0 })
   const receipt = await startResult(host)
   await host.callTool('AgentControl', { action: 'accept', delegation_id: receipt.delegation_id, result_version: 1 }, host.root)
   assert.equal(recordOf(host, 'd-1').status, 'reclaimed')
+  // A reviewed success stays a success: close is still refused, and the
+  // closure rules cannot be used to relabel an accepted result.
   await assert.rejects(
     host.callTool('AgentControl', { action: 'close', delegation_id: 'd-1', result_version: 1 }, host.root),
     error => error.code === 'PERSISTENT_NOT_CLOSABLE' || error.code === 'NOT_CLOSABLE' || error.code === 'STALE_RESULT_VERSION',

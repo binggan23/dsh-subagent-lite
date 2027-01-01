@@ -401,3 +401,56 @@ test('accept, close and stop reject another tree without touching the delegation
   assert.equal(record.acceptance, null)
   assert.equal(host.interruptCalls.length, 0)
 })
+
+test('a success followed by a resumed failure can be closed and unblocks full cleanup', async () => {
+  const host = await loadedHost({ manualTime: true })
+  const first = await host.callTool('Agent', { ...AGENT_ARGS, name: 'flaky-worker' }, host.root)
+  const child = host.activations[0].child
+  host.settleChild(child.id, completed('first success'))
+  await host.waitFor(() => host.storage.records('delegations')[0].result.version === 1)
+  assert.equal(host.storage.records('delegations')[0].status, 'pending-acceptance')
+
+  // Resume the same delegation and end the new execution in failure.
+  await host.callTool('AgentControl', { action: 'resume', delegation_id: 'd-1', message: 'try again' }, host.root)
+  await host.waitFor(() => host.storage.records('delegations')[0].status === 'running')
+  host.settleChild(child.id, { output: [], stopReason: 'error', diagnostic: 'second run failed.' })
+  await host.waitFor(() => host.storage.records('delegations')[0].result.version === 2)
+  const failedRecord = host.storage.records('delegations')[0]
+  assert.equal(failedRecord.status, 'failed')
+  assert.equal(failedRecord.result.outcome, 'failure')
+  assert.equal(failedRecord.execution.history.some(entry => entry.outcome === 'success'), true, 'the older success stays in the execution history')
+
+  // The superseded success is no longer acceptable: accept names the latest result.
+  await expectLiteError(
+    host.callTool('AgentControl', { action: 'accept', delegation_id: 'd-1', result_version: 1 }, host.root),
+    'STALE_RESULT_VERSION',
+    /stale/i,
+  )
+  await expectLiteError(
+    host.callTool('AgentControl', { action: 'accept', delegation_id: 'd-1', result_version: 2 }, host.root),
+    'RESULT_NOT_SUCCESS',
+    /failure/i,
+  )
+
+  // Full cleanup is blocked while the failure is unresolved.
+  const before = await host.ctx.subagentLite.cleanupPlan({})
+  assert.equal(before.eligible, false, 'an unresolved failed delegation blocks full cleanup')
+
+  const closed = await host.callTool('AgentControl', { action: 'close', delegation_id: 'd-1', result_version: 2 }, host.root)
+  assert.equal(closed.state, 'closed')
+  assert.equal(closed.status, 'closed')
+  assert.equal(closed.outcome, 'failure', 'close never rewrites the failure as success')
+  const closedRecord = host.storage.records('delegations')[0]
+  assert.equal(closedRecord.closure.resultVersion, 2)
+  assert.equal(closedRecord.result.outcome, 'failure')
+  assert.equal(closedRecord.result.stopReason, 'error')
+  assert.equal(closedRecord.execution.history.some(entry => entry.outcome === 'success'), true, 'the earlier success stays in evidence')
+  assert.equal(host.tasks.length === undefined || host.taskUpdates === undefined || host.taskUpdates.length === 0, true)
+
+  // Repeating the close is idempotent and writes nothing new.
+  const again = await host.callTool('AgentControl', { action: 'close', delegation_id: 'd-1', result_version: 2 }, host.root)
+  assert.equal(again.state, 'closed')
+
+  const after = await host.ctx.subagentLite.cleanupPlan({})
+  assert.equal(after.eligible, true, 'a closed failure no longer blocks full cleanup')
+})

@@ -6604,10 +6604,15 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       if (record.status !== STATUS.FAILED || record.result.outcome !== 'failure') {
         throw new LiteError('NOT_CLOSABLE', `Delegation ${record.delegationId} is ${record.status}${record.result.outcome === 'success' ? ' with a successful result' : ''}; close is only for a temporary failure, refusal, output-limit, or step-budget-exhausted result with no successful result. Nothing changed.`)
       }
-      const hadSuccess = (record.execution.history ?? []).some(entry => entry.outcome === 'success')
-      if (hadSuccess) {
-        throw new LiteError('NOT_CLOSABLE', `Delegation ${record.delegationId} already produced a successful result; its failure cannot be closed as if it had no successful result. Nothing changed.`)
-      }
+      // A success from an earlier execution whose result was superseded by the
+      // latest failure can no longer be accepted (accept only ever targets the
+      // latest result version), so it must not trap the failure forever. It is
+      // kept in execution.history and named on the closure; the failure itself
+      // is never rewritten as success and no board call is made.
+      const supersededSuccesses = (record.execution.history ?? [])
+        .filter(entry => entry.outcome === 'success')
+        .map(entry => entry.resultVersion)
+        .filter(version => Number.isInteger(version))
       const at = now()
       const settings = await readSettings()
       const leadSteps = await readLeadStepCounter(treeId)
@@ -6625,6 +6630,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         stopReason: closed.result.stopReason ?? null,
         diagnostic: closed.result.diagnostic ?? null,
         childSessionId: closed.childSessionId,
+        ...(supersededSuccesses.length === 0 ? {} : { supersededSuccessVersions: supersededSuccesses }),
       }
       closed.retention = {
         ...retentionBaseline(record, { at, minLeadSteps: retentionMinOf(settings), leadSteps }),
