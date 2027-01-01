@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { apply } from '../index.js'
-import { AGENT_ARGS, completed, expectLiteError, loadedHost, notificationText, reminders } from './support.js'
+import { AGENT_ARGS, completed, expectLiteError, loadedHost, notificationText, reminders, settle } from './support.js'
 
 function recordOf(host, delegationId) {
   return host.storage.records('delegations').find(record => record.delegationId === delegationId)
@@ -223,7 +223,13 @@ test('losing role authorization freezes queued work; it recovers only after trus
   assert.equal(frozen.frozen.reason, 'authorization-lost')
   assert.equal(frozen.frozen.code, 'ROLE_UNAVAILABLE')
   assert.equal(host.activations.length, 1, 'the unauthorized request never creates a child')
-  assert.equal(host.notifications.length, 1, 'only the holder result was notified')
+  // The holder result plus one freeze notice for d-2 (the request is reported
+  // when it is frozen at dequeue instead of staying visible only on polling).
+  assert.equal(host.notifications.length, 2, 'the holder result and one freeze notice')
+  const freezeNote = host.notifications.map(notificationText).find(text => /d-2/.test(text))
+  assert.match(freezeNote, /frozen/i)
+  assert.match(freezeNote, /authorization-lost/i)
+  assert.match(freezeNote, /resume|confirm/i)
 
   await expectLiteError(
     host.callTool('AgentControl', { action: 'resume', delegation_id: 'd-2' }, root),
@@ -452,4 +458,32 @@ test('confirming a frozen queued resume preserves its base status and delivery f
   assert.equal(withdrawn.resumeQueue.length, 0)
   assert.equal(treeOf(host, root).queue.length, 0)
   assert.equal(host.messageCalls.length, 0)
+})
+
+test('a request frozen at dequeue is reported to the Lead once, with the next step', async () => {
+  const host = await loadedHost({ capacityLimit: 1, manualTime: true })
+  const root = host.root
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'holder' }, root)
+  const queued = await host.callTool('Agent', { ...AGENT_ARGS, name: 'queued' }, root)
+  assert.equal(queued.status, 'waiting-capacity')
+  const noticesBefore = host.notifications.length
+
+  // The project changes while the request waits in the ready FIFO; dequeue
+  // revalidation freezes it with no tool call in flight to carry the reason.
+  host.setProjectRoot('/fake/other-project')
+  host.clock.advance(5 * 60 * 1000)
+  await host.waitFor(() => recordOf(host, 'd-2').status === 'frozen')
+  await host.waitFor(() => host.notifications.length > noticesBefore)
+
+  const freezeNotes = host.notifications.filter(note => /d-2/.test(notificationText(note)))
+  assert.equal(freezeNotes.length, 1, 'the freeze is reported exactly once')
+  const text = notificationText(freezeNotes[0])
+  assert.match(text, /frozen|freeze/i)
+  assert.match(text, /project-changed|project/i)
+  assert.match(text, /resume|confirm/i, 'the next step names the Lead confirmation')
+
+  // A later retry of the same frozen state never re-notifies.
+  host.clock.advance(30 * 60 * 1000)
+  await settle()
+  assert.equal(host.notifications.filter(note => /d-2/.test(notificationText(note))).length, 1)
 })

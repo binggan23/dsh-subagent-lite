@@ -175,6 +175,8 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
   const notified = new Set()
   /** Foreground waiters keyed by tree/delegation/execution. */
   const waiters = new Map()
+  /** Frozen-request notices already sent, keyed by tree/delegation/since (bounded). */
+  const freezeNotified = new Set()
   /** Native `subagent/start` facts keyed by child session id, consumed at start. */
   const nativeStarts = new Map()
   /** Executions with a live activation watcher (their result is the end evidence). */
@@ -2795,7 +2797,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     }
   }
 
-  async function freezeRecord(record, freeze, key) {
+  async function freezeRecord(record, freeze, key, { announce = false } = {}) {
     const at = now()
     const transitioned = applyTransition(record, {
       to: STATUS.FROZEN,
@@ -2817,7 +2819,34 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     }
     clearReminders(record.treeId, record.delegationId)
     await removeQueueEntry(record.treeId, record.delegationId)
+    if (announce) await announceFreeze(next)
     return next
+  }
+
+  /**
+   * A queued background request frozen at dequeue is otherwise invisible until
+   * the Lead happens to poll it: report each freeze once (delegation, reason
+   * and the next step), like the wait reminders, and never repeat it.
+   */
+  async function announceFreeze(record) {
+    const frozen = record.frozen
+    if (frozen === null || frozen === undefined) return
+    const token = `${record.treeId}|${record.delegationId}|${frozen.since}`
+    if (freezeNotified.has(token)) return
+    rememberBoundedToken(freezeNotified, token, BLOCKED_REPORT_LIMIT)
+    const caller = await callerOfTree(record.treeId)
+    if (caller === undefined) return
+    const detail = frozen.detail === null || frozen.detail === undefined ? '' : `: ${frozen.detail}`
+    const text = boundText([
+      `[subagent-lite] Delegation ${record.delegationId} was frozen (${frozen.reason}${detail}).`,
+      `Role: ${record.role.name}; lifetime: ${record.lifetime}; it was removed from this tree's ready queue and nothing was dispatched, dropped or changed upstream.`,
+      `Next: fix the missing condition, then confirm with AgentControl resume {delegation_id:"${record.delegationId}"} — the request is revalidated and re-enters the ready queue with a new ready time. The Lead can also cancel it.`,
+    ].join('\n'), LIMITS.NOTIFICATION_MAX)
+    try {
+      await host.notifyLead(caller, text)
+    } catch (error) {
+      log('warn', `subagent-lite: could not deliver the freeze notice for ${record.delegationId}`, error)
+    }
   }
 
   async function failFromRevalidation(record, freeze, key, { foreground = false } = {}) {
@@ -2992,7 +3021,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
           })
           clearReminders(treeId, next.delegationId)
         } else if (verdict.kind === 'freeze') {
-          const frozen = await freezeRecord(record, verdict, delegationKey(treeId, record.delegationId))
+          const frozen = await freezeRecord(record, verdict, delegationKey(treeId, record.delegationId), { announce: true })
           replace(frozen)
         }
         continue
@@ -3102,7 +3131,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
           replace((await store.read(TABLES.delegations, key)) ?? record)
           continue
         }
-        const frozen = await freezeRecord(record, verdict.freeze, key)
+        const frozen = await freezeRecord(record, verdict.freeze, key, { announce: true })
         replace(frozen)
         continue
       }
