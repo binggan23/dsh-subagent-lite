@@ -210,6 +210,65 @@ test('shutdown never overwrites a result that lands while it is writing', async 
   assert.equal(recordOf(host, 'd-1').result.version, receipt ? 1 : 1)
 })
 
+test('a request accepted while the plugin is shutting down is frozen, not queued for dispatch', async () => {
+  const host = await loadedHost()
+  const root = host.root
+  const service = host.ctx.subagentLiteService
+  const key = `${root.id}__d-1`
+
+  // Pause the very first acceptance write. Shutdown completes while the record
+  // does not exist yet, so only the late in-flight acceptance can see it.
+  const hold = host.storage.holdNextWrite({ table: 'delegations', key })
+  const pending = host.callTool('Agent', { ...AGENT_ARGS, name: 'late-accept' }, root)
+  await hold.started
+  await service.shutdown({ reason: 'disabled' })
+  hold.release()
+  const receipt = await pending
+
+  assert.equal(receipt.delegation_id, 'd-1')
+  assert.equal(receipt.status, 'frozen')
+  assert.equal(receipt.frozen_reason, 'plugin-stopped')
+  const record = recordOf(host, 'd-1')
+  assert.equal(record.status, 'frozen', 'a request accepted during shutdown is frozen, not dispatchable')
+  assert.equal(record.frozen.code, 'PLUGIN_STOPPED')
+  assert.equal(record.childSessionId, null, 'nothing was dispatched')
+  assert.equal(host.startCalls.length, 0)
+  assert.equal(host.activations.length, 0)
+  assert.equal(host.storage.records('trees')[0]?.queue?.length ?? 0, 0, 'no queue entry was written')
+})
+
+test('a host start accepted while the plugin is shutting down is recorded, stopped and never dispatched twice', async () => {
+  const host = await loadedHost()
+  const root = host.root
+  const service = host.ctx.subagentLiteService
+
+  // The pump is paused at the host call: the record is `starting`, the child
+  // does not exist yet. Shutdown runs to completion while the call is held.
+  const hold = host.holdNextStart()
+  const pending = host.callTool('Agent', { ...AGENT_ARGS, name: 'late-start' }, root).catch(error => error)
+  await host.waitFor(() => recordOf(host, 'd-1')?.status === 'starting')
+  const state = await service.shutdown({ reason: 'disabled' })
+  assert.equal(state.started ?? 0, 0)
+  assert.equal(recordOf(host, 'd-1').status, 'starting', 'a starting record is left for the fresh execution to report')
+
+  // The host accepts the start after shutdown: the child is real and must be
+  // recorded and stopped, not left running unconstrained or frozen.
+  hold.release()
+  const result = await pending
+  await host.waitFor(() => recordOf(host, 'd-1').status === 'stopping')
+  await settle()
+
+  const record = recordOf(host, 'd-1')
+  assert.equal(result.delegation_id, 'd-1')
+  assert.equal(record.childSessionId !== null, true)
+  assert.equal(record.frozen, null)
+  assert.equal(record.stop.requestedBy, 'shutdown')
+  assert.equal(host.activations.length, 1, 'exactly one child was created')
+  assert.equal(host.startCalls.length, 1, 'never dispatched twice')
+  assert.equal(host.interruptCalls.filter(call => call.targetSessionId === record.childSessionId).length, 1)
+  assert.equal(host.subagents.capacityOf(root).running, 1, 'ownership/capacity stay with the execution')
+})
+
 // ---- 3. controllable executions get a safe stop, ownership kept ----------
 
 test('unload requests a safe stop for controllable Lite executions and keeps ownership and capacity', async () => {

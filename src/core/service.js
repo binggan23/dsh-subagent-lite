@@ -1595,15 +1595,30 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       log('warn', 'subagent-lite: could not list delegations while stopping', error)
       return state
     }
-    for (const record of all) {
-      if (record === null || typeof record !== 'object') continue
-      if (typeof record.treeId !== 'string' || record.treeId === '') continue
-      if (typeof record.delegationId !== 'string' || record.delegationId === '') continue
-      try {
-        await shutdownRecord(record, state, reason)
-      } catch (error) {
-        state.failed.push({ treeId: record.treeId, delegationId: record.delegationId, code: 'SHUTDOWN_RECORD_FAILED', detail: describeError(error) })
+    const processRecords = async (records) => {
+      for (const record of records) {
+        if (record === null || typeof record !== 'object') continue
+        if (typeof record.treeId !== 'string' || record.treeId === '') continue
+        if (typeof record.delegationId !== 'string' || record.delegationId === '') continue
+        try {
+          await shutdownRecord(record, state, reason)
+        } catch (error) {
+          state.failed.push({ treeId: record.treeId, delegationId: record.delegationId, code: 'SHUTDOWN_RECORD_FAILED', detail: describeError(error) })
+        }
       }
+    }
+    await processRecords(all)
+    // A `createDelegation`/`resume` that passed `assertAccepting` just before
+    // `accepting = false` may still persist a waiting record after the initial
+    // listing. One bounded re-list catches those; every write is conditional, so
+    // a record already handled (frozen now) is simply skipped.
+    try {
+      const late = await store.list(TABLES.delegations)
+      const unseen = late.filter(record => record !== null && typeof record === 'object'
+        && WAITING_FOR_DISPATCH_STATUSES.includes(record.status))
+      if (unseen.length > 0) await processRecords(unseen)
+    } catch (error) {
+      state.failed.push({ code: 'STORAGE_READ_FAILED', detail: describeError(error) })
     }
     if (state.stopped.length > 0 || state.frozen.length > 0 || state.starting.length > 0) {
       log('info', `subagent-lite: stopping (${reason}): froze ${state.frozen.length} waiting request(s), requested a stop for ${state.stopped.length} running execution(s), left ${state.starting.length} starting intent(s) for restart recovery, kept ownership and capacity until end evidence.`)
@@ -3212,6 +3227,18 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         await store.write(TABLES.delegations, key, accepted)
       } catch (error) {
         return { kind: 'receipt', receipt: verificationReceipt(record, `the acceptance commit was not confirmed: ${describeError(error)}`, foreground) }
+      }
+
+      // T09: an unload that began while this acceptance was in flight still
+      // wins. The request was durably accepted but never dispatched, so it is
+      // frozen with the plugin-stopped reason instead of being queued.
+      if (!accepting) {
+        const frozen = await freezeRecord(accepted, {
+          reason: 'plugin-stopped',
+          detail: 'subagent-lite stopped while this request was being accepted; it was never dispatched and requires the Lead\'s explicit confirmation after Lite is enabled again',
+          code: 'PLUGIN_STOPPED',
+        }, key)
+        return { kind: 'receipt', receipt: queuedReceipt(frozen, { queueReason: 'frozen' }) }
       }
 
       // Tree counter is a hint that prevents id reuse after cleanup.
