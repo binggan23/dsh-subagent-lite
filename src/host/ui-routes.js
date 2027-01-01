@@ -193,7 +193,8 @@ export async function buildStatePayload({ ports, query = {} }) {
     // Resolve session access up front: the pure view-model is synchronous.
     const accessById = new Map()
     const sessionIds = [...new Set(records.map(record => record.childSessionId).filter(id => typeof id === 'string' && id !== ''))]
-    const resolved = await Promise.all(sessionIds.map(async (id) => [id, await host.sessionAccess(id, { treeId: selected.treeId })]))
+    const descendants = typeof host.treeChildIds === 'function' ? await host.treeChildIds(selected.treeId) : null
+    const resolved = await Promise.all(sessionIds.map(async (id) => [id, await host.sessionAccess(id, { treeId: selected.treeId, descendants })]))
     for (const [id, access] of resolved) accessById.set(id, access)
     const collection = treeCollection(records, {
       leadSteps: view.leadSteps,

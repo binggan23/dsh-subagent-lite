@@ -177,6 +177,19 @@ export function createUiHostPorts(ctx, { service, hostPort, catalog }) {
    * session persistence) and accessible (its tree is visible and the session
    * is not archived).
    */
+  /** Native child session ids of a tree once, or null when the catalog is unavailable. */
+  async function treeChildIds(treeId) {
+    const subagents = readService(ctx, 'subagents')
+    if (subagents === undefined || typeof subagents.listDescendants !== 'function') return null
+    try {
+      const rows = await subagents.listDescendants(treeId)
+      if (!Array.isArray(rows)) return null
+      return rows.filter(row => row !== null && row !== undefined && typeof row.id === 'string').map(row => row.id)
+    } catch {
+      return null
+    }
+  }
+
   async function sessionAccess(childSessionId, options = {}) {
     if (typeof childSessionId !== 'string' || childSessionId === '') {
       return { real: false, accessible: false }
@@ -210,15 +223,9 @@ export function createUiHostPorts(ctx, { service, hostPort, catalog }) {
     if (typeof options.treeId === 'string' && options.treeId !== '') {
       const tree = await visibleTree(options.treeId)
       if (tree === undefined) return { real: true, accessible: false }
-      const subagents = readService(ctx, 'subagents')
-      if (subagents !== undefined && typeof subagents.listDescendants === 'function') {
-        try {
-          const rows = await subagents.listDescendants(options.treeId)
-          const inTree = Array.isArray(rows) && rows.some(row => row !== null && row !== undefined && row.id === childSessionId)
-          if (!inTree) return { real: true, accessible: false }
-        } catch {
-          // The descendant catalog could not answer; keep the tree/live checks.
-        }
+      const known = Array.isArray(options.descendants) ? options.descendants : await treeChildIds(options.treeId)
+      if (known !== null) {
+        if (!known.includes(childSessionId)) return { real: true, accessible: false }
       }
     }
     return { real: true, accessible: true }
@@ -270,6 +277,7 @@ export function createUiHostPorts(ctx, { service, hostPort, catalog }) {
     visibleTree,
     visibleProject,
     sessionAccess,
+    treeChildIds,
     roleCatalog,
     treeCaller,
     listNativeChildren,
