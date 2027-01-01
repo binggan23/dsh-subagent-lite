@@ -1028,9 +1028,8 @@ export async function apply(ctx, config = {}) {
    * (reverse registration order, `Promise.all` in cordis `_unload`), so
    * storage close and timer disposal must explicitly wait for the pass rather
    * than rely on being invoked after it. The shutdown effect is registered
-   * last, so on a real unload it is invoked first and sets this before either
-   * of the other effects runs; in the fake host's sequential teardown it has
-   * already resolved by then.
+   * last, so the host invokes it first and assigns this before the other
+   * disposer bodies run; the fake host mirrors that concurrency.
    */
   let shutdownPromise = null
   try {
