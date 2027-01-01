@@ -194,6 +194,9 @@ export function validateControlArgs(raw) {
     if (delegationId !== undefined) {
       throw new LiteError('INVALID_ARGUMENT', 'Use either delegation_id or delegation_ids for resume, not both.')
     }
+    if ((typeof raw.message === 'string' && raw.message.trim() !== '') || (typeof raw.question === 'string' && raw.question.trim() !== '')) {
+      throw new LiteError('INVALID_ARGUMENT', 'Batch confirmation (delegation_ids) only confirms provably-unstarted requests and accepts no message or question.')
+    }
     delegationIds = []
     for (const id of raw.delegation_ids) {
       if (typeof id !== 'string' || id.trim() === '') {

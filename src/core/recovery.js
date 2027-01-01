@@ -148,6 +148,20 @@ export function classifyRecovery(record, facts = null) {
     }
   }
 
+  // A handoff is a known paused state: the execution ended and the pending
+  // question is durable. The Lead's reply (resume message) is the decision and
+  // revalidates everything; no extra restart confirmation is required.
+  if (record.status === STATUS.WAITING_LEAD) {
+    return {
+      category: 'possibly-executed',
+      state: 'not-required',
+      requires: 'none',
+      evidence: evidenceOf(record, facts, 'possibly-executed'),
+      verify: 'The execution handed control back and its question is stored. Reply with AgentControl resume {delegation_id, message}; the same child session continues in a new execution and is revalidated first. Nothing is auto-continued.',
+      detail: 'the execution handed control back and waits for a Lead decision',
+    }
+  }
+
   // In-flight execution: it definitely ran, but the outcome after the crash is
   // unknown unless native facts show the member/run or terminal state.
   if (IN_FLIGHT_EXECUTION_STATUSES.includes(record.status) || record.status === STATUS.NEEDS_VERIFICATION) {

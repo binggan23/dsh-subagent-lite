@@ -192,3 +192,48 @@ test('repeated restarts neither notify nor duplicate listeners and keep work gat
   assert.equal(host.startCalls.length, 2, 'no restart dispatched pending work')
   assert.equal(host.activations.length, 1, 'the holder is the only native child')
 })
+
+test('gated pre-restart work does not block new delegations', async () => {
+  const host = await loadedHost({ capacityLimit: 1 })
+  const root = host.root
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'holder' }, root)
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'queued' }, root)
+  await restart(host)
+  const freshRoot = host.root
+  // The holder was running; its native end settles it after the restart.
+  host.settleChild(host.activations[0].child.id, completed('holder done'))
+  await host.waitFor(() => recordOf(host, 'd-1').status === 'pending-acceptance')
+  const fresh = await host.callTool('Agent', { ...AGENT_ARGS, name: 'new-work' }, freshRoot)
+  assert.equal(fresh.status, 'running', 'new work is not blocked by a gated pre-restart request')
+  assert.equal(recordOf(host, 'd-2').status, 'waiting-capacity', 'the gated request is still waiting for the Lead')
+  assert.equal(recordOf(host, 'd-2').recovery.state, 'pending-confirmation')
+  assert.equal(host.activations.length, 2)
+  const confirmed = await host.callTool('AgentControl', { action: 'resume', delegation_ids: ['d-2'] }, freshRoot)
+  assert.equal(confirmed.confirmed[0].delegation_id, 'd-2')
+  assert.equal(recordOf(host, 'd-2').status, 'waiting-capacity', 'capacity is held by the new work')
+})
+
+test('a waiting handoff after a restart resumes normally with a Lead message', async () => {
+  const host = await loadedHost()
+  const root = host.root
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'worker' }, root)
+  const child = host.activations[0].child
+  await host.callTool('AgentControl', { action: 'handoff', question: 'Which API?' }, child)
+  host.settleChild(child.id, { output: [], stopReason: 'completed' })
+  await host.waitFor(() => recordOf(host, 'd-1').handoff.endedAt !== null)
+  await restart(host)
+  const freshRoot = host.root
+  const status = await host.callTool('AgentControl', { action: 'status', delegation_id: 'd-1' }, freshRoot)
+  assert.equal(status.delegation.status, 'waiting-lead')
+  assert.equal(status.delegation.recovery.category, 'possibly-executed')
+  assert.equal(status.delegation.recovery.state, 'not-required')
+  assert.equal(status.delegation.recovery.requires, 'none')
+  assert.equal(host.notifications.length, 1, 'the handoff question is not re-notified')
+  const resumed = await host.callTool('AgentControl', { action: 'resume', delegation_id: 'd-1', message: 'Keep the public API.' }, freshRoot)
+  assert.equal(resumed.state, 'running')
+  assert.equal(host.startCalls.length, 1, 'the same child session continues; no new child')
+  assert.equal(host.messageCalls.length, 1)
+  assert.match(host.messageCalls[0].content[0].text, /Keep the public API\./)
+  assert.equal(recordOf(host, 'd-1').status, 'running')
+  assert.equal(recordOf(host, 'd-1').childSessionId, child.id)
+})

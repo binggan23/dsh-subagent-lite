@@ -414,11 +414,24 @@ function createHostPort(ctx, runtime = {}) {
           facts.session = { available: false }
         }
       } else {
-        // Fall back to live-agent liveness only; run ids are unavailable.
+        // Run ids are not exposed by the installed host. Use the durable
+        // session store (stat) as an existence check; run-state facts stay
+        // unavailable, so recovery falls back to member liveness and asks the
+        // Lead to verify item by item.
+        let exists = row !== undefined || (live !== undefined && live !== null)
+        const persistence = readService(ctx, 'sessionPersistence')
+        if (!exists && persistence !== undefined && persistence !== null && typeof persistence.stat === 'function') {
+          try {
+            const snapshot = await persistence.stat(candidateId)
+            exists = snapshot !== undefined && snapshot !== null
+          } catch {
+            // The durable store could not answer; keep what the catalog said.
+          }
+        }
         facts.session = {
-          available: live !== undefined && live !== null,
-          exists: row !== undefined || (live !== undefined && live !== null),
-          activeRunId: live?.status === 'running' ? null : null,
+          available: false,
+          exists,
+          activeRunId: null,
           lastRunId: null,
           lastStopReason: null,
         }

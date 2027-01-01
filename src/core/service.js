@@ -44,7 +44,6 @@ import {
   buildRecoveryBlock,
   classifyRecovery,
   isRecoveryGated,
-  needsLeadRecovery,
   recoveredDeliveryState,
   recoveryView,
 } from './recovery.js'
@@ -674,7 +673,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         await persist(next)
         return {
           action: 'resume',
-          state: 'running',
+          state: next.status === STATUS.STOPPING ? 'stopping' : 'running',
           delegation_id: record.delegationId,
           status: next.status,
           role: record.role.name,
@@ -778,32 +777,41 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       }
     }
 
-    // 2. Child created but no run/prompt evidence: delivery unknown, never resend.
+    // 2. Child exists but no run evidence: the pending delivery or the run
+    // outcome is unproven. Never resend; report and let the Lead decide.
     if (childExists && !runStarted) {
-      base.recovery = { ...base.recovery, disposition: 'delivery-unknown' }
+      // A record still in `starting` is an in-flight creation/message attempt:
+      // its acceptance is unproven even if reconciliation already marked the
+      // delivery unknown. A running record whose delivery was received is a
+      // different case: only the outcome is unproven.
+      const pendingAttempt = record.status === STATUS.STARTING
+      const pendingDelivery = pendingAttempt || base.delivery.state === 'pending-delivery' || base.delivery.state === 'none'
+      const disposition = pendingDelivery ? 'delivery-unknown' : 'run-outcome-unknown'
+      base.recovery = { ...base.recovery, disposition }
       base.delivery = {
         ...base.delivery,
-        state: base.delivery.state === 'pending-delivery' || base.delivery.state === 'none' ? 'unknown' : base.delivery.state,
+        state: pendingDelivery ? 'unknown' : base.delivery.state,
         messageId: base.delivery.messageId ?? null,
         updatedAt: at,
         intentAt: null,
       }
       // The unproven queued continuation is not resent; its text is dropped
       // after the Lead's check so it cannot leak into a later resume.
-      if ((base.resumeQueue ?? []).length > 0) {
+      if (pendingDelivery && (base.resumeQueue ?? []).length > 0) {
         base.recovery.evidence.push({ kind: 'payload-cleared', detail: 'the unproven queued message was not resent and its extra stored copy was cleared after the Lead check', ref: null })
         base.resumeQueue = []
         base.resumeBaseStatus = null
         base.resumeBaseDelivery = null
       }
+      if (pendingDelivery) base.task = { ...base.task, text: null }
       let next = base
       if (base.status !== STATUS.NEEDS_VERIFICATION) {
         next = applyTransition(base, {
           to: STATUS.NEEDS_VERIFICATION,
           at,
-          reason: 'recovery-delivery-unknown',
+          reason: pendingDelivery ? 'recovery-delivery-unknown' : 'recovery-run-outcome-unknown',
           callerScope: 'lead',
-          evidence: { kind: 'recovery-delivery-unknown', ref: childId },
+          evidence: { kind: pendingDelivery ? 'recovery-delivery-unknown' : 'recovery-run-outcome-unknown', ref: childId },
         }).record
       }
       next.updatedAt = at
@@ -820,7 +828,9 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         ...taskFieldsOf(next),
         ...(next.childSessionId !== null ? { child_session_id: next.childSessionId } : {}),
         ...(next.execution.id !== null ? { execution_id: next.execution.id } : {}),
-        message: `Delegation ${record.delegationId} was verified: child session ${next.childSessionId ?? 'unknown'} exists but no run or prompt acceptance is proven. Delivery stays unknown and the pending message was not resent; send a new explicit resume message if you want to continue that session.`,
+        message: pendingDelivery
+          ? `Delegation ${record.delegationId} was verified: child session ${next.childSessionId ?? 'unknown'} exists but no run or prompt acceptance is proven. Delivery stays unknown and the pending message was not resent; send a new explicit resume message if you want to continue that session.`
+          : `Delegation ${record.delegationId} was verified: child session ${next.childSessionId ?? 'unknown'} exists but no active run or native run facts were found. The outcome stays unknown; nothing was resent, recreated or reclaimed. Inspect the child session or close the delegation.`,
       }
     }
 
@@ -4581,6 +4591,9 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         next.frozen = null
         next.waitReason = null
         next.updatedAt = now()
+        if (next.recovery !== undefined && next.recovery !== null) {
+          next.recovery = recoveryConfirmed(next, next.updatedAt, 'cancelled-queued-resume')
+        }
         await removeFromTreeQueue(treeId, record.delegationId)
         clearReminders(treeId, record.delegationId)
         try {
@@ -4616,6 +4629,9 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       cancelled.resumeBaseStatus = null
       cancelled.resumeBaseDelivery = null
       cancelled.task = { ...cancelled.task, text: null }
+      if (cancelled.recovery !== undefined && cancelled.recovery !== null) {
+        cancelled.recovery = recoveryConfirmed(cancelled, at, 'cancelled')
+      }
       try {
         await store.write(TABLES.delegations, key, cancelled)
       } catch (error) {
@@ -5646,7 +5662,12 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
   }
 
   function resultView(record) {
-    const base = { action: 'result', delegation_id: record.delegationId, status: record.status }
+    const base = {
+      action: 'result',
+      delegation_id: record.delegationId,
+      status: record.status,
+      ...(record.recovery !== undefined && record.recovery !== null ? { recovery: recoveryView(record.recovery) } : {}),
+    }
     const actor = nextActorOf(record.status)
     if (record.status === STATUS.NEEDS_VERIFICATION) {
       return {
