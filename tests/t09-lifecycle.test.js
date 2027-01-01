@@ -886,3 +886,56 @@ test('an unload during a hung host call still returns instead of blocking the pr
   assert.equal(result === undefined || result instanceof Error || typeof result === 'object', true)
   await settle()
 })
+
+test('a queued resume confirmed after a tool was added keeps the start-time grant and denies the new tool', async () => {
+  const { apply } = await import('../index.js')
+  const host = await loadedHost({ capacityLimit: 1, manualTime: true })
+  const root = host.root
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'queue-worker' }, root)
+  const first = recordOf(host, 'd-1')
+  assert.equal(first.role.captured.tools.includes('deploy'), false, 'the start-time grant has no deploy tool yet')
+  const child = host.activations.find(item => item.child.id === first.childSessionId).child
+
+  // The execution ends through a handoff, freeing the only slot.
+  await host.callTool('AgentControl', { action: 'handoff', question: 'Next?' }, child)
+  host.settleChild(child.id, { output: [], stopReason: 'completed' })
+  await host.waitFor(() => recordOf(host, 'd-1').handoff.endedAt !== null)
+
+  // Fill the slot and queue a resume behind it.
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'holder' }, root)
+  const queued = await host.callTool('AgentControl', { action: 'resume', delegation_id: 'd-1', message: 'go on' }, root)
+  assert.equal(queued.state, 'queued')
+
+  // A new business tool appears in the host catalog after the start.
+  host.tools.register({
+    name: 'deploy',
+    description: 'deploy things',
+    parameters: { type: 'object' },
+    output: { schema: { type: 'object', properties: { ok: { type: 'boolean' } } }, render: () => [{ type: 'text', text: 'deploy' }] },
+    async execute() { return { ok: true } },
+  })
+
+  // A project switch freezes the queued resume at dequeue revalidation.
+  const oldRoot = host.projectRoot
+  host.setProjectRoot('/fake/other-project')
+  host.clock.advance(5 * 60 * 1000)
+  await host.waitFor(() => recordOf(host, 'd-1').status === 'frozen')
+  assert.equal(recordOf(host, 'd-1').frozen.reason, 'project-changed')
+
+  host.setProjectRoot(oldRoot)
+  const confirmed = await host.callTool('AgentControl', { action: 'resume', delegation_id: 'd-1' }, root)
+  assert.equal(confirmed.status, 'waiting-capacity')
+  const requeued = recordOf(host, 'd-1')
+  assert.equal(Array.isArray(requeued.role.captured?.tools), true, 'the confirmation keeps a captured grant')
+  assert.equal(requeued.role.captured.tools.includes('deploy'), false, 'the confirmation does not widen the start-time grant')
+
+  // A reload rebuilds the still-live child from its durable record.
+  host.removeAgent(requeued.childSessionId)
+  await host.dispose()
+  const revived = host.addSubagent({ parent: host.root, id: requeued.childSessionId, name: 'revived-queue' })
+  await apply(host.ctx)
+  await settle()
+  assert.equal(host.visibleToolNames(revived).includes('deploy'), false, 'the rebuilt session denies the tool added after the execution started')
+  assert.equal(host.visibleToolNames(revived).includes('read'), true, 'the original grant is kept')
+  await assert.rejects(host.callToolBypassingMask('deploy', {}, revived), error => error.code === 'ROLE_TOOL_DENIED')
+})

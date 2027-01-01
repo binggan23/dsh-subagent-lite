@@ -613,7 +613,12 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     const base = structuredClone(record)
     base.recovery = recoveryConfirmed(record, at, 'requeued')
     base.frozen = null
-    base.role = roleSnapshot(verdict.plan.role, verdict.plan.projectRoot)
+    // Re-adoption must keep the start-time captured grant: a plain snapshot
+    // would drop `role.captured` and let a rebuilt session resolve `inherit`
+    // against the current catalog (picking up tools/skills added after the
+    // execution started). `liveInherit` stays only for a legacy record that
+    // never had a capture.
+    base.role = roleSnapshotWithGrant(verdict.plan.role, verdict.plan.projectRoot, verdict.plan, { captured: record.role?.captured })
     if (hasChild) {
       if (message.trim() !== '') {
         const reservation = reserveResumeRequestId(base)
@@ -2111,8 +2116,20 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     return { tools: [...new Set(tools)].sort(), skills: [...new Set(skills)].sort() }
   }
 
-  function roleSnapshotWithGrant(role, projectRoot, plan) {
+  /**
+   * @param {object} role - latest effective role definition.
+   * @param {string} projectRoot - project the grant belongs to.
+   * @param {{ grant: object, knownTools?: string[], knownSkills?: string[] }} plan
+   * @param {{ captured?: object }} [previous] - a record's existing capture. A
+   *   confirmation (frozen/unstarted recovery) must never widen a grant that was
+   *   snapshotted at execution start, so an existing capture is kept as-is.
+   */
+  function roleSnapshotWithGrant(role, projectRoot, plan, previous = undefined) {
     const snapshot = roleSnapshot(role, projectRoot)
+    const captured = previous?.captured
+    if (captured !== undefined && captured !== null && Array.isArray(captured.tools) && Array.isArray(captured.skills)) {
+      return { ...snapshot, captured }
+    }
     return { ...snapshot, captured: capturedGrantOf(plan) }
   }
 
@@ -2535,7 +2552,11 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     starting.resumeBaseStatus = record.resumeBaseStatus ?? record.status
     starting.resumeBaseDelivery = record.resumeBaseDelivery ?? record.delivery
     starting.delivery = { ...base.delivery, state: 'pending-delivery', messageId: null, updatedAt: at, intentAt: at }
-    starting.role = roleSnapshotWithGrant(plan.role, plan.projectRoot, plan)
+    // A resume attempt may still be requeued at capacity: until the host
+    // accepts the send, the live child keeps the grant captured when its
+    // current execution started. The new execution's own capture is taken
+    // only once the host accepts the continuation (see below).
+    starting.role = roleSnapshotWithGrant(plan.role, plan.projectRoot, plan, { captured: record.role?.captured })
     starting.updatedAt = at
     try {
       await persistRecord(key, starting)
@@ -2611,6 +2632,9 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       startedAt: runningAt,
     }
     running.delivery = { state: 'received', messageId: sent?.messageId ?? null, updatedAt: runningAt }
+    // The host accepted this continuation: it is a new execution and snapshots
+    // the effective grant of this moment for any later rebuild.
+    running.role = roleSnapshotWithGrant(plan.role, plan.projectRoot, plan)
     running.resumeQueue = (starting.resumeQueue ?? []).filter(item => item.requestId !== requestId)
     running.resumeBaseStatus = null
     running.resumeBaseDelivery = null
@@ -5116,7 +5140,10 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       next.resumeBaseDelivery = null
     }
     next.updatedAt = at
-    next.role = roleSnapshot(plan.role, plan.projectRoot)
+    // Same rule as confirmUnstarted: a confirmation never erases the
+    // start-time captured grant, so a rebuilt session cannot pick up a tool or
+    // skill added after the execution started.
+    next.role = roleSnapshotWithGrant(plan.role, plan.projectRoot, plan, { captured: record.role?.captured })
     if (task !== null) next.task = { ...next.task, ...taskSnapshotOf(task, at) }
     if (hasChild && message !== '') {
       const reservation = reserveResumeRequestId(next)
