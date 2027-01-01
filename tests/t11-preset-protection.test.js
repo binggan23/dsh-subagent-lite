@@ -101,10 +101,13 @@ test('repeated enable/disable registers each derived preset once per lifecycle a
 })
 
 test('a host without preset support still delegates and records preset_protection false', async () => {
+  const uncopyable = { id: 'standard', plugins: [{ id: 'tool-fs', name: '@deepseek-ai/dsh-tool-fs', disabled: () => true }] }
   for (const [label, options] of [
     ['no agent preset registry', { rootPreset: 'standard', agentPresets: false }],
     ['no configEditor', { rootPreset: 'standard', configEditor: false }],
     ['a preset-free root', { rootPreset: null }],
+    ['rows that cannot be copied verbatim', { rootPreset: 'standard', rootPresetPlugins: uncopyable.plugins }],
+    ['a parent preset with no rows', { rootPreset: 'standard', rootPresetPlugins: [] }],
   ]) {
     const host = await loadedHost(options)
     const receipt = await host.callTool('Agent', AGENT_ARGS, host.root)
@@ -112,6 +115,13 @@ test('a host without preset support still delegates and records preset_protectio
     assert.equal(receipt.preset_protection, false, `${label}: it is surfaced as unprotected`)
     assert.equal(receipt.preset_state, 'unprotected')
     assert.equal(typeof receipt.preset_unprotected_reason, 'string', `${label}: the reason is recorded`)
+    if (label === 'rows that cannot be copied verbatim') {
+      // The degrade must name the real cause, not "not declared in the profile".
+      assert.match(receipt.preset_unprotected_reason, /cannot be copied verbatim/)
+    }
+    if (label === 'a parent preset with no rows') {
+      assert.match(receipt.preset_unprotected_reason, /declares no plugin rows/)
+    }
     assert.equal(host.startCalls.at(-1).agentPreset, undefined, `${label}: no preset is passed`)
     assert.equal(recordOf(host, receipt.delegation_id).preset.state, 'unprotected')
   }

@@ -1345,7 +1345,8 @@ export function createFakeHost(options = {}) {
         options: {
           id: `preset-${rootPreset}`,
           name: '@deepseek-ai/dsh-agent-preset',
-          config: { id: rootPreset, plugins: structuredClone(rootPresetPlugins) },
+          // Declared rows keep their values as written (see the seeding above).
+          config: { id: rootPreset, plugins: rootPresetPlugins },
         },
       },
       inherited: {},
@@ -2595,7 +2596,9 @@ export function createFakeHost(options = {}) {
   // The delegating root runs under a preset its profile declares (a web-app
   // preset row). Without one the host is preset-free and Lite must degrade.
   if (rootPreset !== null) {
-    presetDefinitions.set(rootPreset, { id: rootPreset, plugins: structuredClone(rootPresetPlugins) })
+    // The Loader keeps a declared row's values as they are (a `!!js` expression
+    // can resolve to a function), so this fixture must not assume clonability.
+    presetDefinitions.set(rootPreset, { id: rootPreset, plugins: rootPresetPlugins })
   }
   for (let index = 0; index < initialRoots; index++) {
     const root = addRoot()

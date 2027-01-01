@@ -56,11 +56,22 @@ export function derivePresetDefinition(parent) {
   if (typeof parentId !== 'string' || parentId === '') return undefined
   if (isLitePresetId(parentId)) return undefined
   if (!Array.isArray(parent.rows) || parent.rows.length === 0) return undefined
+  // A profile row may hold a value `structuredClone` rejects (`!!js` in the
+  // shipped web-app presets can resolve to a function). Copying is the only
+  // thing this plugin does to a row, so a row it cannot copy is a parent preset
+  // it cannot bound: return undefined and let the caller degrade rather than
+  // hand the registry a half-copied composition.
+  let plugins
+  try {
+    plugins = parent.rows.map(row => structuredClone(row))
+  } catch {
+    return undefined
+  }
   return {
     id: derivedPresetId(parentId),
     name: `Lite delegation (${parentId})`,
     description: LITE_PRESET_DESCRIPTION,
-    plugins: parent.rows.map(row => structuredClone(row)),
+    plugins,
   }
 }
 
@@ -192,7 +203,9 @@ export function createPresetManager({ agentPresets, configEditor, log }) {
         state: 'unprotected',
         reason: rows === undefined
           ? `agent preset ${JSON.stringify(parentId)} is not declared in the profile, so its rows cannot be copied`
-          : `agent preset ${JSON.stringify(parentId)} declares no plugin rows, so a derived preset would strip the child instead of bounding it`,
+          : !Array.isArray(rows) || rows.length === 0
+            ? `agent preset ${JSON.stringify(parentId)} declares no plugin rows, so a derived preset would strip the child instead of bounding it`
+            : `the rows of agent preset ${JSON.stringify(parentId)} cannot be copied verbatim, so no equivalent Lite preset can be derived`,
       }
       derived.set(parentId, result)
       return result
