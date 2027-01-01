@@ -747,7 +747,11 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         }
       }
       // A run started but its stop reason is not available: outcome unknown.
-      base.recovery = { ...base.recovery, disposition: 'run-outcome-unknown' }
+      base.recovery = {
+        ...base.recovery,
+        disposition: 'run-outcome-unknown',
+        resumeAllowed: member?.running !== true && activeRunId === null,
+      }
       base.delivery = { ...base.delivery, state: 'received', messageId: base.delivery.messageId ?? null, updatedAt: at, intentAt: null }
       let next = base
       if (base.status !== STATUS.NEEDS_VERIFICATION) {
@@ -787,7 +791,13 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       const pendingAttempt = record.status === STATUS.STARTING
       const pendingDelivery = pendingAttempt || base.delivery.state === 'pending-delivery' || base.delivery.state === 'none'
       const disposition = pendingDelivery ? 'delivery-unknown' : 'run-outcome-unknown'
-      base.recovery = { ...base.recovery, disposition }
+      base.recovery = {
+        ...base.recovery,
+        disposition,
+        // A fresh explicit Lead instruction is allowed only when the native
+        // facts prove no earlier execution is still live on that session.
+        resumeAllowed: member?.running !== true && activeRunId === null,
+      }
       base.delivery = {
         ...base.delivery,
         state: pendingDelivery ? 'unknown' : base.delivery.state,
@@ -3216,7 +3226,8 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     }
     next.retention = { ...next.retention, resultReturnedAt: settledAt }
     next.task = { ...next.task, text: null }
-    if (next.recovery !== undefined && next.recovery !== null && next.recovery.state !== 'confirmed' && next.recovery.state !== 'restored') {
+    if (next.recovery !== undefined && next.recovery !== null
+      && !['confirmed', 'restored', 'not-required'].includes(next.recovery.state)) {
       next.recovery = { ...next.recovery, state: 'confirmed', confirmedAt: settledAt, confirmedBy: 'system', disposition: 'settled' }
     }
     try {
@@ -4434,10 +4445,11 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       throw new LiteError('DELEGATION_CLOSED', `Delegation ${record.delegationId} is closed; it cannot be resumed. Nothing was resumed.`)
     }
     if (record.status === STATUS.NEEDS_VERIFICATION) {
-      const checked = record.recovery !== undefined && record.recovery !== null
-        && record.recovery.state === 'confirmed'
+      const recovery = record.recovery
+      const checked = recovery !== undefined && recovery !== null
+        && recovery.state === 'confirmed'
         && record.childSessionId !== null && record.childSessionId !== undefined
-        && record.recovery.disposition !== 'run-outcome-unknown'
+        && (recovery.disposition !== 'run-outcome-unknown' || recovery.resumeAllowed === true)
       if (!checked) {
         throw new LiteError('NEEDS_VERIFICATION', `Delegation ${record.delegationId} needs verification; its outcome is unknown. Verify with the host before resuming.`)
       }

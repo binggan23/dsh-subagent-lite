@@ -411,3 +411,25 @@ test('an accepted foreground receipt is restored as final without re-execution',
   assert.equal(host.startCalls.length, 1)
   assert.equal(host.notifications.length, 1)
 })
+
+test('a record whose run is still live is not resumed over by recovery', async () => {
+  const host = await loadedHost()
+  const root = host.root
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'worker' }, root)
+  const hold = host.holdNextStartResult()
+  const pending = host.callTool('Agent', { ...AGENT_ARGS, name: 'second' }, root)
+  await host.waitFor(() => host.activations.length === 2)
+  await host.dispose()
+  hold.release()
+  await settle()
+  await restart(host)
+  const second = host.activations[1].child
+  assert.equal(second.status, 'running')
+  const status = await host.callTool('AgentControl', { action: 'status', delegation_id: 'd-2' }, host.root)
+  assert.equal(status.delegation.recovery.category, 'possibly-executed')
+  const confirmed = await host.callTool('AgentControl', { action: 'resume', delegation_id: 'd-2', confirm: true }, host.root)
+  assert.equal(confirmed.state, 'running', 'the live run is adopted, not started again')
+  assert.equal(host.startCalls.length, 2, 'no creation is retried')
+  assert.equal(recordOf(host, 'd-2').execution.adopted, true)
+  assert.equal(recordOf(host, 'd-2').status, 'running')
+})

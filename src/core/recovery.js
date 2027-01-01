@@ -44,18 +44,6 @@ export function isRecoveryGated(record) {
   return GATED_RECOVERY_STATES.includes(recovery.state)
 }
 
-/** True when the record could have executed: a dispatch intent exists. */
-export function hasDispatchIntent(record) {
-  const execution = record.execution ?? {}
-  return (typeof execution.id === 'string' && execution.id !== '' && execution.attempt > 0)
-    || execution.startedAt !== null && execution.startedAt !== undefined
-    || execution.nativeRunId !== null && execution.nativeRunId !== undefined
-    || (typeof execution.reservedChildId === 'string' && execution.reservedChildId !== '')
-    || (typeof record.childSessionId === 'string' && record.childSessionId !== '')
-    || (record.delivery?.state === 'received')
-    || (record.delivery?.state === 'unknown')
-}
-
 function pushEvidence(evidence, kind, detail, extra = {}) {
   if (evidence.length >= 8) return
   evidence.push({ kind, detail: detail ?? null, ...extra })
@@ -314,9 +302,4 @@ export function recoveryView(recovery) {
       ...(item.ref === null || item.ref === undefined ? {} : { ref: item.ref }),
     })),
   }
-}
-
-/** True when the record is a pre-restart record still awaiting the Lead. */
-export function needsLeadRecovery(record) {
-  return isRecoveryGated(record)
 }
