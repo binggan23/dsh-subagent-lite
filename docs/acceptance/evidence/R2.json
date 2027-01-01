@@ -61,7 +61,9 @@
       }
     }
   ],
-  "observed": [],
+  "observed": [
+    "both queued replies drained in order on one child session; three executions, ordered result versions, no lost or duplicate reply"
+  ],
   "unverified": [],
   "status": "pass",
   "reason": "all documented pass conditions verified on the fake host",

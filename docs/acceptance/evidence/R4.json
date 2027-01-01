@@ -71,7 +71,9 @@
       }
     }
   ],
-  "observed": [],
+  "observed": [
+    "the stale wake was blocked with zero business side effects, zero claims and exactly one report; the returned task stayed returned"
+  ],
   "unverified": [],
   "status": "pass",
   "reason": "all documented pass conditions verified on the fake host",

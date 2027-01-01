@@ -52,7 +52,9 @@
       }
     }
   ],
-  "observed": [],
+  "observed": [
+    "no over-admission (capacity stayed 1), the losing Lite request stayed queued and then ran exactly once"
+  ],
   "unverified": [],
   "status": "pass",
   "reason": "all documented pass conditions verified on the fake host"

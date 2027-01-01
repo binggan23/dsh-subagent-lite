@@ -58,7 +58,9 @@
       }
     }
   ],
-  "observed": [],
+  "observed": [
+    "confirmed frozen requests queued by new ready time; a failed confirmation stayed frozen and started nothing; a condition change alone dispatched nothing"
+  ],
   "unverified": [],
   "status": "pass",
   "reason": "all documented pass conditions verified on the fake host"

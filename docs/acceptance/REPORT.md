@@ -22,9 +22,9 @@ loader).
 - Result: **30 pass, 0 fail, 6 unverified parts recorded with reasons.** Every
   unverified part is a live-host/live-client or formal-0.4.x behaviour; none is
   counted as a pass.
-- Full suite: **421 tests pass** (390 existing + 30 T10 scenarios + 1 T10
-  regression test); `node --check client.js` passes; compatibility matrix
-  re-run passes.
+- Full suite: **425 tests pass** (390 existing + 30 T10 scenarios + 1 T10
+  regression test + 4 evidence-contract tests in `tests/t10-evidence.test.js`);
+  `node --check client.js` passes; compatibility matrix re-run passes.
 
 Each evidence record carries: scenario id, host version/kind, client, tree,
 delegation ids, execution ids, child-session aliases, task ids + revisions,
@@ -212,7 +212,7 @@ host: none was installed, so every behavioural item is unverified for formal
 ## Reproduce
 
 ```bash
-npm test                                       # 421 tests (390 existing + 31 T10)
+npm test                                       # 425 tests (390 existing + 35 T10)
 node --check client.js                         # client entry parses
 npm run verify:compat -- --dsh <DSH installation>
 npm run acceptance                             # suite + evidence + compat + measurement checks

@@ -65,7 +65,9 @@
       }
     }
   ],
-  "observed": [],
+  "observed": [
+    "the interrupt ack did not settle anything; one escalation; capacity and task ownership held; the real completed end settled as success"
+  ],
   "unverified": [],
   "status": "pass",
   "reason": "all documented pass conditions verified on the fake host"

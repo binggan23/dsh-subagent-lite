@@ -1905,7 +1905,9 @@
           }
         }
       ],
-      "observed": [],
+      "observed": [
+        "no over-admission (capacity stayed 1), the losing Lite request stayed queued and then ran exactly once"
+      ],
       "unverified": [],
       "status": "pass",
       "reason": "all documented pass conditions verified on the fake host"
@@ -1973,7 +1975,9 @@
           }
         }
       ],
-      "observed": [],
+      "observed": [
+        "both queued replies drained in order on one child session; three executions, ordered result versions, no lost or duplicate reply"
+      ],
       "unverified": [],
       "status": "pass",
       "reason": "all documented pass conditions verified on the fake host",
@@ -2120,7 +2124,9 @@
           }
         }
       ],
-      "observed": [],
+      "observed": [
+        "the stale wake was blocked with zero business side effects, zero claims and exactly one report; the returned task stayed returned"
+      ],
       "unverified": [],
       "status": "pass",
       "reason": "all documented pass conditions verified on the fake host",
@@ -2195,7 +2201,9 @@
           }
         }
       ],
-      "observed": [],
+      "observed": [
+        "the interrupt ack did not settle anything; one escalation; capacity and task ownership held; the real completed end settled as success"
+      ],
       "unverified": [],
       "status": "pass",
       "reason": "all documented pass conditions verified on the fake host"
@@ -2260,7 +2268,9 @@
           }
         }
       ],
-      "observed": [],
+      "observed": [
+        "confirmed frozen requests queued by new ready time; a failed confirmation stayed frozen and started nothing; a condition change alone dispatched nothing"
+      ],
       "unverified": [],
       "status": "pass",
       "reason": "all documented pass conditions verified on the fake host"
