@@ -221,11 +221,21 @@ export function createUiHostPorts(ctx, { service, hostPort, catalog }) {
     if (!real) return { real: false, accessible: false }
     if (archived(childSessionId)) return { real: true, accessible: false }
     if (typeof options.treeId === 'string' && options.treeId !== '') {
-      const tree = await visibleTree(options.treeId)
-      if (tree === undefined) return { real: true, accessible: false }
+      // The caller may already have resolved the visible tree set for this
+      // request; otherwise resolve it once here.
+      if (options.treeAccessible !== true) {
+        const tree = await visibleTree(options.treeId)
+        if (tree === undefined) return { real: true, accessible: false }
+      }
       const known = Array.isArray(options.descendants) ? options.descendants : await treeChildIds(options.treeId)
-      if (known !== null) {
-        if (!known.includes(childSessionId)) return { real: true, accessible: false }
+      if (known === null) {
+        // The native descendant catalog cannot answer. Fail closed: only a
+        // session that a Lite record of this visible tree tracks may be
+        // opened; a real session from another tree must not pass.
+        const tracked = Array.isArray(options.tracked) ? options.tracked : []
+        if (!tracked.includes(childSessionId)) return { real: true, accessible: false }
+      } else if (!known.includes(childSessionId)) {
+        return { real: true, accessible: false }
       }
     }
     return { real: true, accessible: true }

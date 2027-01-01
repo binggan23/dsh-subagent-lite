@@ -44,7 +44,9 @@ window.__ModuleLoader__.load({
       if (item.recovery && (item.recovery.state === 'pending-confirmation' || item.recovery.state === 'needs-verification')) keys.push('wait.recovery')
       if (item.task_return_summary && (item.task_return_summary.conflict > 0 || item.task_return_summary.unknown > 0)) keys.push('row.returnConflict')
       if (Array.isArray(item.task_blocks) && item.task_blocks.length > 0) keys.push('row.taskBlocked')
-      if (item.status === 'failed') keys.push('row.failureOpen')
+      var closedCurrent = item.closed_version !== undefined && item.closed_version !== null
+        && (item.result_version === undefined || item.closed_version === item.result_version)
+      if (item.status === 'failed' && closedCurrent !== true) keys.push('row.failureOpen')
       if (item.external_only === true) keys.push('row.externalOnly')
       if (item.status === 'stopping') keys.push('row.stoppingKeepsSlot')
       return keys
@@ -602,23 +604,27 @@ window.__ModuleLoader__.load({
       'settings.trust.reviewReadOnly': '只读对照；正文不能在这里编辑。',
       'settings.trust.noDiff': '与已批准版本没有变化。',
       'settings.cleanup.title': 'Lite 数据清理',
-      'settings.cleanup.description': '清理只处理 Lite 自有数据：不删除原生会话、看板或角色文件。',
-      'settings.cleanup.ended': '清理已结束的 Lite 记录',
-      'settings.cleanup.endedBody': '只移除已验收、已结案或已逻辑回收的 Lite 记录；未处理工作与投递未知的记录会保留。',
+      'settings.cleanup.description': '清理只处理所选项目的可见树和这个项目的 Lite 信任：不删除原生会话、看板或角色文件，也不修改 Lite 设置。',
+      'settings.cleanup.scope': '清理范围',
+      'settings.cleanup.scopeNote': '只清理这个项目的可见 Lead 树；其他项目和不可见的树不会被计数或清理。',
+      'settings.cleanup.unavailable': '没有可清理的项目。',
+      'settings.cleanup.projectLabel': '项目',
+      'settings.cleanup.ended': '清理这个项目已结束的 Lite 记录',
+      'settings.cleanup.endedBody': '只移除这个项目可见树中已验收、已结案或已逻辑回收的 Lite 记录；未处理工作与投递未知的记录会保留。',
       'settings.cleanup.trust': '重置这个项目的信任',
       'settings.cleanup.trustBody': '只移除这个项目的 Lite 信任记录；角色文件保持原样。',
-      'settings.cleanup.all': '清理全部 Lite 数据',
-      'settings.cleanup.allBody': '只清理 Lite 数据；角色文件、原生会话和看板保留。有未处理工作、投递未知或必需的安全关联时会被阻止。',
-      'settings.cleanup.blockedTitle': '现在不能全部清理',
+      'settings.cleanup.all': '清理这个项目的全部 Lite 数据',
+      'settings.cleanup.allBody': '只清理这个项目可见树中的 Lite 记录和这个项目的信任；角色文件、原生会话、看板与 Lite 设置保持不变。有未处理工作时会被阻止。',
+      'settings.cleanup.blockedTitle': '现在不能清理这个项目的全部 Lite 数据',
       'settings.cleanup.blocked.unresolved-work': '还有未处理的工作',
       'settings.cleanup.blocked.delivery-unknown': '有投递未知的记录',
       'settings.cleanup.blocked.security-association': '有需要保留的安全关联',
       'settings.cleanup.blocked.storage-unavailable': 'Lite 存储暂时无法读取',
-      'settings.cleanup.preserved': '保留：原生会话、看板、角色文件',
-      'settings.cleanup.confirmAllTitle': '清理 Lite 数据？',
-      'settings.cleanup.confirmAllBody': '只清理 Lite 数据，保留角色文件、原生会话和看板。',
-      'settings.cleanup.confirmEndedTitle': '清理已结束的 Lite 记录？',
-      'settings.cleanup.confirmEndedBody': '只移除已结束的 Lite 记录；原生会话和历史保持不变。',
+      'settings.cleanup.preserved': '保留：原生会话、看板、角色文件、Lite 设置',
+      'settings.cleanup.confirmAllTitle': '清理这个项目的 Lite 数据？',
+      'settings.cleanup.confirmAllBody': '只清理这个项目可见树中的 Lite 记录和这个项目的信任；角色文件、原生会话、看板和 Lite 设置保持不变。',
+      'settings.cleanup.confirmEndedTitle': '清理这个项目已结束的 Lite 记录？',
+      'settings.cleanup.confirmEndedBody': '只移除这个项目可见树中已结束的 Lite 记录；原生会话、历史与 Lite 设置保持不变。',
       'settings.cleanup.confirmTrustTitle': '重置这个项目的信任？',
       'settings.cleanup.confirmTrustBody': '只移除 Lite 信任记录，不修改角色文件。',
       'settings.cleanup.confirmButton': '清理 Lite 数据',
@@ -919,23 +925,27 @@ window.__ModuleLoader__.load({
       'settings.trust.reviewReadOnly': 'Read-only comparison; the Markdown body cannot be edited here.',
       'settings.trust.noDiff': 'No changes from the approved version.',
       'settings.cleanup.title': 'Lite data cleanup',
-      'settings.cleanup.description': 'Cleanup touches only Lite-owned data: no native sessions, boards or role files are deleted.',
-      'settings.cleanup.ended': 'Clean ended Lite records',
-      'settings.cleanup.endedBody': 'Removes only accepted, closed or reclaimed Lite records; unresolved and unknown-delivery records are kept.',
+      'settings.cleanup.description': 'Cleanup touches only the selected project\u2019s visible trees and this project\u2019s Lite trust: no native sessions, boards or role files are deleted, and Lite settings are not changed.',
+      'settings.cleanup.scope': 'Cleanup scope',
+      'settings.cleanup.scopeNote': 'Only the visible Lead trees of this project are planned or cleaned; other projects and inaccessible trees are neither counted nor removed.',
+      'settings.cleanup.unavailable': 'No project to clean.',
+      'settings.cleanup.projectLabel': 'Project',
+      'settings.cleanup.ended': 'Clean ended Lite records in this project',
+      'settings.cleanup.endedBody': 'Removes only accepted, closed or reclaimed Lite records in this project\u2019s visible trees; unresolved and unknown-delivery records are kept.',
       'settings.cleanup.trust': 'Reset trust for this project',
       'settings.cleanup.trustBody': 'Removes only this project\u2019s Lite trust rows; role files stay unchanged.',
-      'settings.cleanup.all': 'Clear all Lite data',
-      'settings.cleanup.allBody': 'Only Lite data is cleared; role files, native sessions and boards stay. Blocked while unresolved work, unknown delivery or required security associations exist.',
-      'settings.cleanup.blockedTitle': 'Full cleanup is blocked now',
+      'settings.cleanup.all': 'Clear all Lite data for this project',
+      'settings.cleanup.allBody': 'Clears only Lite records in this project\u2019s visible trees and this project\u2019s trust; role files, native sessions, boards and Lite settings stay. Blocked while unresolved work exists.',
+      'settings.cleanup.blockedTitle': 'Full cleanup for this project is blocked now',
       'settings.cleanup.blocked.unresolved-work': 'There is unresolved work',
       'settings.cleanup.blocked.delivery-unknown': 'Some delivery state is unknown',
       'settings.cleanup.blocked.security-association': 'A security association must be kept',
       'settings.cleanup.blocked.storage-unavailable': 'Lite storage cannot be read right now',
-      'settings.cleanup.preserved': 'Preserved: native sessions, boards, role files',
-      'settings.cleanup.confirmAllTitle': 'Clear Lite data?',
-      'settings.cleanup.confirmAllBody': 'Only Lite data is cleared; role files, native sessions and boards are preserved.',
-      'settings.cleanup.confirmEndedTitle': 'Clean ended Lite records?',
-      'settings.cleanup.confirmEndedBody': 'Only ended Lite records are removed; native sessions and history stay.',
+      'settings.cleanup.preserved': 'Preserved: native sessions, boards, role files, Lite settings',
+      'settings.cleanup.confirmAllTitle': 'Clear Lite data for this project?',
+      'settings.cleanup.confirmAllBody': 'Only Lite records in this project\u2019s visible trees and this project\u2019s trust are cleared; role files, native sessions, boards and Lite settings are preserved.',
+      'settings.cleanup.confirmEndedTitle': 'Clean ended Lite records in this project?',
+      'settings.cleanup.confirmEndedBody': 'Only ended Lite records in this project\u2019s visible trees are removed; native sessions, history and Lite settings stay.',
       'settings.cleanup.confirmTrustTitle': 'Reset trust for this project?',
       'settings.cleanup.confirmTrustBody': 'Only Lite trust rows are removed; role files are not modified.',
       'settings.cleanup.confirmButton': 'Clear Lite data',
@@ -1039,7 +1049,7 @@ window.__ModuleLoader__.load({
       '@keyframes dsl-spin{to{transform:rotate(360deg)}}',
       '@media (max-width:767px){.dsl-root[data-narrow="true"] .dsl-body{display:block;}.dsl-root[data-narrow="true"] .dsl-list-pane{flex:1 1 auto;max-width:none;width:100%;border-right:0;height:100%;}.dsl-root[data-narrow="true"] .dsl-detail-pane{height:100%;padding:12px 16px 32px;}.dsl-root[data-narrow="true"] [data-dsl-pane][hidden]{display:none;}}',
       '@media (hover:hover){.dsl-btn:hover:not([disabled]),.dsl-lead:hover,.dsl-row-toggle:hover,.dsl-back:hover{background:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-2,transparent));}}',
-      '@media (pointer:coarse){.dsl-search,.dsl-input{font-size:16px;}.dsl-btn,.dsl-lead{min-height:44px;}.dsl-btn-compact{min-height:36px;}}',
+      '@media (pointer:coarse){.dsl-search,.dsl-input{font-size:16px;}.dsl-btn,.dsl-btn-compact,.dsl-lead,.dsl-back,.dsl-row-toggle,.dsl-switch{min-height:44px;}.dsl-btn-compact{padding:6px 10px;}.dsl-icon-btn{min-width:44px;min-height:44px;}}',
       '@media (prefers-reduced-motion:reduce){.dsl-root *{transition:none !important;animation:none !important;}.dsl-tone-running .dsl-dot-inner{animation:none !important;}}',
       '@media (forced-colors:active){.dsl-btn,.dsl-lead,.dsl-row-toggle,.dsl-input,.dsl-switch-track,.dsl-badge{border:1px solid CanvasText;}.dsl-lead[aria-current="true"]{outline:2px solid Highlight;}.dsl-root [aria-disabled="true"]{color:GrayText;}}',
     ].join('')
@@ -2112,7 +2122,7 @@ window.__ModuleLoader__.load({
         busyRef.current = true
         bump()
         var body = { action: 'cleanup', kind: active.cleanupKind, confirmed: true }
-        if (active.cleanupKind === 'trust' && projectRef.current) body.project_id = projectRef.current
+        if (projectRef.current) body.project_id = projectRef.current
         api.action(body).then(function (result) {
           busyRef.current = false
           if (!mountedRef.current) return
@@ -2260,13 +2270,20 @@ window.__ModuleLoader__.load({
         ))
       }
 
-      // Cleanup: separate confirmations, blocked reasons shown.
+      // Cleanup: separate confirmations, project-scoped, blocked reasons shown.
       if (cleanup !== null && cleanup !== undefined) {
         var blocked = Array.isArray(cleanup.blocked) ? cleanup.blocked : []
         var actions = cleanup.actions || {}
+        var cleanupAvailable = cleanup.available === true
+        var cleanupScope = cleanup.scope || {}
+        var cleanupScopeText = cleanupScope.project_title || cleanupScope.project_id || ''
         sections.push(h('section', { key: 'cleanup', className: 'dsl-section', 'aria-label': t('settings.section.cleanup') },
           h('h2', { className: 'dsl-section-title' }, t('settings.section.cleanup')),
           h('p', { className: 'dsl-hint' }, t('settings.cleanup.description')),
+          cleanupAvailable
+            ? h('p', { className: 'dsl-hint', 'data-cleanup-scope': cleanupScope.project_id || '' }, t('settings.cleanup.scope') + ': ' + cleanupScopeText)
+            : null,
+          h('p', { className: 'dsl-hint' }, cleanupAvailable ? t('settings.cleanup.scopeNote') : t('settings.cleanup.unavailable')),
           blocked.length === 0
             ? null
             : h('div', { className: 'dsl-blocked', role: 'status' },
@@ -2278,19 +2295,19 @@ window.__ModuleLoader__.load({
             h('button', {
               type: 'button',
               className: 'dsl-btn dsl-btn-compact',
-              disabled: busy === true || !(actions.ended && actions.ended.allowed === true),
+              disabled: busy === true || cleanupAvailable !== true || !(actions.ended && actions.ended.allowed === true),
               onClick: function () { openCleanupDialog('ended') },
             }, t('settings.cleanup.ended') + (actions.ended ? ' (' + actions.ended.count + ')' : '')),
             h('button', {
               type: 'button',
               className: 'dsl-btn dsl-btn-compact',
-              disabled: busy === true || !(actions.trust && actions.trust.allowed === true),
+              disabled: busy === true || cleanupAvailable !== true || !(actions.trust && actions.trust.allowed === true),
               onClick: function () { openCleanupDialog('trust') },
             }, t('settings.cleanup.trust') + (actions.trust ? ' (' + actions.trust.count + ')' : '')),
             h('button', {
               type: 'button',
               className: 'dsl-btn dsl-btn-compact',
-              disabled: busy === true || cleanup.eligible !== true,
+              disabled: busy === true || cleanupAvailable !== true || cleanup.eligible !== true,
               onClick: function () { openCleanupDialog('all') },
             }, t('settings.cleanup.all') + (actions.all ? ' (' + actions.all.count + ')' : ''))
           ),

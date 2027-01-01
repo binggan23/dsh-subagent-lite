@@ -184,7 +184,17 @@ export async function buildStatePayload({ ports, query = {} }) {
     throw new LiteError('TREE_NOT_ACCESSIBLE', 'That project is not accessible from this user session. Select one of the visible projects.')
   }
   if (selected !== null || requestedProject !== null || query.roles === '1' || query.cleanup === '1') {
-    payload.cleanup = await cleanupView({ service, projectRoot: projectScope ?? null })
+    const scopeTreeIds = trees
+      .filter(tree => projectScope === null || tree.projectId === projectScope)
+      .map(tree => tree.treeId)
+    const scopeProject = projects.find(project => project.path === projectScope) ?? null
+    payload.cleanup = await cleanupView({
+      service,
+      projectRoot: projectScope ?? null,
+      projectTitle: scopeProject?.title ?? null,
+      treeIds: scopeTreeIds,
+      visibleProjects: projects.map(project => project.path).filter(path => typeof path === 'string' && path !== ''),
+    })
     payload.roles = await rolesView({ ports, projectRoot: projectScope ?? null })
   }
   if (selected !== null) {
@@ -193,8 +203,16 @@ export async function buildStatePayload({ ports, query = {} }) {
     // Resolve session access up front: the pure view-model is synchronous.
     const accessById = new Map()
     const sessionIds = [...new Set(records.map(record => record.childSessionId).filter(id => typeof id === 'string' && id !== ''))]
+    // Resolve the native catalog and the visible-tree decision once per
+    // request; a row never re-scans the registry or the agent list.
     const descendants = typeof host.treeChildIds === 'function' ? await host.treeChildIds(selected.treeId) : null
-    const resolved = await Promise.all(sessionIds.map(async (id) => [id, await host.sessionAccess(id, { treeId: selected.treeId, descendants })]))
+    const tracked = records.map(record => record.childSessionId).filter(id => typeof id === 'string' && id !== '')
+    const resolved = await Promise.all(sessionIds.map(async (id) => [id, await host.sessionAccess(id, {
+      treeId: selected.treeId,
+      treeAccessible: true,
+      descendants,
+      tracked,
+    })]))
     for (const [id, access] of resolved) accessById.set(id, access)
     const collection = treeCollection(records, {
       leadSteps: view.leadSteps,
@@ -221,22 +239,46 @@ export async function buildStatePayload({ ports, query = {} }) {
   return payload
 }
 
-async function cleanupView({ service, projectRoot }) {
-  const plan = await service.cleanupPlan({ projectRoot: projectRoot ?? undefined })
+async function cleanupView({ service, projectRoot, projectTitle, treeIds, visibleProjects }) {
+  const plan = await service.cleanupPlan({
+    projectRoot: projectRoot ?? undefined,
+    treeIds,
+    trustProjectIds: visibleProjects,
+  })
+  const available = typeof projectRoot === 'string' && projectRoot !== ''
+  const actions = plan.actions ?? {}
   return {
-    eligible: plan.eligible === true,
+    available,
+    eligible: available && plan.eligible === true,
     blocked: (plan.blocked ?? []).slice(0, 8).map(item => ({
       reason: item.reason,
       count: item.count ?? 0,
       delegation_ids: Array.isArray(item.delegation_ids) ? item.delegation_ids.slice(0, 20) : [],
     })),
     removable: plan.removable,
-    actions: plan.actions,
+    actions: {
+      ended: { allowed: available && actions.ended?.allowed === true, count: actions.ended?.count ?? 0 },
+      trust: { allowed: available && actions.trust?.allowed === true, count: actions.trust?.count ?? 0 },
+      all: { allowed: available && actions.all?.allowed === true, count: actions.all?.count ?? 0 },
+    },
+    // The scope is stated in the payload so the settings page can name it: only
+    // Lite rows of the Lead trees this user can see in this project (and, for
+    // trust, this project) are planned or removed. Nothing outside that scope
+    // is counted, named or blocked on, and shared Lite settings are
+    // configuration, not a cleanup target.
+    scope: {
+      kind: 'project',
+      project_id: projectRoot ?? null,
+      project_title: projectTitle ?? null,
+      tree_ids: (treeIds ?? []).slice(0, 200),
+      includes_inaccessible: false,
+    },
     targets: {
       scope: 'lite-only',
       native_sessions: false,
       native_boards: false,
       role_files: false,
+      lite_settings: false,
     },
   }
 }
@@ -441,19 +483,37 @@ async function updateSettings({ ports, body }) {
 async function cleanup({ ports, body }) {
   const kind = body.kind
   let projectRoot
+  let treeIds
+  let trustProjectIds
   if (kind === 'trust') {
     projectRoot = await projectRootForAction({ ports, body })
+  } else {
+    // ended/all stay inside the caller's accessible scope: never plan, count or
+    // remove a tree the user cannot see.
+    const trees = await ports.host.listVisibleTrees()
+    const projectId = boundedId(body.project_id)
+    if (projectId !== null && !trees.some(tree => tree.projectId === projectId)) {
+      throw new LiteError('TREE_NOT_ACCESSIBLE', 'That project is not accessible from this user session.')
+    }
+    if (projectId !== null) projectRoot = projectId
+    treeIds = trees
+      .filter(tree => projectRoot === undefined || tree.projectId === projectRoot)
+      .map(tree => tree.treeId)
+    trustProjectIds = [...new Set(trees.map(tree => tree.projectId).filter(path => typeof path === 'string' && path !== ''))]
+    if (projectRoot !== undefined) trustProjectIds = [projectRoot]
   }
   try {
     const result = await ports.service.runCleanup({
       kind,
       confirmed: body.confirmed === true,
       projectRoot,
+      treeIds,
+      trustProjectIds,
     })
     return { status: 200, payload: { ok: true, cleanup: result } }
   } catch (error) {
     if (error instanceof LiteError && error.code === 'CLEANUP_BLOCKED') {
-      const plan = await ports.service.cleanupPlan({ projectRoot })
+      const plan = await ports.service.cleanupPlan({ projectRoot, treeIds, trustProjectIds })
       return {
         status: 409,
         payload: {
@@ -476,7 +536,16 @@ async function openSession({ ports, body }) {
   const treeId = requireTreeField(body)
   const childSessionId = boundedId(body.child_session_id)
   if (childSessionId === null) throw new LiteError('INVALID_REQUEST', 'open_session requires child_session_id.')
-  const access = await ports.host.sessionAccess(childSessionId, { treeId })
+  const tree = await ports.host.visibleTree(treeId)
+  if (tree === undefined || tree === null) {
+    throw new LiteError('TREE_NOT_ACCESSIBLE', 'That Lead tree is not accessible. Select one of the visible projects and Leads.')
+  }
+  // Lite-tracked children of this visible tree are the only fallback when the
+  // native descendant catalog cannot answer (fail closed, see host/ui.js).
+  const view = await ports.service.uiTreeView(treeId)
+  const tracked = (view.records ?? []).map(record => record.childSessionId).filter(id => typeof id === 'string' && id !== '')
+  const descendants = typeof ports.host.treeChildIds === 'function' ? await ports.host.treeChildIds(treeId) : null
+  const access = await ports.host.sessionAccess(childSessionId, { treeId, treeAccessible: true, descendants, tracked })
   if (access?.real !== true) {
     throw new LiteError('SESSION_NOT_FOUND', 'That child session does not exist; a queued request has no session to open.')
   }

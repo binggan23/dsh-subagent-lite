@@ -18,6 +18,10 @@ function recordOf(host, delegationId) {
   return host.storage.records('delegations').find(record => record.delegationId === delegationId)
 }
 
+function recordOfTree(host, treeId, delegationId) {
+  return host.storage.records('delegations').find(record => record.treeId === treeId && record.delegationId === delegationId)
+}
+
 function roleFile(fields) {
   const lines = Object.entries(fields).filter(([key]) => key !== 'body').map(([key, value]) => `${key}: ${value}`)
   return `---\n${lines.join('\n')}\n---\n\n${fields.body ?? `Body for ${fields.name}.`}`
@@ -529,4 +533,265 @@ test('degraded mode serves a state payload that explains why managed delegation 
   const refused = await host.routeRequest('POST', LITE_UI_API.actionPath, { action: 'update_settings', values: {} })
   assert.equal(refused.status, 403)
   assert.equal(refused.body.error.code, 'CAPABILITY_UNAVAILABLE')
+})
+
+test('cleanup never counts, names or blocks on Lite records of inaccessible trees', async () => {
+  const host = await loadedHost({ manualTime: true })
+  const second = host.addRoot({ id: 'root-two' })
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'one' }, host.root)
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'two' }, host.root)
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'other' }, second)
+  assert.equal(host.storage.records('delegations').length, 3)
+
+  // Both roots are visible now (same project): the plan counts both trees.
+  const both = await state(host, host.root.id)
+  assert.equal(both.body.cleanup.eligible, false)
+  assert.equal(both.body.cleanup.blocked.find(item => item.reason === 'unresolved-work').count, 3)
+  assert.equal(both.body.cleanup.scope.tree_ids.includes('root-two'), true)
+
+  // The second tree disappears: its records must not leak into the plan.
+  host.removeAgent('root-two')
+  const after = await state(host, host.root.id)
+  assert.equal(after.body.cleanup.blocked.find(item => item.reason === 'unresolved-work').count, 2)
+  assert.deepEqual(after.body.cleanup.blocked.flatMap(item => item.delegation_ids), ['d-1', 'd-2'])
+  assert.equal(after.body.cleanup.removable.total, 2)
+  assert.equal(after.body.cleanup.scope.tree_ids.includes('root-two'), false)
+  assert.equal(after.body.cleanup.scope.includes_inaccessible, false)
+})
+
+test('cleanup becomes eligible once the visible trees are resolved, without touching hidden rows', async () => {
+  const host = await loadedHost({ manualTime: true })
+  await host.ctx.subagentLite.updateSettings({ retention_min_lead_steps: 0 })
+  const second = host.addRoot({ id: 'root-two' })
+  const root = host.root
+  const first = await host.callTool('Agent', { ...AGENT_ARGS, name: 'worker' }, root)
+  host.settleChild(first.child_session_id, { output: [{ type: 'text', text: 'done' }], stopReason: 'completed' })
+  await host.waitFor(() => recordOf(host, 'd-1').status === 'pending-acceptance')
+  await host.callTool('AgentControl', { action: 'accept', delegation_id: 'd-1', result_version: 1 }, root)
+  await host.waitFor(() => recordOf(host, 'd-1').status === 'reclaimed')
+
+  // The other tree still has unfinished work; it must not block this scope.
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'other' }, second)
+  host.removeAgent('root-two')
+
+  const view = await state(host, root.id)
+  assert.equal(view.body.cleanup.eligible, true)
+  assert.deepEqual(view.body.cleanup.blocked, [])
+  const all = await act(host, { action: 'cleanup', kind: 'all', confirmed: true, project_id: host.projectRoot })
+  assert.equal(all.status, 200)
+  assert.equal(all.body.cleanup.removed.delegations, 1, 'only the visible tree row was removed')
+  const remaining = host.storage.records('delegations')
+  assert.equal(remaining.length, 1, 'the inaccessible tree row is untouched')
+  assert.equal(remaining[0].treeId, 'root-two')
+})
+
+test('an archived tree stops contributing cleanup counts', async () => {
+  const host = await loadedHost()
+  const second = host.addRoot({ id: 'root-two' })
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'one' }, host.root)
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'other' }, second)
+  const before = await state(host, host.root.id)
+  assert.equal(before.body.cleanup.removable.total, 2)
+  host.archiveSession(second.id)
+  const after = await state(host, host.root.id)
+  assert.equal(after.body.cleanup.removable.total, 1, 'the archived tree is out of scope')
+  assert.deepEqual(after.body.cleanup.blocked.flatMap(item => item.delegation_ids), ['d-1'])
+})
+
+test('a removed workspace stops contributing cleanup counts', async () => {
+  const host = await loadedHost()
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'one' }, host.root)
+  assert.equal((await state(host, host.root.id)).body.cleanup.removable.total, 1)
+  host.removeWorkspace('ws-1')
+  const list = await state(host)
+  assert.equal(list.body.projects.length, 0)
+  assert.equal(list.body.cleanup, null, 'no accessible project means no cleanup plan')
+})
+
+test('cleanup payload states its project scope and never claims to touch Lite settings', async () => {
+  const host = await loadedHost()
+  host.setSessionTitle(host.root.id, 'Lead one')
+  const response = await state(host, host.root.id)
+  assert.equal(response.status, 200)
+  const cleanup = response.body.cleanup
+  assert.equal(cleanup.available, true)
+  assert.equal(cleanup.scope.kind, 'project')
+  assert.equal(cleanup.scope.project_id, host.projectRoot)
+  assert.equal(cleanup.scope.includes_inaccessible, false)
+  assert.deepEqual(cleanup.scope.tree_ids, [host.root.id])
+  assert.equal(cleanup.targets.native_sessions, false)
+  assert.equal(cleanup.targets.role_files, false)
+  assert.equal(cleanup.targets.native_boards, false)
+  assert.equal(cleanup.targets.lite_settings, false)
+  // Without an accessible project there is nothing to clean, and no count leaks.
+  host.removeWorkspace('ws-1')
+  const after = await host.routeRequest('GET', LITE_UI_API.statePath)
+  assert.equal(after.body.cleanup, null)
+})
+
+test('the settings page cleanup stays inside the selected project', async () => {
+  const host = await loadedHost({ manualTime: true })
+  const projectId = host.projectRoot
+  const scoped = await host.routeRequest('GET', `${LITE_UI_API.statePath}?project=${encodeURIComponent(projectId)}`)
+  assert.equal(scoped.status, 200)
+  assert.equal(scoped.body.cleanup.available, true)
+  assert.equal(scoped.body.cleanup.scope.project_id, projectId)
+  assert.deepEqual(scoped.body.cleanup.scope.tree_ids, [host.root.id])
+  const refused = await act(host, { action: 'cleanup', kind: 'all', confirmed: true, project_id: '/elsewhere' })
+  assert.equal(refused.status, 403)
+  assert.equal(refused.body.error.code, 'TREE_NOT_ACCESSIBLE')
+})
+
+test('a child session is refused when the descendant catalog cannot answer (fail closed)', async () => {
+  const host = await loadedHost()
+  const second = host.addRoot({ id: 'root-two' })
+  const mine = await host.callTool('Agent', { ...AGENT_ARGS, name: 'mine' }, host.root)
+  const theirs = await host.callTool('Agent', { ...AGENT_ARGS, name: 'theirs' }, second)
+
+  // With the catalog readable, the foreign child is refused for this tree.
+  const denied = await act(host, { action: 'open_session', tree_id: host.root.id, child_session_id: theirs.child_session_id })
+  assert.equal(denied.status, 403)
+  assert.equal(denied.body.error.code, 'SESSION_NOT_ACCESSIBLE')
+
+  // With the catalog unavailable, only Lite-tracked children of the visible
+  // tree may pass: a real foreign session must not become openable.
+  host.failNextListDescendants(undefined, 20)
+  const foreign = await act(host, { action: 'open_session', tree_id: host.root.id, child_session_id: theirs.child_session_id })
+  assert.equal(foreign.status, 403, 'a real session from another tree must not pass without the catalog')
+  assert.equal(foreign.body.error.code, 'SESSION_NOT_ACCESSIBLE')
+  const tracked = await act(host, { action: 'open_session', tree_id: host.root.id, child_session_id: mine.child_session_id })
+  assert.equal(tracked.status, 200)
+  assert.equal(tracked.body.session.real, true)
+  const view = await state(host, host.root.id)
+  const item = view.body.tree.groups.flatMap(group => group.items).find(entry => entry.delegation_id === 'd-1')
+  assert.equal(item.session.openable, true, 'a Lite-tracked session stays openable')
+})
+
+test('a tree state view scans native facts a bounded number of times regardless of row count', async () => {
+  const host = await loadedHost({ capacityLimit: 8 })
+  const calls = { agentsList: 0, registryResolve: 0, registryList: 0, descendants: 0, titles: 0 }
+  const agents = host.agents
+  const originalAgentsList = agents.list.bind(agents)
+  agents.list = () => { calls.agentsList += 1; return originalAgentsList() }
+  const registry = host.workspaceRegistry
+  const originalResolve = registry.resolveBySession.bind(registry)
+  registry.resolveBySession = (...args) => { calls.registryResolve += 1; return originalResolve(...args) }
+  const originalRegistryList = registry.list.bind(registry)
+  registry.list = () => { calls.registryList += 1; return originalRegistryList() }
+  const subagents = host.subagents
+  const originalDescendants = subagents.listDescendants.bind(subagents)
+  subagents.listDescendants = async (...args) => { calls.descendants += 1; return originalDescendants(...args) }
+  const query = host.ctx.get('sessionQuery')
+  const originalTitles = query.readTitleSnapshots.bind(query)
+  query.readTitleSnapshots = async (...args) => { calls.titles += 1; return originalTitles(...args) }
+  // The plugin resolves the same ctx services these counters observe.
+  assert.equal(host.ctx.get('subagents'), subagents)
+  assert.equal(host.ctx.get('agents'), agents)
+
+  for (let index = 0; index < 6; index++) {
+    await host.callTool('Agent', { ...AGENT_ARGS, name: `worker-${index}` }, host.root)
+  }
+  for (const key of Object.keys(calls)) calls[key] = 0
+  const response = await state(host, host.root.id)
+  assert.equal(response.status, 200)
+  assert.equal(response.body.tree.groups.flatMap(group => group.items).length, 6)
+  // One agent-list scan, one title batch, a bounded descendant check and one
+  // workspace lookup: none of this grows with the number of rows.
+  assert.equal(calls.agentsList <= 2, true, `agent list scans: ${calls.agentsList}`)
+  assert.equal(calls.registryList <= 1, true, `registry list scans: ${calls.registryList}`)
+  assert.equal(calls.registryResolve <= 3, true, `workspace lookups: ${calls.registryResolve}`)
+  assert.equal(calls.descendants <= 3, true, `descendant catalog scans: ${calls.descendants}`)
+  assert.equal(calls.titles, 1, `title batches: ${calls.titles}`)
+
+  // The overview (no tree selected) does not scan per Lead either.
+  for (const key of Object.keys(calls)) calls[key] = 0
+  const overview = await state(host)
+  assert.equal(overview.status, 200)
+  assert.equal(calls.agentsList <= 2, true, `overview agent scans: ${calls.agentsList}`)
+  assert.equal(calls.descendants <= 1, true, `overview descendant scans: ${calls.descendants}`)
+})
+
+test('cleanup and trust are scoped to the selected project, not every project', async () => {
+  const host = await loadedHost({ manualTime: true })
+  // A zero retention lets the accepted result reclaim immediately; the
+  // project scope, not the retention policy, is what this test checks.
+  await host.ctx.subagentLite.updateSettings({ retention_min_lead_steps: 0 })
+  host.addWorkspace({ id: 'ws-2', title: 'Other Project', path: '/other/project', defaultEnvironmentId: 'env-2' })
+  const other = host.addRoot({ id: 'root-other', cwd: '/other/project', workspaceId: 'ws-2' })
+  host.setRoleFile('project', 'reviewer.md', roleFile({ name: 'reviewer', description: 'Reviews' }))
+  const reviewer = (await state(host, host.root.id)).body.roles.entries.find(role => role.name === 'reviewer')
+  await act(host, { action: 'approve_role_trust', tree_id: host.root.id, role_name: 'reviewer', fingerprint: reviewer.fingerprint })
+  // A trust row for the other project and unfinished work in both projects.
+  host.storage.tableMap('trust').set('trust_other', {
+    schemaVersion: 1,
+    projectId: '/other/project',
+    roleName: 'other-role',
+    fingerprint: 'fp-other',
+    scope: { tools: { mode: 'inherit' }, skills: { mode: 'inherit' }, preload: [], model: null, thinking: null, maxSteps: null, skillSources: {} },
+    bodyDigest: 'body-other',
+    previousFingerprint: null,
+    state: 'trusted',
+    approvedBy: 'user',
+    approvedAt: 1,
+    updatedAt: 1,
+  })
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'here' }, host.root)
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'there' }, other)
+
+  const view = await state(host, host.root.id)
+  assert.equal(view.body.cleanup.scope.project_id, host.projectRoot)
+  assert.deepEqual(view.body.cleanup.scope.tree_ids, [host.root.id], 'the other project tree is not in scope')
+  assert.equal(view.body.cleanup.blocked.find(item => item.reason === 'unresolved-work').count, 1)
+  assert.deepEqual(view.body.cleanup.blocked.find(item => item.reason === 'unresolved-work').delegation_ids, ['d-1'])
+  // The other project is independently visible with its own scope.
+  const otherView = await state(host, other.id)
+  assert.equal(otherView.body.cleanup.scope.project_id, '/other/project')
+  assert.deepEqual(otherView.body.cleanup.scope.tree_ids, [other.id])
+  assert.equal(otherView.body.cleanup.blocked.find(item => item.reason === 'unresolved-work').count, 1)
+
+  // Finish the selected project's work, then clean it. The other project's
+  // records and trust rows must survive.
+  const receipt = host.storage.records('delegations').find(record => record.treeId === host.root.id)
+  host.settleChild(receipt.childSessionId, { output: [{ type: 'text', text: 'done' }], stopReason: 'completed' })
+  await host.waitFor(() => recordOfTree(host, host.root.id, 'd-1').status === 'pending-acceptance')
+  await host.callTool('AgentControl', { action: 'accept', delegation_id: 'd-1', result_version: 1 }, host.root)
+  await host.waitFor(() => recordOfTree(host, host.root.id, 'd-1').status === 'reclaimed')
+  const all = await act(host, { action: 'cleanup', kind: 'all', confirmed: true, project_id: host.projectRoot })
+  assert.equal(all.status, 200)
+  assert.equal(all.body.cleanup.removed.delegations, 1)
+  assert.equal(all.body.cleanup.removed.trust, 1)
+  const remainingTrust = host.storage.records('trust')
+  assert.equal(remainingTrust.length, 1)
+  assert.equal(remainingTrust[0].projectId, '/other/project', 'the other project trust row is untouched')
+  const remainingRecords = host.storage.records('delegations')
+  assert.equal(remainingRecords.length, 1)
+  assert.equal(remainingRecords[0].treeId, 'root-other')
+})
+
+test('full cleanup keeps Lite settings and reports that it does not reset them', async () => {
+  const host = await loadedHost({ manualTime: true })
+  await act(host, { action: 'update_settings', values: { retention_min_lead_steps: 7, max_unstarted_per_tree: 9 }, revision: 0 })
+  const receipt = await host.callTool('Agent', { ...AGENT_ARGS }, host.root)
+  host.settleChild(receipt.child_session_id, { output: [{ type: 'text', text: 'done' }], stopReason: 'completed' })
+  await host.waitFor(() => recordOf(host, 'd-1').status === 'pending-acceptance')
+  await host.callTool('AgentControl', { action: 'accept', delegation_id: 'd-1', result_version: 1 }, host.root)
+  // Drive Lead steps until the retention elapses so the record is reclaimed.
+  for (let index = 0; index < 8; index++) {
+    host.leadStep()
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  await host.waitFor(() => recordOf(host, 'd-1').status === 'reclaimed')
+  const before = await host.ctx.subagentLite.getSettings()
+  const all = await act(host, { action: 'cleanup', kind: 'all', confirmed: true, project_id: host.projectRoot })
+  assert.equal(all.status, 200)
+  assert.equal(all.body.cleanup.removed.delegations, 1)
+  assert.equal(all.body.cleanup.removed.settings, 0)
+  const after = await host.ctx.subagentLite.getSettings()
+  assert.equal(after.max_unstarted_per_tree, 9, 'Lite settings are configuration and survive cleanup')
+  assert.equal(after.retention_min_lead_steps, 7)
+  assert.equal(after.revision, before.revision)
+  assert.notEqual(host.storage.get('settings', 'lite'), undefined)
+  const stateAfter = await state(host, host.root.id)
+  assert.equal(stateAfter.body.cleanup.removed, undefined)
+  assert.equal(stateAfter.body.cleanup.targets.lite_settings, false)
 })

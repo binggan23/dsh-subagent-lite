@@ -7478,13 +7478,23 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
 
   /**
    * Cleanup eligibility and execution (T08). Only Lite-owned rows are removed:
-   * never native sessions, boards, role files or native history.
+   * never native sessions, boards, role files, native history or Lite settings.
+   *
+   * The caller (the UI route) passes the scope it derived from accessible
+   * native facts: `treeIds` limits delegation/tree/counter rows to those Lead
+   * trees and `projectRoot` limits trust rows to that project. When no scope
+   * is passed (direct host API) the operation covers all Lite rows; the UI
+   * always passes a project-scoped `treeIds`/`projectRoot`, so inaccessible
+   * trees are never counted, listed or removed.
    */
-  async function cleanupPlan({ projectRoot } = {}) {
+  async function cleanupPlan({ projectRoot, treeIds, trustProjectIds } = {}) {
+    const scopedTrees = Array.isArray(treeIds) ? new Set(treeIds) : null
+    const scopedTrust = Array.isArray(trustProjectIds) ? new Set(trustProjectIds) : null
     let records
     let storageOk = true
     try {
       records = await store.list(TABLES.delegations)
+      if (scopedTrees !== null) records = records.filter(record => scopedTrees.has(record.treeId))
     } catch (error) {
       storageOk = false
       records = []
@@ -7492,7 +7502,11 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     }
     let trust = []
     try {
-      trust = (await store.list(TABLES.trust)).filter(row => projectRoot === undefined || row.projectId === projectRoot)
+      trust = (await store.list(TABLES.trust)).filter((row) => {
+        if (projectRoot !== undefined) return row.projectId === projectRoot
+        if (scopedTrust !== null) return scopedTrust.has(row.projectId)
+        return true
+      })
     } catch (error) {
       storageOk = false
       log('warn', 'subagent-lite: could not list trust records for cleanup', error)
@@ -7500,7 +7514,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     return cleanupEligibility({ records, trust, storageOk })
   }
 
-  async function runCleanup({ kind, confirmed, projectRoot } = {}) {
+  async function runCleanup({ kind, confirmed, projectRoot, treeIds, trustProjectIds } = {}) {
     if (confirmed !== true) {
       throw new LiteError('CONFIRMATION_REQUIRED', 'Cleanup requires its own explicit confirmation (confirmed: true); nothing was removed.')
     }
@@ -7510,18 +7524,24 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     if (kind === 'trust' && (typeof projectRoot !== 'string' || projectRoot === '')) {
       throw new LiteError('PROJECT_ROOT_UNAVAILABLE', 'Resetting trust needs the project whose Lite trust rows are removed.')
     }
+    if ((kind === 'all' || kind === 'ended') && treeIds !== undefined && !Array.isArray(treeIds)) {
+      throw new LiteError('INVALID_CLEANUP', 'treeIds must be the list of Lead trees this cleanup is allowed to touch.')
+    }
+    const scopedTrees = Array.isArray(treeIds) ? new Set(treeIds) : null
+    const scopedTrust = Array.isArray(trustProjectIds) ? new Set(trustProjectIds) : null
     if (kind === 'all' || kind === 'ended') {
-      const plan = await cleanupPlan({ projectRoot })
+      const plan = await cleanupPlan({ projectRoot, treeIds, trustProjectIds })
       if (kind === 'all' && !plan.eligible) {
         const reasons = plan.blocked.map(item => item.reason).join(', ')
-        throw new LiteError('CLEANUP_BLOCKED', `Full cleanup is blocked (${reasons}): resolve unfinished work, unknown delivery and security-linked records first. Nothing was removed.`)
+        throw new LiteError('CLEANUP_BLOCKED', `Cleanup is blocked (${reasons}): resolve unfinished work, unknown delivery and security-linked records first. Nothing was removed.`)
       }
     }
     let records = []
     try {
       records = await store.list(TABLES.delegations)
+      if (scopedTrees !== null) records = records.filter(record => scopedTrees.has(record.treeId))
     } catch (error) {
-      throw new LiteError('CLEANUP_BLOCKED', `Full cleanup is blocked (storage-unavailable): Lite records could not be read (${describeError(error)}). Nothing was removed.`, { cause: error })
+      throw new LiteError('CLEANUP_BLOCKED', `Cleanup is blocked (storage-unavailable): Lite records could not be read (${describeError(error)}). Nothing was removed.`, { cause: error })
     }
     const removed = { delegations: 0, trees: 0, counters: 0, trust: 0, settings: 0 }
     if (kind === 'ended') {
@@ -7537,7 +7557,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       }
       // Prune any stale queue entry that references a removed record.
       try {
-        const trees = await store.list(TABLES.trees)
+        const trees = (await store.list(TABLES.trees)).filter(tree => scopedTrees === null || scopedTrees.has(tree.treeId))
         for (const tree of trees) {
           const kept = (tree.queue ?? []).filter(entry => !targets.some(target => target.treeId === tree.treeId && target.delegationId === entry.delegationId))
           if (kept.length === (tree.queue ?? []).length) continue
@@ -7566,7 +7586,10 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       }
       return { action: 'cleanup', kind, removed, kept: 0, native_preserved: true }
     }
-    // kind === 'all': the plan above proved there is no unresolved work.
+    // kind === 'all' inside the caller's scope: the plan above proved that the
+    // scoped rows contain no unresolved work, unknown delivery or security
+    // association. Shared Lite settings are configuration, not records, and
+    // are kept (they have their own validated form).
     const tables = [
       [TABLES.delegations, removed, 'delegations'],
       [TABLES.trees, removed, 'trees'],
@@ -7580,6 +7603,12 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       } catch (error) {
         throw new LiteError('CLEANUP_FAILED', `Could not list the Lite ${name} table (${describeError(error)}); cleanup stopped and earlier removals stay.`, { cause: error })
       }
+      if (name === 'trust') {
+        if (projectRoot !== undefined) rows = rows.filter(row => row.projectId === projectRoot)
+        else if (scopedTrust !== null) rows = rows.filter(row => scopedTrust.has(row.projectId))
+      } else if (scopedTrees !== null) {
+        rows = rows.filter(row => scopedTrees.has(row.treeId))
+      }
       for (const row of rows) {
         const key = name === 'delegations' ? delegationKey(row.treeId, row.delegationId)
           : name === 'trust' ? trustKey(row.projectId, row.roleName)
@@ -7591,16 +7620,6 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         }
         counts[name] += 1
       }
-    }
-    // Settings are Lite-owned too; a full cleanup resets them to defaults.
-    try {
-      const stored = await store.read(TABLES.settings, SETTINGS_KEY)
-      if (stored !== undefined && stored !== null) {
-        await store.remove(TABLES.settings, SETTINGS_KEY)
-        removed.settings = 1
-      }
-    } catch (error) {
-      throw new LiteError('CLEANUP_FAILED', `Could not remove the Lite settings row (${describeError(error)}); cleanup stopped and earlier removals stay.`, { cause: error })
     }
     // Clear in-memory bookkeeping tied to the removed records. Lite state only:
     // native sessions, boards, role files and native history stay untouched.
@@ -7616,7 +7635,6 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     progressStates.clear()
     endSnapshots.clear()
     callersByTree.clear()
-    settingsCache = null
     return { action: 'cleanup', kind, removed, kept: 0, native_preserved: true }
   }
 

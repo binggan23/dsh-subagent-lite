@@ -471,3 +471,66 @@ test('the panel and settings components render their shell without JSX', () => {
   assert.equal(Array.isArray(svg.children), true)
   assert.equal(svg.children.length > 0, true)
 })
+
+test('failure closure text only appears when the current result has no closure', () => {
+  const { exported } = loadClient()
+  const model = exported.uiModel
+  const keysOf = (item) => JSON.stringify(model.rowDetailKeys(item))
+  assert.equal(keysOf({ delivery: { state: 'none' }, status: 'failed' }), '["row.failureOpen"]')
+  assert.equal(keysOf({ delivery: { state: 'none' }, status: 'failed', result_version: 2, closed_version: 1 }), '["row.failureOpen"]', 'an old closure does not close a newer result')
+  assert.equal(keysOf({ delivery: { state: 'none' }, status: 'failed', result_version: 1, closed_version: 1 }), '[]', 'a closed failure is handled, not awaiting confirmation')
+  assert.equal(keysOf({ delivery: { state: 'none' }, status: 'closed', closed_version: 1 }), '[]')
+})
+
+test('coarse-pointer touch rules raise every interactive control to at least 44px', () => {
+  const { exported } = loadClient()
+  const css = exported.__styleText
+  const coarse = css.match(/@media \(pointer:coarse\)\{((?:[^{}]|\{[^{}]*\})*)\}/)
+  assert.notEqual(coarse, null, 'a coarse-pointer block exists')
+  const rules = []
+  for (const match of coarse[1].matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    for (const selector of match[1].split(',')) rules.push({ selector: selector.trim(), body: match[2] })
+  }
+  const minHeight = (selector) => {
+    const rule = rules.find(item => item.selector === selector)
+    if (rule === undefined) return null
+    const found = rule.body.match(/min-height:(\d+)px/)
+    return found === null ? null : Number(found[1])
+  }
+  for (const control of ['.dsl-btn', '.dsl-btn-compact', '.dsl-lead', '.dsl-back', '.dsl-row-toggle', '.dsl-switch', '.dsl-icon-btn']) {
+    const height = minHeight(control)
+    assert.equal(height !== null && height >= 44, true, `${control} must be at least 44px on coarse pointers (got ${height})`)
+  }
+  // Coarse pointer inputs keep 16px text so mobile browsers do not zoom.
+  assert.equal(rules.some(rule => rule.body.includes('font-size:16px') && rule.selector === '.dsl-search'), true)
+  // Base rules: rows, back and disclosure rows are 44px even on desktop.
+  for (const selector of ['.dsl-row-toggle', '.dsl-back', '.dsl-lead']) {
+    const base = css.match(new RegExp(`\\${selector.replace('.', '.')}\\{[^}]*min-height:(\\d+)px`))
+    assert.notEqual(base, null, `${selector} has a base min-height`)
+    assert.equal(Number(base[1]) >= 44, true, `${selector} base min-height (${base[1]})`)
+  }
+})
+
+test('cleanup copy names its project scope and says Lite settings are kept', () => {
+  const { exported } = loadClient()
+  const zh = exported.__dict.zh
+  const en = exported.__dict.en
+  assert.equal('settings.cleanup.scope' in zh, true)
+  assert.equal('settings.cleanup.scope' in en, true)
+  assert.match(zh['settings.cleanup.description'], /所选项目/)
+  assert.match(en['settings.cleanup.description'], /selected project/)
+  assert.match(zh['settings.cleanup.scopeNote'], /可见/)
+  assert.match(en['settings.cleanup.scopeNote'], /visible/)
+  assert.match(zh['settings.cleanup.all'], /这个项目/)
+  assert.match(en['settings.cleanup.all'], /for this project/)
+  assert.match(zh['settings.cleanup.preserved'], /Lite 设置/)
+  assert.match(en['settings.cleanup.preserved'], /Lite settings/)
+  assert.match(zh['settings.cleanup.confirmAllBody'], /这个项目/)
+  assert.match(zh['settings.cleanup.confirmAllBody'], /Lite 设置/)
+  assert.match(en['settings.cleanup.confirmAllBody'], /this project/)
+  assert.match(en['settings.cleanup.confirmAllBody'], /Lite settings/)
+  assert.match(zh['settings.cleanup.ended'], /这个项目/)
+  assert.match(en['settings.cleanup.ended'], /in this project/)
+  assert.equal('settings.cleanup.unavailable' in zh, true)
+  assert.equal('settings.cleanup.unavailable' in en, true)
+})
