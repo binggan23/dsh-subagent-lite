@@ -64,7 +64,7 @@
             "ok": true
           }
         ],
-        "notifications": 1,
+        "notifications": 2,
         "agents_created": 3,
         "storage_writes": 22,
         "business_side_effects": {

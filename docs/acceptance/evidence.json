@@ -746,7 +746,7 @@
                 "ok": true
               }
             ],
-            "notifications": 1,
+            "notifications": 2,
             "agents_created": 3,
             "storage_writes": 22,
             "business_side_effects": {
@@ -1325,7 +1325,7 @@
             "interrupts": 0,
             "activations": 1,
             "task_updates": [],
-            "notifications": 0,
+            "notifications": 3,
             "agents_created": 2,
             "storage_writes": 30,
             "business_side_effects": {
@@ -1826,7 +1826,7 @@
             "interrupts": 0,
             "activations": 1,
             "task_updates": [],
-            "notifications": 0,
+            "notifications": 1,
             "agents_created": 3,
             "storage_writes": 18,
             "business_side_effects": {
@@ -2251,7 +2251,7 @@
             "interrupts": 0,
             "activations": 2,
             "task_updates": [],
-            "notifications": 1,
+            "notifications": 3,
             "agents_created": 3,
             "storage_writes": 43,
             "business_side_effects": {
