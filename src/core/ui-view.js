@@ -268,11 +268,14 @@ export function delegationEntry(record, { leadSteps = null, queue = [], sessionA
   if (record.result?.diagnostic !== null && record.result?.diagnostic !== undefined) {
     entry.diagnostic = bounded(record.result.diagnostic, UI_LIMITS.diagnostic)
   }
+  const queuedResume = arrayOf(record.resumeQueue).length > 0
+  const activeWithQueuedResume = (record.status === STATUS.RUNNING || record.status === STATUS.STOPPING) && queuedResume
   entry.can = {
-    cancel: CANCELABLE.has(record.status)
-      && record.childSessionId === null
+    cancel: (CANCELABLE.has(record.status)
+      && record.childSessionId === null)
       || (CANCELABLE.has(record.status)
-        && (arrayOf(record.resumeQueue).length > 0 || record.status === STATUS.FROZEN)),
+        && (queuedResume || record.status === STATUS.FROZEN))
+      || activeWithQueuedResume,
     stop: record.status === STATUS.RUNNING && record.execution?.id !== null && record.execution?.id !== undefined,
   }
   // A waiting request never claims a live execution; a queued new request (no

@@ -323,3 +323,18 @@ test('trust entries carry the project and the reviewed change for the settings p
   assert.equal(entry.change.changes.some(item => item.kind === 'body'), true)
   assert.equal(entry.approved.fingerprint, 'fp-old')
 })
+
+test('a resume queued behind a running execution offers cancel but never offers a second stop', () => {
+  const running = record({ status: STATUS.RUNNING, childSessionId: 'child-1', execution: { id: 'r-1-1', attempt: 1 } })
+  assert.equal(delegationEntry(running).can.cancel, false, 'a bare running execution is not cancellable')
+  const withQueue = record({ status: STATUS.RUNNING, childSessionId: 'child-1', execution: { id: 'r-1-1', attempt: 1 } })
+  withQueue.resumeQueue = [{ requestId: 'q-1', message: 'do more', at: AT }]
+  const entry = delegationEntry(withQueue)
+  assert.equal(entry.can.cancel, true, 'the queued resume behind the execution can be withdrawn')
+  assert.equal(entry.can.stop, true, 'the running execution can still be stopped separately')
+  const stopping = record({ status: STATUS.STOPPING, childSessionId: 'child-1', execution: { id: 'r-1-1', attempt: 1 }, stop: { executionId: 'r-1-1', requestedAt: AT, requestedBy: 'lead' } })
+  stopping.resumeQueue = [{ requestId: 'q-1', message: 'do more', at: AT }]
+  const stoppingEntry = delegationEntry(stopping)
+  assert.equal(stoppingEntry.can.cancel, true, 'a queued resume behind a stopping execution is still withdrawable')
+  assert.equal(stoppingEntry.can.stop, false)
+})

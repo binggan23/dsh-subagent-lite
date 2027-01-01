@@ -5385,6 +5385,10 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     const { requestId, seq } = reserveResumeRequestId(next)
     next.resumeRequestSeq = seq
     next.resumeQueue = [...(next.resumeQueue ?? []), { requestId, message, at }]
+    // Keep the running execution's status/delivery as the base so withdrawing
+    // the queued resume can restore them exactly.
+    next.resumeBaseStatus = next.resumeBaseStatus ?? record.status
+    next.resumeBaseDelivery = next.resumeBaseDelivery ?? record.delivery
     next.delivery = { ...next.delivery, state: 'pending-delivery', messageId: null, updatedAt: at }
     next.updatedAt = at
     try {
@@ -5557,8 +5561,14 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       next_actor: nextActorOf(observed.status),
       message,
     })
+    const queuedResumeBehindExecution = (status, record) => (status === STATUS.RUNNING || status === STATUS.STOPPING)
+      && Array.isArray(record.resumeQueue) && record.resumeQueue.length > 0
     if (observed.status === STATUS.STARTING || observed.status === STATUS.RUNNING || observed.status === STATUS.STOPPING || observed.status === STATUS.WAITING_LEAD) {
-      return observedNotCancelled(`Delegation ${observed.delegationId} is already ${observed.status}: the start already happened, so cancel is not converted into a stop and nothing changed. Use stop with execution_id ${observed.execution.id ?? 'unknown'} to target the active execution.`)
+      // A resume queued behind a running execution can be withdrawn on its own:
+      // cancel must not become a stop, and the execution stays untouched.
+      if (!queuedResumeBehindExecution(observed.status, observed)) {
+        return observedNotCancelled(`Delegation ${observed.delegationId} is already ${observed.status}: the start already happened, so cancel is not converted into a stop and nothing changed. Use stop with execution_id ${observed.execution.id ?? 'unknown'} to target the active execution.`)
+      }
     }
     if (observed.status === STATUS.CLOSED) {
       return observed.cancelled !== undefined && observed.cancelled !== null
@@ -5576,7 +5586,8 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     if (observed.status === STATUS.NEEDS_VERIFICATION) {
       throw new LiteError('NEEDS_VERIFICATION', `Delegation ${observed.delegationId} needs verification; cancel would guess whether it was dispatched. Verify with the host first.`)
     }
-    if (![STATUS.PENDING_VALIDATION, STATUS.ACCEPTED, STATUS.WAITING_DEPENDENCY, STATUS.WAITING_CAPACITY, STATUS.FROZEN].includes(observed.status)) {
+    if (![STATUS.PENDING_VALIDATION, STATUS.ACCEPTED, STATUS.WAITING_DEPENDENCY, STATUS.WAITING_CAPACITY, STATUS.FROZEN].includes(observed.status)
+      && !queuedResumeBehindExecution(observed.status, observed)) {
       return observedNotCancelled(`Delegation ${observed.delegationId} is ${observed.status}; only a request that has not been dispatched can be cancelled. Nothing changed.`)
     }
     const cancelledResult = await withTreeLock(treeId, async () => {
@@ -5604,6 +5615,35 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
             message: `Delegation ${record.delegationId} had already been cancelled before dispatch. No child session or queued record remains.`,
           }
           : notCancelled(`Delegation ${record.delegationId} is already closed; cancel changes nothing.`)
+      }
+      if (queuedResumeBehindExecution(record.status, record)) {
+        // Withdraw only the queued resume(s): the running/stopping execution
+        // keeps its slot, ownership and stop state. Never stops anything.
+        const next = structuredClone(record)
+        const baseDelivery = record.resumeBaseDelivery
+        next.resumeQueue = []
+        next.resumeBaseStatus = null
+        next.resumeBaseDelivery = null
+        if (baseDelivery !== null && baseDelivery !== undefined) next.delivery = baseDelivery
+        next.updatedAt = now()
+        await removeFromTreeQueue(treeId, record.delegationId)
+        clearReminders(treeId, record.delegationId)
+        try {
+          await store.write(TABLES.delegations, key, next)
+        } catch (error) {
+          throw new LiteError('STORAGE_WRITE_FAILED', `Could not withdraw the queued resume for ${record.delegationId} (${describeError(error)}).`, { cause: error })
+        }
+        return {
+          action: 'cancel',
+          state: 'cancelled',
+          cancellation: 'queued-resume',
+          delegation_id: record.delegationId,
+          status: record.status,
+          child_session_id: record.childSessionId,
+          ...(record.execution.id === null || record.execution.id === undefined ? {} : { execution_id: record.execution.id }),
+          next_actor: nextActorOf(record.status),
+          message: `The queued resume request for delegation ${record.delegationId} was withdrawn and its extra stored message text was cleared. The ${record.status} execution${record.execution.id === null || record.execution.id === undefined ? '' : ` ${record.execution.id}`} was not stopped and keeps its slot and ownership; only the queued continuation was cancelled.`,
+        }
       }
       if (record.status === STATUS.STARTING || record.status === STATUS.RUNNING || record.status === STATUS.STOPPING || record.status === STATUS.WAITING_LEAD) {
         return notCancelled(`Delegation ${record.delegationId} is already ${record.status}: the start already happened, so cancel is not converted into a stop and nothing changed. Use stop with execution_id ${record.execution.id ?? 'unknown'} to target the active execution.`)

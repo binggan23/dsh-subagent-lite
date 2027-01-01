@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { AGENT_ARGS, completed, expectLiteError, loadedHost } from './support.js'
+import { AGENT_ARGS, completed, expectLiteError, loadedHost, notificationText } from './support.js'
 import { applyTransition, createDelegationRecord, createTreeRecord, delegationKey } from '../src/core/model.js'
 
 const NOW = 1_000
@@ -453,4 +453,35 @@ test('a success followed by a resumed failure can be closed and unblocks full cl
 
   const after = await host.ctx.subagentLite.cleanupPlan({})
   assert.equal(after.eligible, true, 'a closed failure no longer blocks full cleanup')
+})
+
+test('cancel withdraws a resume queued behind a running execution without stopping it', async () => {
+  const host = await loadedHost()
+  const root = host.root
+  const started = await host.callTool('Agent', { ...AGENT_ARGS, name: 'busy-worker' }, root)
+  const child = host.activations[0].child
+
+  const queued = await host.callTool('AgentControl', { action: 'resume', delegation_id: started.delegation_id, message: 'do more' }, root)
+  assert.equal(queued.state, 'queued', 'the resume is queued behind the running execution')
+  const queuedRecord = host.storage.records('delegations')[0]
+  assert.equal(queuedRecord.status, 'running')
+  assert.equal(queuedRecord.resumeQueue.length, 1)
+
+  const cancelled = await host.callTool('AgentControl', { action: 'cancel', delegation_id: started.delegation_id }, root)
+  assert.equal(cancelled.state, 'cancelled')
+  assert.equal(cancelled.cancellation, 'queued-resume')
+  assert.equal(cancelled.status, 'running', 'the running execution is untouched')
+
+  const record = host.storage.records('delegations')[0]
+  assert.equal(record.status, 'running', 'the execution status never changed')
+  assert.equal(record.execution.id, 'r-1-1', 'the same execution still owns the slot')
+  assert.deepEqual(record.resumeQueue, [], 'only the queued resume was withdrawn')
+  assert.equal(host.interruptCalls.length, 0, 'cancel never sends a stop')
+  assert.equal(host.concludedTurns.length, 0, 'cancel never concludes the turn')
+
+  // The running execution still settles normally and delivers its result once.
+  host.settleChild(child.id, completed('work finished'))
+  await host.waitFor(() => host.notifications.length === 1)
+  assert.match(notificationText(host.notifications[0]), /work finished/)
+  assert.equal(host.storage.records('delegations')[0].status, 'pending-acceptance')
 })
