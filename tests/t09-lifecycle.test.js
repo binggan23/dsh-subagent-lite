@@ -770,30 +770,38 @@ test('an unload freeze does not make leftover work removable by cleanup', async 
   assert.equal(host.storage.records('delegations').length, 2)
 })
 
-// ---- 8. lead guidance while managed mode replaces the entry --------------
+// ---- 8. Teams guidance while managed mode replaces the entry -------------
+//
+// B2 replaced the earlier ADDITIVE `subagent-lite:managed-entry` section with a
+// same-name `team:policy` override registered on each managed Agent's own scope.
+// These two cases keep covering the same contract — the model is told to use
+// `Agent`/`AgentControl` and member names that still exist, for the Lead and
+// every descendant — through the new mechanism; the detailed override,
+// precedence, drift and teardown assertions live in `tests/b2-team-policy.test.js`.
 
-test('the Lead is told to use Agent/AgentControl while the native creation tools are hidden', async () => {
-  const host = await loadedHost()
-  const sections = host.assembleSystemPrompt(host.root)
-  const guidance = sections.find(section => section.name === 'subagent-lite:managed-entry')
-  assert.ok(guidance !== undefined, 'the managed-entry guidance is in the system prompt')
-  assert.match(guidance.text, /`Agent` tool/)
-  assert.match(guidance.text, /AgentControl/)
-  assert.match(guidance.text, /subagent_fork/, 'it names the hidden native tools explicitly')
-  assert.match(guidance.text, /member_name|list_agents/, 'it tells the Lead where member names come from now')
-  assert.match(guidance.text, /team_task_|send_message/, 'native collaboration is stated to keep working')
-  // Subagents do not get Lead guidance.
+test('the Lead and its descendants read corrected Teams guidance while the native creation tools are hidden', async () => {
+  const host = await loadedHost({ teams: true })
+  const policy = host.assembleSystemPrompt(host.root).find(section => section.name === 'team:policy')
+  assert.ok(policy !== undefined, 'the Teams policy section is in the system prompt')
+  assert.equal(policy.text.includes('Use the names returned by subagent, subagent_fork, or list_agents as owner'), false, 'the stale native sentence is gone')
+  assert.match(policy.text, /`member_name` returned by `Agent`/, 'it tells the Lead where member names come from now')
+  assert.match(policy.text, /list_agents/, 'and keeps list_agents as an owner source')
+  assert.match(policy.text, /team_task_|send_message/, 'native collaboration is stated to keep working')
+  // Lite adds no second, additive prompt section.
+  assert.equal(host.assembleSystemPrompt(host.root).some(section => section.name.startsWith('subagent-lite:')), false)
+  // A subagent gets the same corrected text on its own scope.
   await host.callTool('Agent', { ...AGENT_ARGS, name: 'worker' }, host.root)
   const child = host.activations[0].child
-  const childSections = host.assembleSystemPrompt(child)
-  assert.equal(childSections.some(section => section.name === 'subagent-lite:managed-entry'), false)
+  const childPolicy = host.assembleSystemPrompt(child).find(section => section.name === 'team:policy')
+  assert.equal(childPolicy?.text, policy.text, 'every member reads the same corrected policy')
 })
 
-test('the managed-entry guidance is retired when the plugin is unloaded', async () => {
-  const host = await loadedHost()
-  assert.equal(host.assembleSystemPrompt(host.root).some(section => section.name === 'subagent-lite:managed-entry'), true)
+test('the Teams policy override is released when the plugin is unloaded', async () => {
+  const host = await loadedHost({ teams: true })
+  assert.equal(host.ctx.systemPrompt.agentScopedSections(host.root).some(section => section.name === 'team:policy'), true)
   await host.dispose()
-  assert.equal(host.assembleSystemPrompt(host.root).some(section => section.name === 'subagent-lite:managed-entry'), false)
+  assert.equal(host.ctx.systemPrompt.agentScopedSections(host.root).some(section => section.name === 'team:policy'), false, 'no Lite override is left behind')
+  assert.match(host.assembleSystemPrompt(host.root).find(section => section.name === 'team:policy').text, /Use the names returned by subagent, subagent_fork, or list_agents as owner/, 'the native policy text is back')
   assert.equal(host.visibleToolNames(host.root).includes('subagent'), true, 'the native entry came back')
 })
 

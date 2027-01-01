@@ -157,10 +157,16 @@ host: none was installed, so every behavioural item is unverified for formal
    constraints survive uninstall. See
    [COMPATIBILITY.md §4](../COMPATIBILITY.md#b1--cold-resume-after-unload-cannot-be-intercepted-release-blocking)
    and the pinned gap test in `tests/t09-lifecycle.test.js`.
-2. **B2 — native Teams guidance still names the hidden tools** (`subagent` /
-   `subagent_fork`). Lite adds a corrective section (`subagent-lite:managed-entry`)
-   that retires on unload; the native section is not rewritten (out of bounds).
-   Informational: verify in the formal-0.4.x run that the Lead actually uses
+2. **B2 — native Teams guidance naming the hidden tools: fixed in the plugin.**
+   Managed mode used to add an *additive* corrective section
+   (`subagent-lite:managed-entry`) beside the native one. It now registers a
+   same-name `team:policy` override on each managed Agent's own scope, so the
+   stale sentence is replaced (the Lead and every descendant read
+   `member_name`/`list_agents`/existing owner) and the rest of the native text is
+   preserved verbatim; unloading restores the native section. Pinned by
+   `tests/b2-team-policy.test.js`, including a drift guard against the installed
+   `TEAM_POLICY` source. The native *source text* still hardcodes the hidden
+   names, so the formal-0.4.x run must still verify the Lead actually uses
    `Agent`. Not release-blocking.
 3. **Formal 0.4.x behaviour is unverified.** No formal 0.4.0/0.4.x host was
    installed. Manifest, range, evaluator matrix and all fake-host behaviour are
@@ -168,7 +174,8 @@ host: none was installed, so every behavioural item is unverified for formal
    [COMPATIBILITY.md §3](../COMPATIBILITY.md) is **unverified** in a real host:
    hot disable, restart-required, upgrade failure, uninstall, reopening native
    history with a role, client slots/accessibility, capability-missing boot,
-   Teams guidance consistency, no-unconstrained-rerun, repeated enable/disable.
+   no-unconstrained-rerun, repeated enable/disable. Teams guidance consistency
+   is now verified on the fake host (B2) but still needs the real-host run.
 4. **Live client is unverified.** No browser run and no bundle installation:
    sidebar icon/More/pinning, slot mount/unmount, settings navigation, theme
    tokens, narrow/200% zoom, focus order/return, Esc/focus trap, 44px touch

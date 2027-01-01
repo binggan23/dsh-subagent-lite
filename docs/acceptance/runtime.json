@@ -18,8 +18,10 @@
       "routes": 2,
       "prompt_sections": 1,
       "prompt_section_names": [
-        "subagent-lite:managed-entry"
+        "team:policy"
       ],
+      "prompt_sections_global": 0,
+      "prompt_sections_agent_scoped": 1,
       "timers": 0
     },
     "two_hours_after_load": {
@@ -78,8 +80,10 @@
         "routes": 2,
         "prompt_sections": 1,
         "prompt_section_names": [
-          "subagent-lite:managed-entry"
+          "team:policy"
         ],
+        "prompt_sections_global": 0,
+        "prompt_sections_agent_scoped": 1,
         "timers": 0
       },
       {
@@ -94,8 +98,10 @@
         "routes": 2,
         "prompt_sections": 1,
         "prompt_section_names": [
-          "subagent-lite:managed-entry"
+          "team:policy"
         ],
+        "prompt_sections_global": 0,
+        "prompt_sections_agent_scoped": 1,
         "timers": 0
       },
       {
@@ -110,8 +116,10 @@
         "routes": 2,
         "prompt_sections": 1,
         "prompt_section_names": [
-          "subagent-lite:managed-entry"
+          "team:policy"
         ],
+        "prompt_sections_global": 0,
+        "prompt_sections_agent_scoped": 1,
         "timers": 0
       },
       {
@@ -126,8 +134,10 @@
         "routes": 2,
         "prompt_sections": 1,
         "prompt_section_names": [
-          "subagent-lite:managed-entry"
+          "team:policy"
         ],
+        "prompt_sections_global": 0,
+        "prompt_sections_agent_scoped": 1,
         "timers": 0
       },
       {
@@ -142,8 +152,10 @@
         "routes": 2,
         "prompt_sections": 1,
         "prompt_section_names": [
-          "subagent-lite:managed-entry"
+          "team:policy"
         ],
+        "prompt_sections_global": 0,
+        "prompt_sections_agent_scoped": 1,
         "timers": 0
       },
       {
@@ -158,8 +170,10 @@
         "routes": 2,
         "prompt_sections": 1,
         "prompt_section_names": [
-          "subagent-lite:managed-entry"
+          "team:policy"
         ],
+        "prompt_sections_global": 0,
+        "prompt_sections_agent_scoped": 1,
         "timers": 0
       }
     ],
@@ -176,6 +190,8 @@
         "routes": 0,
         "prompt_sections": 0,
         "prompt_section_names": [],
+        "prompt_sections_global": 0,
+        "prompt_sections_agent_scoped": 0,
         "timers": 0
       },
       {
@@ -190,6 +206,8 @@
         "routes": 0,
         "prompt_sections": 0,
         "prompt_section_names": [],
+        "prompt_sections_global": 0,
+        "prompt_sections_agent_scoped": 0,
         "timers": 0
       },
       {
@@ -204,6 +222,8 @@
         "routes": 0,
         "prompt_sections": 0,
         "prompt_section_names": [],
+        "prompt_sections_global": 0,
+        "prompt_sections_agent_scoped": 0,
         "timers": 0
       },
       {
@@ -218,6 +238,8 @@
         "routes": 0,
         "prompt_sections": 0,
         "prompt_section_names": [],
+        "prompt_sections_global": 0,
+        "prompt_sections_agent_scoped": 0,
         "timers": 0
       },
       {
@@ -232,6 +254,8 @@
         "routes": 0,
         "prompt_sections": 0,
         "prompt_section_names": [],
+        "prompt_sections_global": 0,
+        "prompt_sections_agent_scoped": 0,
         "timers": 0
       }
     ],
@@ -244,8 +268,12 @@
       "guards": 0,
       "listeners": 0,
       "routes": 0,
-      "prompt_sections": 0,
-      "prompt_section_names": [],
+      "prompt_sections": 1,
+      "prompt_section_names": [
+        "team:policy"
+      ],
+      "prompt_sections_global": 0,
+      "prompt_sections_agent_scoped": 1,
       "timers": 0
     },
     "after_restart": {
@@ -259,8 +287,10 @@
       "routes": 2,
       "prompt_sections": 1,
       "prompt_section_names": [
-        "subagent-lite:managed-entry"
+        "team:policy"
       ],
+      "prompt_sections_global": 0,
+      "prompt_sections_agent_scoped": 1,
       "timers": 0
     },
     "checks": {
@@ -272,6 +302,8 @@
       "timers_stable": true,
       "unload_clears_plugin_registrations": true,
       "crash_clears_plugin_registrations": true,
+      "crash_retains_agent_scoped_policy": true,
+      "restart_adopts_instead_of_stacking": true,
       "restart_restores_same_counts": true
     }
   },

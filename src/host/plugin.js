@@ -14,6 +14,12 @@ import { createRoleEnforcement } from './enforcement.js'
 import { createRoleFileSystem } from './roles-fs.js'
 import { boundText } from '../shared/text.js'
 import { openLiteStorage } from './storage.js'
+import {
+  managedTeamPolicyText,
+  TEAM_POLICY_RETIREMENT,
+  TEAM_POLICY_SECTION,
+  teamPolicyOrder,
+} from './team-policy.js'
 import { createToolDefinitions } from './tools.js'
 import { createUiHostPorts, registerLiteUiRoutes } from './ui.js'
 
@@ -804,15 +810,94 @@ function managedGuard(execution) {
 }
 
 /**
+ * Team policy overrides currently registered per Agent, process-wide.
+ *
+ * A `team:policy` section registered on an Agent's own scope belongs to that
+ * Agent's fiber, so it can outlive a plugin instance that never got to run its
+ * teardown (a crash). The next instance adopts the existing registration from
+ * here instead of adding a second one, so enable/disable/adoption cycles leave
+ * exactly one override per Agent. A fresh process starts with an empty
+ * registry, so nothing stale can be adopted after a real restart.
+ */
+const POLICY_REGISTRY = Symbol.for('dsh-subagent-lite.team-policy.v1')
+function policyRegistry() {
+  let registry = globalThis[POLICY_REGISTRY]
+  if (registry === undefined) {
+    registry = new WeakMap()
+    Object.defineProperty(globalThis, POLICY_REGISTRY, { value: registry, configurable: true })
+  }
+  return registry
+}
+
+/**
  * Hide the native creation tools from every live and future agent by scoping a
  * deny restriction to each agent's tool layer and keeping the disposers so
  * plugin unload releases them (agent.ctx outlives this plugin).
+ *
+ * The same per-agent bookkeeping carries the B2 Teams policy override: managed
+ * mode registers a corrected `team:policy` section on each agent's OWN scope,
+ * which replaces the native global section of the same name for that agent
+ * (DSH resolves one effective section per name, nearest scope last). Registering
+ * on the plugin's global context would accumulate a duplicate instead.
  */
 function installManagedMode(ctx, logger) {
   const masks = new Map()
+  /** Per agent: its Teams policy section registration, owned by this plugin instance. */
+  const policies = new Map()
+  const systemPrompt = readService(ctx, 'systemPrompt')
+  const canRegisterPolicy = systemPrompt !== undefined && systemPrompt !== null
+    && typeof systemPrompt.section === 'function'
+
+  /**
+   * Register the corrected Teams policy on one agent's scope. Idempotent per
+   * agent: the map is the single source of truth, so adoption after a re-enable
+   * never stacks a second registration.
+   */
+  const attachPolicy = (agent) => {
+    if (!canRegisterPolicy || agent === undefined || agent === null || policies.has(agent)) return
+    // A registration left by an instance that never ran its teardown (crash) is
+    // adopted, never stacked: one override per Agent across every cycle.
+    const adopted = policyRegistry().get(agent)
+    if (adopted !== undefined) {
+      policies.set(agent, adopted)
+      return
+    }
+    const scopedPrompt = agent.ctx?.systemPrompt
+    if (scopedPrompt === undefined || scopedPrompt === null || typeof scopedPrompt.section !== 'function') return
+    try {
+      const dispose = scopedPrompt.section({
+        name: TEAM_POLICY_SECTION,
+        order: teamPolicyOrder(systemPrompt),
+        retirement: TEAM_POLICY_RETIREMENT,
+        // Mirrors the native predicate: no Teams for this agent renders nothing,
+        // and an agent whose live root is gone must not fail the assembly.
+        text: () => managedTeamPolicyText(ctx, agent),
+      })
+      policies.set(agent, dispose)
+      policyRegistry().set(agent, dispose)
+    } catch (error) {
+      warn(logger, 'subagent-lite: could not override the Teams policy for an agent', error)
+    }
+  }
+
+  const detachPolicy = (agent) => {
+    const dispose = policies.get(agent)
+    if (dispose === undefined) return
+    policies.delete(agent)
+    if (policyRegistry().get(agent) === dispose) policyRegistry().delete(agent)
+    try {
+      dispose()
+    } catch (error) {
+      warn(logger, 'subagent-lite: could not release an agent Teams policy override', error)
+    }
+  }
 
   const attach = (agent) => {
-    if (agent === undefined || agent === null || masks.has(agent)) return
+    if (agent === undefined || agent === null) return
+    // The policy follows the same agents the tool mask covers; both are
+    // idempotent, so a live agent adopted at apply time is registered once.
+    attachPolicy(agent)
+    if (masks.has(agent)) return
     const scopedTools = agent.ctx?.tools
     if (scopedTools === undefined || typeof scopedTools.restrict !== 'function') return
     try {
@@ -823,6 +908,7 @@ function installManagedMode(ctx, logger) {
   }
 
   const detach = (agent) => {
+    detachPolicy(agent)
     const dispose = masks.get(agent)
     if (dispose === undefined) return
     masks.delete(agent)
@@ -843,6 +929,9 @@ function installManagedMode(ctx, logger) {
     return () => {
       if (typeof offCreated === 'function') offCreated()
       if (typeof offDisposed === 'function') offDisposed()
+      // Release every per-agent registration this instance made (both maps):
+      // after unload no Lite override may remain on a still-live agent.
+      for (const agent of [...policies.keys()]) detachPolicy(agent)
       for (const dispose of [...masks.values()]) {
         try {
           dispose()
@@ -930,27 +1019,6 @@ function capabilityPublicView(snapshot) {
       message: typeof notice.message === 'string' ? notice.message : '',
     })),
   }
-}
-
-/**
- * Model-facing note for the Lead while managed mode replaces the native
- * creation entry. It also corrects the native Agent Teams guidance that tells
- * the Lead to use names returned by `subagent` / `subagent_fork` (hidden here).
- * Returns '' for non-root agents and when no live root can be identified.
- */
-function managedEntryGuidance(ctx, agent) {
-  if (agent === undefined || agent === null) return ''
-  const subagents = readService(ctx, 'subagents')
-  try {
-    if (typeof subagents?.rootOf !== 'function' || subagents.rootOf(agent) !== agent) return ''
-  } catch {
-    return ''
-  }
-  return [
-    'Subagent-lite manages delegation in this session: the native `subagent` and `subagent_fork` creation tools are disabled for every agent and are not available to you.',
-    'Create work with the `Agent` tool and manage it with `AgentControl` (status, stop, resume, accept, close, result). `Agent` returns the delegation id, the real member name and, once created, the child session id.',
-    'Where the Agent Teams guidance says to use names returned by `subagent` or `subagent_fork` as a task owner, use the `member_name` returned by `Agent` or a name from `list_agents` instead; `send_message`, `list_agents`, `wait_agent` and the `team_task_*` board tools keep working unchanged.',
-  ].join(' ')
 }
 
 /**
@@ -1220,27 +1288,12 @@ export async function apply(ctx, config = {}) {
       cleanupPlan: async ({ projectRoot } = {}) => service.cleanupPlan({ projectRoot }),
       runCleanup: async ({ kind, confirmed, projectRoot } = {}) => service.runCleanup({ kind, confirmed, projectRoot }),
     }
-    // T09: the native Teams model guidance still names `subagent` and
-    // `subagent_fork` as ways to obtain member names. Managed mode hides those
-    // tools, so a supported prompt section states the replacement entry and
-    // corrects the naming advice; it retires when the plugin is unloaded.
-    const systemPrompt = readService(ctx, 'systemPrompt')
-    if (systemPrompt !== undefined && systemPrompt !== null && typeof systemPrompt.section === 'function') {
-      registered.push(ctx.effect(() => {
-        let order = 601
-        try {
-          if (typeof systemPrompt.getSectionOrder === 'function') order = systemPrompt.getSectionOrder('TEAM_POLICY') + 1
-        } catch {
-          order = 601
-        }
-        return systemPrompt.section({
-          name: 'subagent-lite:managed-entry',
-          order,
-          text: (context) => managedEntryGuidance(ctx, context?.agent),
-          retirement: 'subagent-lite is no longer active: the native `subagent` and `subagent_fork` creation tools are available again, and the managed-entry note and native-name substitution above no longer apply.',
-        })
-      }, 'subagent-lite:prompt-guidance'))
-    }
+    // B2: the native Teams guidance still names `subagent` / `subagent_fork`
+    // for task owners, and managed mode hides both. `installManagedMode` above
+    // registers the corrected policy as a same-name `team:policy` section on
+    // each managed Agent's own scope, which replaces the native global section
+    // instead of adding a second statement beside it. No global prompt section
+    // is registered here.
     registered.push(ctx.effect(() => ctx.provide('subagentLite', userApi), 'subagent-lite:user-api'))
     registered.push(ctx.effect(() => ctx.provide('subagentLiteService', service), 'subagent-lite:service'))
     registered.push(ctx.effect(() => ctx.provide('subagentLiteEnforcement', enforcement), 'subagent-lite:enforcement'))

@@ -11,22 +11,27 @@ and fails when `docs/acceptance/cost.json` drifts from this document.
 ## Method
 
 - Tool definitions: the definitions actually visible to the Lead agent after registration, read via ctx.tools.getAll() and ctx.visibleToolNames(root); priced as the canonical request tool list {name, description, parameters}.
-- System prompt: the system-prompt sections actually registered by the plugin for the Lead (subagent-lite:managed-entry), read via host.assembleSystemPrompt(root).
+- System prompt: the system-prompt text actually attributable to the plugin for the Lead, read via host.assembleSystemPrompt(root): the corrected `team:policy` text this plugin registers on the managed Agent’s own scope (B2). It REPLACES the native Teams policy of the same name rather than adding a section beside it, so this number is not an addition to the native prompt..
 - Conditions: same fake host defaults (one root agent, native tool set, fake-provider/fake-model, fake workspace); only the role catalog differs.
 - Model calls: every method of the host LLM service is instrumented; the fake host has no completion API, so any model call would appear here.
 
 ## First-request input surface
 
 "Lite attributable" = the tool definitions the plugin registers (`Agent`,
-`AgentControl`) plus its own system-prompt section. "Total" = every tool
-definition visible to the Lead plus the Lite prompt section. The net delta also
-accounts for the two native creation tools that managed mode hides.
+`AgentControl`) plus the Teams policy text it makes the Lead read. That prompt
+text is a REPLACEMENT, not an addition: Lite registers `team:policy` on the
+managed Agent's own scope, so it supersedes the native section of the same name
+(B2). Both configurations run with Agent Teams enabled, so the native policy
+text exists at the same price either way and the delta below is exactly Lite's
+own tools. "Total" = every tool definition visible to the Lead plus the prompt
+text the Lead reads. The delta also accounts for the two native creation tools
+that managed mode hides.
 
 | configuration | visible tools | tool chars | tool tokens | Lite prompt sections | Lite prompt chars | Lite prompt tokens | Lite attributable tokens | total tokens | net delta vs disabled |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | disabled | 16 | 1764 | 445 | 0 | 0 | 0 | 0 | 445 | 0 |
-| builtin-role | 16 | 10423 | 2610 | 1 | 667 | 171 | 2384 | 2781 | 2336 |
-| 100-custom-roles | 16 | 10423 | 2610 | 1 | 667 | 171 | 2384 | 2781 | 2336 |
+| builtin-role | 16 | 10423 | 2610 | 1 | 970 | 247 | 2460 | 2857 | 2412 |
+| 100-custom-roles | 16 | 10423 | 2610 | 1 | 970 | 247 | 2460 | 2857 | 2412 |
 
 Hidden native creation tools in managed mode: `subagent`, `subagent_fork`.
 
@@ -47,8 +52,8 @@ Hidden native creation tools in managed mode: `subagent`, `subagent_fork`.
 
 | configuration | tool calls | receipt chars | receipt rendered chars | notification chars | child prompt chars | role body in Lead context | Lead context chars | model-service calls |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| built-in role | 1 | 467 | 382 | 434 | 14 | false | 1953 | {} |
-| 100 custom roles | 1 | 453 | 368 | 427 | 94 | false | 1918 | {} |
+| built-in role | 1 | 467 | 382 | 434 | 14 | false | 2256 | {} |
+| 100 custom roles | 1 | 453 | 368 | 427 | 94 | false | 2221 | {} |
 
 - The role instruction body appears only in the child's prompt
   (94 chars), never in the Lead's system

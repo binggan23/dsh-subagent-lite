@@ -88,7 +88,11 @@ async function installCustomRoles(host) {
 
 /** One measured configuration. */
 async function configuration(label, { enabled, customRoles }) {
-  const host = createFakeHost()
+  // Agent Teams is enabled in every configuration so the comparison is
+  // apples-to-apples: the native `team:policy` section exists either way, and a
+  // managed configuration REPLACES it with the corrected text (B2) instead of
+  // adding a second statement beside it.
+  const host = createFakeHost({ teams: true })
   if (customRoles) await installCustomRoles(host)
   if (enabled) await apply(host.ctx)
   const definitions = visibleDefinitions(host)
@@ -202,7 +206,7 @@ export async function measureCost() {
     method: {
       host: 'fake host (tests/fake-host.js) with the real plugin code (index.js -> src/host/plugin.js)',
       tool_definitions: 'the definitions actually visible to the Lead agent after registration, read via ctx.tools.getAll() and ctx.visibleToolNames(root); priced as the canonical request tool list {name, description, parameters}',
-      prompt_sections: 'the system-prompt sections actually registered by the plugin for the Lead (subagent-lite:managed-entry), read via host.assembleSystemPrompt(root)',
+      prompt_sections: 'the system-prompt text actually attributable to the plugin for the Lead, read via host.assembleSystemPrompt(root): the corrected `team:policy` text this plugin registers on the managed Agent\u2019s own scope (B2). It REPLACES the native Teams policy of the same name rather than adding a section beside it, so this number is not an addition to the native prompt.',
       estimator: source,
       estimator_constants: { chars_per_token: 4, block_overhead: 4, role_overhead: 4 },
       model_calls: 'every method of the host LLM service is instrumented; the fake host has no completion API, so any model call would appear here',
@@ -254,9 +258,14 @@ and fails when \`docs/acceptance/cost.json\` drifts from this document.
 ## First-request input surface
 
 "Lite attributable" = the tool definitions the plugin registers (\`Agent\`,
-\`AgentControl\`) plus its own system-prompt section. "Total" = every tool
-definition visible to the Lead plus the Lite prompt section. The net delta also
-accounts for the two native creation tools that managed mode hides.
+\`AgentControl\`) plus the Teams policy text it makes the Lead read. That prompt
+text is a REPLACEMENT, not an addition: Lite registers \`team:policy\` on the
+managed Agent's own scope, so it supersedes the native section of the same name
+(B2). Both configurations run with Agent Teams enabled, so the native policy
+text exists at the same price either way and the delta below is exactly Lite's
+own tools. "Total" = every tool definition visible to the Lead plus the prompt
+text the Lead reads. The delta also accounts for the two native creation tools
+that managed mode hides.
 
 | configuration | visible tools | tool chars | tool tokens | Lite prompt sections | Lite prompt chars | Lite prompt tokens | Lite attributable tokens | total tokens | net delta vs disabled |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |

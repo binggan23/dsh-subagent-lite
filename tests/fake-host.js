@@ -24,6 +24,21 @@ export const BUSINESS_TOOL_NAMES = ['read', 'write', 'grep', 'bash', 'web_search
 /** A native management tool that subagents must never reach. */
 export const MANAGEMENT_TOOL_NAMES = ['interrupt_agent']
 
+/**
+ * The installed `@deepseek-ai/dsh-tool-agent-team` `TEAM_POLICY` text, verbatim
+ * (lib/index.js, DSH 0.4.0-rc.2). The fake host registers it as the native
+ * global `team:policy` section so layering tests run against the real text;
+ * `tests/b2-team-policy.test.js` re-extracts it from the installed source and
+ * fails when upstream drifts.
+ */
+export const NATIVE_TEAM_POLICY = `Agent Teams is available in this session.
+
+The Team Lead and all teammates share the same working directory and filesystem. Edits are immediately visible to every member. Split write work into disjoint scopes, record expected write scopes on shared tasks, and use task dependencies when work must be ordered. Write-scope overlap is advisory, not a lock.
+
+Use the names returned by subagent, subagent_fork, or list_agents as owner when assigning or filtering shared tasks. The root can reassign tasks to itself or any continuable descendant; other agents claim ready tasks themselves. Shared-task workflow is list, get, claim with the current revision, perform the work, then complete. Task readiness never starts an owner. The root agent must wait for required teammates before giving the final answer.
+
+Task changes do not end wait_agent calls, add inbox messages, or start idle agents. Use send_message when another agent needs to act on a task.`
+
 const NAME_PATTERN = /^[a-z][a-z0-9-]{0,31}$/u
 
 function hostError(name, code, message, cause) {
@@ -358,6 +373,16 @@ export function createFakeHost(options = {}) {
   }
 
   // ---- agents ------------------------------------------------------------
+  /** The Agent's own prompt layer; created on demand, like a scope layer in the real registry. */
+  function agentPromptLayerOf(agent) {
+    let layer = agentPromptLayers.get(agent)
+    if (layer === undefined) {
+      layer = createPromptLayer()
+      agentPromptLayers.set(agent, layer)
+    }
+    return layer
+  }
+
   function agentCtx(agent) {
     const scoped = {
       restrict(filter) {
@@ -398,6 +423,9 @@ export function createFakeHost(options = {}) {
     }
     return {
       tools: scoped,
+      // `agent.ctx.systemPrompt.section(...)` registers in THIS Agent's scope, so
+      // a same-name section replaces the global one for this Agent only.
+      systemPrompt: promptApi(agentPromptLayerOf(agent), agent),
       effect(execute, _label) {
         const dispose = runEffect(execute)
         let owned = agentScopeDisposers.get(agent)
@@ -481,7 +509,12 @@ export function createFakeHost(options = {}) {
 
   function rootOfAgent(agent) {
     const root = agentRoots.get(agent)
-    if (root === undefined) throw hostError('SubagentError', 'UNAUTHORIZED', 'caller is not a live agent')
+    // A live agent whose root is gone has no tree authority: the native services
+    // throw UNAUTHORIZED, which is what makes an independently resumed or
+    // orphaned child render no Teams text instead of failing assembly.
+    if (root === undefined || !agentsById.has(root.id)) {
+      throw hostError('SubagentError', 'UNAUTHORIZED', 'caller is not a live agent')
+    }
     return root
   }
 
@@ -1693,52 +1726,145 @@ export function createFakeHost(options = {}) {
     },
   }
 
-  // ---- system prompt (T09: managed-entry guidance consistency) -----------
-  const promptSections = new Map()
-  const promptContexts = new Map()
+  // ---- system prompt ------------------------------------------------------
+  //
+  // Mirrors `@deepseek-ai/dsh-system-prompt` closely enough to test layered
+  // precedence: one global layer plus one layer per Agent scope
+  // (`agent.ctx.systemPrompt`, like the real `createScope(loopCtx, this)`), and
+  // assembly takes the global layer first, then the Agent's own layer, so a
+  // same-name registration in the Agent scope REPLACES the global one. Real
+  // Agent scopes are not parent-linked, so a child needs its own registration
+  // and does not inherit its parent's prompt layer.
+  //
+  // Host-native registrations (the native Agent Teams plugin) live in their own
+  // map: they belong to another plugin, so a Lite unload or crash never removes
+  // them — exactly what a separately loaded native bundle does.
+  /** Section registrations of one prompt layer: name -> registration[] (same-name entries accumulate). */
+  function createPromptLayer() {
+    return { sections: new Map(), contexts: new Map() }
+  }
+  const globalPromptLayer = createPromptLayer()
+  const agentPromptLayers = new WeakMap()
+  const nativePromptLayer = createPromptLayer()
   const sectionOrders = { HARNESS_IDENTITY: -1000, DEPLOYMENT_PERSONA_PREFIX: 0, BEHAVIOR_PROGRESS_UPDATES: 100, PLAN_POLICY: 500, TEAM_POLICY: 600, TOOL_SUBAGENT: 2800, DELIVERABLE_FILE_REFERENCES: 9000, HARNESS_SOURCE: 10000, DEPLOYMENT_PERSONA_SUFFIX: 10200 }
   const contextOrders = { WORKING_DIRECTORY: 100, SANDBOX_POLICY: 110, APPROVAL_POLICY: 115, SUBAGENT_DELEGATION: 120, HARNESS_SOURCE: 200 }
+
+  /** Register one section in a layer; the returned disposer removes exactly that registration. */
+  function addPromptSection(layer, section, { agent } = {}) {
+    if (section === null || typeof section !== 'object' || typeof section.name !== 'string') {
+      throw new TypeError('fake-host: systemPrompt.section requires a named section')
+    }
+    let registrations = layer.sections.get(section.name)
+    if (registrations === undefined) {
+      registrations = []
+      layer.sections.set(section.name, registrations)
+    }
+    // Same-name sections accumulate without throwing, like the real registry:
+    // assembly resolves one effective definition per layer.
+    registrations.push(section)
+    const dispose = () => {
+      const index = registrations.indexOf(section)
+      if (index >= 0) registrations.splice(index, 1)
+      if (registrations.length === 0) layer.sections.delete(section.name)
+    }
+    // An Agent-scoped registration is owned by that Agent's fiber.
+    if (agent !== undefined) {
+      let owned = agentScopeDisposers.get(agent)
+      if (owned === undefined) {
+        owned = new Set()
+        agentScopeDisposers.set(agent, owned)
+      }
+      owned.add(dispose)
+    }
+    return dispose
+  }
+
+  /** One prompt API surface bound to a layer (the plugin's own, or one Agent's). */
+  function promptApi(layer, agent) {
+    return {
+      section(section) {
+        return addPromptSection(layer, section, { agent })
+      },
+      context(context) {
+        if (context === null || typeof context !== 'object' || typeof context.name !== 'string') {
+          throw new TypeError('fake-host: systemPrompt.context requires a named context')
+        }
+        if (layer.contexts.has(context.name)) throw new Error(`fake-host: duplicate prompt context ${context.name}`)
+        layer.contexts.set(context.name, context)
+        return () => {
+          if (layer.contexts.get(context.name) === context) layer.contexts.delete(context.name)
+        }
+      },
+      getSectionOrder(name) {
+        if (sectionOrders[name] === undefined) throw new Error(`fake-host: unknown prompt section order ${name}`)
+        return sectionOrders[name]
+      },
+      getContextOrder(name) {
+        if (contextOrders[name] === undefined) throw new Error(`fake-host: unknown prompt context order ${name}`)
+        return contextOrders[name]
+      },
+    }
+  }
+
   const systemPrompt = {
-    section(section) {
-      if (section === null || typeof section !== 'object' || typeof section.name !== 'string') {
-        throw new TypeError('fake-host: systemPrompt.section requires a named section')
-      }
-      if (promptSections.has(section.name)) throw new Error(`fake-host: duplicate prompt section ${section.name}`)
-      promptSections.set(section.name, section)
-      return () => {
-        if (promptSections.get(section.name) === section) promptSections.delete(section.name)
-      }
-    },
-    context(context) {
-      if (context === null || typeof context !== 'object' || typeof context.name !== 'string') {
-        throw new TypeError('fake-host: systemPrompt.context requires a named context')
-      }
-      if (promptContexts.has(context.name)) throw new Error(`fake-host: duplicate prompt context ${context.name}`)
-      promptContexts.set(context.name, context)
-      return () => {
-        if (promptContexts.get(context.name) === context) promptContexts.delete(context.name)
-      }
-    },
-    getSectionOrder(name) {
-      if (sectionOrders[name] === undefined) throw new Error(`fake-host: unknown prompt section order ${name}`)
-      return sectionOrders[name]
-    },
-    getContextOrder(name) {
-      if (contextOrders[name] === undefined) throw new Error(`fake-host: unknown prompt context order ${name}`)
-      return contextOrders[name]
-    },
+    ...promptApi(globalPromptLayer),
     sections() {
-      return [...promptSections.values()]
+      // Section registrations the plugin holds in its OWN (global) layer. Agent
+      // scope layers belong to the Agent's fiber — like agent-scoped tool
+      // restrictions and guards, they outlive a plugin unload or crash — so they
+      // are read through `agentScopedSections()` instead.
+      return [...globalPromptLayer.sections].flatMap(([name, registrations]) => registrations.map(section => ({ ...section, name })))
+    },
+    /** Same-name registrations this Agent's own scope layer holds (duplicates accumulate). */
+    agentScopedSections(agent) {
+      const layer = agent === undefined || agent === null ? undefined : agentPromptLayers.get(agent)
+      if (layer === undefined) return []
+      return [...layer.sections].flatMap(([name, registrations]) => registrations.map(section => ({ ...section, name })))
     },
     contexts() {
-      return [...promptContexts.values()]
+      return [...globalPromptLayer.contexts.values()]
     },
+  }
+
+  /** The next native plugins this fake stands in for: the Agent Teams policy section. */
+  function registerNativePromptSections() {
+    if (!hasTeams) return
+    addPromptSection(nativePromptLayer, {
+      name: 'team:policy',
+      retirement: 'The shared task board is no longer available. Its instructions no longer apply.',
+      order: sectionOrders.TEAM_POLICY,
+      // The native plugin reads the mode through the root of each Agent; an
+      // Agent whose root is gone throws UNAUTHORIZED and renders nothing.
+      text: ({ agent }) => {
+        if (agent === undefined) return ''
+        try {
+          return agentTeams.isEnabled(agent) === true ? NATIVE_TEAM_POLICY : ''
+        } catch {
+          return ''
+        }
+      },
+    })
+  }
+
+  /** Effective definition per name for one Agent: global layer, then the Agent's own layer. */
+  function effectivePromptSections(agent) {
+    const effective = new Map()
+    const layers = [nativePromptLayer, globalPromptLayer]
+    const agentLayer = agent === undefined ? undefined : agentPromptLayers.get(agent)
+    if (agentLayer !== undefined) layers.push(agentLayer)
+    for (const layer of layers) {
+      for (const [name, registrations] of layer.sections) {
+        if (registrations.length > 0) effective.set(name, registrations[registrations.length - 1])
+      }
+    }
+    return effective
   }
 
   /** Assemble the section texts visible to one agent, in order (blank texts dropped). */
   function assembleSystemPrompt(agent) {
     const rendered = []
-    for (const section of [...promptSections.values()].sort((a, b) => (a.order ?? 0) - (b.order ?? 0))) {
+    const sections = [...effectivePromptSections(agent).values()].sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+    for (const section of sections) {
       let text
       try {
         text = typeof section.text === 'function' ? section.text({ agent }) : section.text
@@ -2278,8 +2404,11 @@ export function createFakeHost(options = {}) {
       toolGuards.clear()
       for (const name of [...listeners.keys()]) listeners.delete(name)
       fetchRoutes.clear()
-      promptSections.clear()
-      promptContexts.clear()
+      // The plugin's prompt registrations die with the process. Host-native ones
+      // (another plugin's `team:policy`) and still-live Agents' own scopes stay,
+      // just like the real host.
+      globalPromptLayer.sections.clear()
+      globalPromptLayer.contexts.clear()
       for (const name of Object.keys(services)) {
         if (baseServiceNames.has(name)) continue
         delete services[name]
@@ -2304,6 +2433,9 @@ export function createFakeHost(options = {}) {
     },
   }
 
+  // The native Agent Teams plugin loads before the Lite plugin, so its global
+  // `team:policy` section exists first and Lite has something to override.
+  registerNativePromptSections()
   const initialRoots = options.roots ?? 1
   for (let index = 0; index < initialRoots; index++) addRoot()
   return host

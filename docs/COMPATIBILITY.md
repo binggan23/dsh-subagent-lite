@@ -82,12 +82,12 @@ contract is named where it exists.
 | 1 | **Hot disable** while an execution runs | Start a delegation, disable the bundle without restarting the process | New delegations refused (`PLUGIN_STOPPING`); running execution gets a durable `stopping` record (`stop.requestedBy: "shutdown"`); capacity and task ownership retained; native `subagent`/`subagent_fork` visible again; UI routes gone; no Lite tool/guard left | **unverified** (fake host: `tests/t09-lifecycle.test.js`, `t02-enforcement.test.js`) |
 | 2 | **Restart required** (host asks to restart to finish disabling) | Disable, accept the host's restart prompt, restart | Pre-restart waiting/queued work is `frozen` with reason `plugin-stopped`, gated behind Lead confirmation; running work is `stopping`; nothing auto-dispatches; after re-enable the Lead must confirm | **unverified** (fake host: `t09-lifecycle`, `t06-recovery`) |
 | 3 | **Upgrade failure** (validation rejects the new version) | Corrupt or bump the stored domain version so the open fails, then enable | Open rejected; nothing overwritten/auto-started; native entry untouched; failure surfaced with its real code through `capabilities()` and the state route `failure` block | **unverified** (fake host: `t09-lifecycle` storage-open and malformed-record cases) |
-| 4 | **Uninstall** | Remove the bundle and restart the host | Lite data kept (disable/uninstall never deletes user data); no Lite tool/guard/route/prompt section/timer left; native entry and native collaboration intact | **unverified** (fake host: `t09-lifecycle` repeated-cycle and guidance-retirement cases) |
+| 4 | **Uninstall** | Remove the bundle and restart the host | Lite data kept (disable/uninstall never deletes user data); no Lite tool/guard/route/prompt section/timer left (including the per-Agent `team:policy` override); native entry, native Teams policy and native collaboration intact | **unverified** (fake host: `t09-lifecycle` repeated-cycle and policy-override release cases, `b2-team-policy`) |
 | 5 | **Reopen native history with a role** | After unload, open an old child session from native history and continue it | A live managed child keeps its captured grant (mask + agent-scoped guard) for the rest of that execution; a **cold** resume cannot be intercepted (see blocker B1) | **unverified**; live case partially covered by fake host (`t09-lifecycle` "cannot exceed its grant after unload") |
 | 6 | **Cold resume after unload** | With Lite unloaded, resume a *disposed* managed child through native history or a native message | No wider tool/skill grant than the recorded role | **unverified and release-blocking** (B1) |
 | 7 | **Client slots / accessibility** | Load the panel and settings page in the real client, switch theme, narrow the window, run with a keyboard and a screen reader | Panel and settings entry appear; no DOM/CSS leakage outside the Lite root; focus order and return; 44px touch targets; contrast; zh/en switching | **unverified** (T08 covered the contract and the pure view model only) |
 | 8 | **Capability missing** | Boot with `subagents`, `tools`, `storageDomain` or `connection` absent, or with a non-continuable spawn provider | Managed mode off, no tool/guard registered, native entry untouched, a notice naming the missing capability | **unverified** (fake host: `t01-agent`, `t06-capability`) |
-| 9 | **Teams guidance consistency** | Ask the Lead to delegate with Agent Teams enabled | The Lead's prompt does not tell it to use hidden `subagent`/`subagent_fork`; it names `Agent`/`AgentControl` and `member_name`/`list_agents` for owners; `team_task_*`, `send_message`, `list_agents`, `wait_agent` keep working | **partially verified**: Lite's own section is covered (`t09-lifecycle`), the **native** Teams section still names the hidden tools (B2) |
+| 9 | **Teams guidance consistency** | Ask the Lead to delegate with Agent Teams enabled | The Lead's prompt does not tell it to use hidden `subagent`/`subagent_fork`; it names `member_name` (from `Agent`), `list_agents` or an existing owner; `team_task_*`, `send_message`, `list_agents`, `wait_agent` keep working | **verified on the fake host** (`tests/b2-team-policy.test.js`): managed mode now overrides the `team:policy` section in each managed Agent's own scope, so the stale sentence is replaced rather than contradicted. The **native source text still hardcodes the hidden names**, so formal 0.4.x re-verification remains required (B2) |
 | 10 | **Managed mode does not rerun work unconstrained** | Interrupt the process during creation/send/claim/result write, then restart | Possibly-executed work is gated and item-verified; no re-dispatch, no resend, no reclaim; a real success after a stop still counts as success | **unverified** (fake host: `t06-faults`, `t06-recovery`) |
 | 12 | **Run-scoped stop** | Stop execution X after the same child session has started a newer native run (a native message waking it) | The stop is NOT sent; the record stays `running` with `stop-run-stale` evidence and the action returns `STALE_EXECUTION`; the newer run is untouched | **partially verified** (fake host: `t03-control` "stop is run-scoped"); the host `subagents.interrupt` API is session-scoped, so run identity can only come from the optional `liteSessionFacts` seam or the observed `subagent/start` stream — a host exposing neither can still only interrupt by session (the check runs synchronously immediately before `subagents.interrupt`, so no in-process run can start between the check and the call) |
 | 11 | **Repeated enable/disable** | Toggle the bundle 5+ times and restart between cycles | Exactly one tool registration, one managed guard, one role guard, two routes, at most one Lite timer; live children adopted, never double-restricted | **unverified** (fake host: `t09-lifecycle`) |
@@ -154,20 +154,45 @@ uninstall" without either (a) a supported host mechanism for post-restore
 restriction, or (b) a documented product statement that managed roles end at
 unload for cold sessions. Recorded as a blocker for T10.
 
-### B2 — Native Teams guidance still names the hidden creation tools (informational)
+### B2 — Native Teams guidance still names the hidden creation tools (resolved in the plugin)
 
 The shipped Agent Teams prompt section tells the Lead to use names returned by
-`subagent` / `subagent_fork` as task owners. Managed mode hides both tools.
+`subagent` / `subagent_fork` as task owners. Managed mode hides both tools, so the
+sentence pointed at tools the model could not call.
 
-This build adds its own `systemPrompt.section` (`subagent-lite:managed-entry`) that
-states the replacement entry (`Agent` / `AgentControl`), tells the Lead to use
-`member_name` or `list_agents` for owners, confirms native collaboration keeps
-working, and **retires when the plugin is unloaded** (verified by test). The native
-section is not modified — rewriting another plugin's prompt text is out of bounds.
+**Fix (B2 follow-up).** DSH resolves prompt sections per scope: a section
+registered on an Agent's own scope layer replaces the global one of the same name
+for that Agent (and its assemblies). Managed mode now registers a same-name
+`team:policy` section on the scope of every Agent it manages — the Lead and every
+descendant — instead of adding a second, additive section beside the native one.
+The override mirrors the native registration exactly (same `order` from
+`systemPrompt.getSectionOrder('TEAM_POLICY')`, same retirement notice, empty text
+when Agent Teams is not enabled for that Agent, empty text when `agentTeams` is
+absent) and changes only the stale sentence:
 
-Residual risk: the Lead sees both statements and must reconcile them. Not
-release-blocking (the corrective text is adjacent and explicit), but verify in the
-formal-0.4.x acceptance run that the Lead actually uses `Agent`.
+> Use the `member_name` returned by `Agent`, a name from `list_agents`, or an
+> existing task's owner when assigning or filtering shared tasks.
+
+Every other line of the native text is preserved verbatim. The registration is
+owned by the Agent's own scope and released from this plugin's teardown, so an
+unload/disable restores the native section text, and repeated
+enable/disable/adoption cycles keep exactly one override per Agent (a registration
+left by a crashed instance is adopted, never stacked).
+
+**Evidence.** `tests/b2-team-policy.test.js` covers the corrected text reaching the
+Lead and every descendant, the Teams-disabled and no-`agentTeams` empty cases, the
+orphaned-root (`UNAUTHORIZED` → empty) case, unload restoring the native text,
+repeated cycles and crash/restart not duplicating the registration, and a drift
+guard that re-extracts the installed `TEAM_POLICY` template literal and asserts our
+text equals it with only that one sentence replaced. `t09-lifecycle` keeps covering
+the model-facing contract through the new mechanism.
+
+**Residual risk.** The native *source text* still hardcodes the hidden names; this
+build removes the stale sentence from what a managed Agent reads, not from the
+upstream package. Rewriting another plugin's source is out of bounds. Not
+release-blocking, but the formal-0.4.x acceptance run must still verify that the
+Lead actually uses `Agent`, and the drift guard fails on the next DSH upgrade if
+the surrounding native text changes.
 
 ## 4b. Cleanup scope (T09 review of T08)
 
