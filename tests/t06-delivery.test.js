@@ -178,3 +178,41 @@ test('a notification that fails explicitly is recorded as failed and never retri
   assert.equal(result.state, 'final')
   assert.equal(result.outcome, 'success', 'the Lead can still read the persisted result')
 })
+
+test('a known acceptance-commit write failure is reported as a failure and leaves no needs-verification record', async () => {
+  const host = await loadedHost()
+  // The first delegation write is the acceptance intent; the second is the
+  // commit. Fail the commit with a known outcome (the write did not happen).
+  host.storage.failNextWrite({ table: 'delegations', mode: 'known', skip: 1 })
+  const before = host.facts()
+  await assert.rejects(host.callTool('Agent', AGENT_ARGS, host.root), (error) => {
+    assert.equal(error.name, 'LiteError')
+    assert.equal(error.code, 'STORAGE_WRITE_FAILED')
+    return true
+  })
+  assert.equal(host.facts().startCalls, before.startCalls, 'nothing was started')
+  assert.equal(host.activations.length, 0)
+  assert.equal(host.notifications.length, 0)
+  const records = host.storage.records('delegations')
+  assert.equal(records.some(record => record.status === 'needs-verification'), false, 'a known failure is never left as an unknown outcome')
+  assert.equal(records.length, 0, 'the interim acceptance-intent record is withdrawn; nothing was accepted')
+})
+
+test('a known start-intent write failure rejects with nothing started and no needs-verification record', async () => {
+  const host = await loadedHost()
+  // Writes: acceptance intent, acceptance commit, then the dispatch intent.
+  host.storage.failNextWrite({ table: 'delegations', mode: 'known', skip: 2 })
+  const before = host.facts()
+  await assert.rejects(host.callTool('Agent', AGENT_ARGS, host.root), (error) => {
+    assert.equal(error.name, 'LiteError')
+    assert.equal(error.code, 'STORAGE_WRITE_FAILED')
+    return true
+  })
+  assert.equal(host.facts().startCalls, before.startCalls, 'the host was never asked to create a child')
+  assert.equal(host.activations.length, 0)
+  assert.equal(host.notifications.length, 0)
+  const record = recordOf(host, 'd-1')
+  assert.equal(record.status, 'accepted', 'the durable record keeps its accepted state, not an unknown outcome')
+  assert.equal(record.result.outcome, null, 'no result was invented')
+  assert.equal(record.childSessionId, null, 'no child was created')
+})

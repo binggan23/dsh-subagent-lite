@@ -2267,6 +2267,12 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     try {
       await persistRecord(key, starting)
     } catch (error) {
+      // A known write failure provably did not land: the dispatch intent is
+      // not durable, so nothing may start and the record must not be left
+      // saying "verify". Only an unknown outcome keeps the verification path.
+      if (!store.isUnknownOutcome(error)) {
+        throw new LiteError('STORAGE_WRITE_FAILED', `Could not record the start attempt for ${delegationId} (${describeError(error)}). Nothing was started; fix storage and retry, or cancel the delegation.`, { cause: error })
+      }
       if (direct) {
         return { kind: 'verification', receipt: verificationReceipt(record, `the start attempt could not be recorded: ${describeError(error)}`, foreground) }
       }
@@ -2993,30 +2999,40 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       // began meanwhile must still win over this dispatch.
       if (!accepting) break
       let result
-      if (isResume) {
-        const entry = record.resumeQueue[0]
-        result = await startResumeAttempt({
-          caller,
-          record,
-          key,
-          plan: verdict.plan,
-          message: entry.message,
-          requestId: entry.requestId,
-          queued: true,
-          direct: direct !== undefined,
-          notifyOnFailure: direct === undefined,
-        })
-      } else {
-        result = await startNewAttempt({
-          caller,
-          record,
-          key,
-          plan: verdict.plan,
-          direct: direct !== undefined,
-          foreground: direct?.foreground === true,
-          notifyOnFailure: direct === undefined,
-          queueEntryAdded: true,
-        })
+      try {
+        if (isResume) {
+          const entry = record.resumeQueue[0]
+          result = await startResumeAttempt({
+            caller,
+            record,
+            key,
+            plan: verdict.plan,
+            message: entry.message,
+            requestId: entry.requestId,
+            queued: true,
+            direct: direct !== undefined,
+            notifyOnFailure: direct === undefined,
+          })
+        } else {
+          result = await startNewAttempt({
+            caller,
+            record,
+            key,
+            plan: verdict.plan,
+            direct: direct !== undefined,
+            foreground: direct?.foreground === true,
+            notifyOnFailure: direct === undefined,
+            queueEntryAdded: true,
+          })
+        }
+      } catch (error) {
+        // A dropped dispatch intent is a known, provable non-delivery: report
+        // it to a direct caller, and keep the record out of this pass instead of
+        // letting the whole pump reject.
+        if (direct !== undefined) throw error
+        log('warn', `subagent-lite: could not record the dispatch intent for ${record.delegationId}; leaving it queued`, error)
+        replace((await store.read(TABLES.delegations, key)) ?? record)
+        break
       }
       if (result.kind === 'capacity') {
         if (direct !== undefined) context.directOutcome = { kind: 'queued', record: result.record }
@@ -3229,7 +3245,18 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       try {
         await store.write(TABLES.delegations, key, accepted)
       } catch (error) {
-        return { kind: 'receipt', receipt: verificationReceipt(record, `the acceptance commit was not confirmed: ${describeError(error)}`, foreground) }
+        if (store.isUnknownOutcome(error)) {
+          return { kind: 'receipt', receipt: verificationReceipt(record, `the acceptance commit was not confirmed: ${describeError(error)}`, foreground) }
+        }
+        // Known failure: the acceptance provably did not commit and nothing
+        // was dispatched. Withdraw the interim needs-verification record so a
+        // definite failure is never mistaken for an unknown outcome.
+        try {
+          await store.remove(TABLES.delegations, key)
+        } catch (removeError) {
+          log('warn', `subagent-lite: could not withdraw the unaccepted record for ${delegationId}`, removeError)
+        }
+        throw new LiteError('STORAGE_WRITE_FAILED', `Could not commit the acceptance of ${delegationId} to Lite storage (${describeError(error)}). Nothing was started; fix storage and try again.`, { cause: error })
       }
 
       // T09: an unload that began while this acceptance was in flight still
@@ -3316,7 +3343,15 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
           })
           return { kind: 'receipt', receipt }
         }
-        const result = await startNewAttempt({ caller, record: accepted, key, plan, direct: true, foreground })
+        let result
+        try {
+          result = await startNewAttempt({ caller, record: accepted, key, plan, direct: true, foreground })
+        } catch (error) {
+          // A known failure to record the dispatch intent: nothing started, so
+          // never leave a foreground waiter behind.
+          if (foreground) dropWaiter(waiterToken)
+          throw error
+        }
         if (result.kind === 'started') {
           if (foreground) return { kind: 'await', waiter, delegationId, treeId, executionId }
           return { kind: 'receipt', receipt: receiptFromRecord(result.record) }
