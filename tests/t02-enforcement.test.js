@@ -322,16 +322,38 @@ test('a provider named fork that does not inherit context is rejected as a fork'
   assert.equal(host.startCalls.length, 0)
 })
 
-test('unloading the plugin releases every agent-scoped role restriction and listener', async () => {
+// T09 contract update (was "unloading the plugin releases every agent-scoped
+// role restriction and listener"): the spec (§8–9 and §11) requires the role
+// hard constraint to outlive the plugin for still-live managed children. The
+// agent-scoped restrict/guard live on the Agent's own context, so unload
+// removes only plugin-owned (global) guards/listeners; the captured grant
+// stays in force until that Agent is disposed. Re-enabling adopts the same
+// session without duplicating its guard.
+test('unloading the plugin releases plugin-owned guards and listeners but keeps the role hard constraint on a live managed child', async () => {
+  const { apply } = await import('../index.js')
   const host = await loadedHost()
   await reviewedHost(host, { tools: ['read'] })
   await host.callTool('Agent', { ...AGENT_ARGS, role: 'reviewer', name: 'unload-worker' }, host.root)
   const child = host.activations[0].child
   assert.equal(host.visibleToolNames(child).includes('write'), false)
+  const agentGuards = host.agentGuardCount(child)
+  assert.equal(agentGuards >= 1, true, 'the role guard is installed on the Agent, not only globally')
+
   await host.dispose()
-  assert.equal(host.visibleToolNames(child).includes('write'), true, 'role restrictions are released with the plugin')
+  assert.equal(host.guardCount(), 0, 'plugin-owned global guards are released')
+  assert.equal(host.visibleToolNames(child).includes('write'), false, 'the live child keeps its role hard constraint after unload')
   assert.equal(host.visibleToolNames(child).includes('read'), true)
-  assert.equal(host.guardCount(), 0)
+  assert.equal(host.agentGuardCount(child), agentGuards, 'the agent-scoped guard is kept, neither leaked nor duplicated')
+  await assert.rejects(host.callToolBypassingMask('write', {}, child), error => error.code === 'ROLE_TOOL_DENIED')
+  // A new native agent never inherits a stale Lite restriction.
+  const fresh = host.addSubagent({ parent: host.root, name: 'fresh-native' })
+  assert.equal(host.visibleToolNames(fresh).includes('write'), true)
+  assert.equal(host.visibleToolNames(fresh).includes('read'), true)
+
+  await apply(host.ctx)
+  assert.equal(host.visibleToolNames(child).includes('write'), false, 're-enable reattaches the live child without widening it')
+  assert.equal(host.agentGuardCount(child), agentGuards, 're-enable adopts the agent-scoped guard instead of adding another')
+  await assert.rejects(host.callToolBypassingMask('write', {}, child), error => error.code === 'ROLE_TOOL_DENIED')
 })
 
 test('continuation rechecks the latest role and trust and refuses a deleted or untrusted role', async () => {

@@ -919,6 +919,27 @@ function capabilityPublicView(snapshot) {
 }
 
 /**
+ * Model-facing note for the Lead while managed mode replaces the native
+ * creation entry. It also corrects the native Agent Teams guidance that tells
+ * the Lead to use names returned by `subagent` / `subagent_fork` (hidden here).
+ * Returns '' for non-root agents and when no live root can be identified.
+ */
+function managedEntryGuidance(ctx, agent) {
+  if (agent === undefined || agent === null) return ''
+  const subagents = readService(ctx, 'subagents')
+  try {
+    if (typeof subagents?.rootOf !== 'function' || subagents.rootOf(agent) !== agent) return ''
+  } catch {
+    return ''
+  }
+  return [
+    'Subagent-lite manages delegation in this session: the native `subagent` and `subagent_fork` creation tools are disabled for every agent and are not available to you.',
+    'Create work with the `Agent` tool and manage it with `AgentControl` (status, stop, resume, accept, close, result). `Agent` returns the delegation id, the real member name and, once created, the child session id.',
+    'Where the Agent Teams guidance says to use names returned by `subagent` or `subagent_fork` as a task owner, use the `member_name` returned by `Agent` or a name from `list_agents` instead; `send_message`, `list_agents`, `wait_agent` and the `team_task_*` board tools keep working unchanged.',
+  ].join(' ')
+}
+
+/**
  * Apply the plugin: activate managed mode only when every critical capability
  * is present; otherwise register nothing so the native entry stays available.
  * @param {object} ctx - host plugin context.
@@ -946,11 +967,19 @@ export async function apply(ctx, config = {}) {
   if (storageDomain === undefined || typeof storageDomain.open !== 'function') {
     problems.push('host storageDomain service')
   }
-  const provideDegraded = (runtime = { storageOpened: false }) => {
+  const provideDegraded = (failure, runtime = { storageOpened: false }) => {
     const snapshot = buildCapabilitySnapshot(ctx, runtime)
     const view = capabilityPublicView(snapshot)
+    // T09: a failed storage open / validation is surfaced with its real code
+    // and detail through the user API, the UI payload and the host log. The
+    // old data is never opened, overwritten or auto-dispatched and the native
+    // entry stays untouched.
+    const reason = failure === undefined || failure === null
+      ? { code: 'CAPABILITY_UNAVAILABLE', detail: 'a critical host capability is missing' }
+      : { code: typeof failure.code === 'string' ? failure.code : 'CAPABILITY_UNAVAILABLE', detail: typeof failure.detail === 'string' ? failure.detail : '' }
     const degraded = {
       degraded: true,
+      failure: { ...reason },
       capabilities: async () => view,
       notices: async () => view.notices,
     }
@@ -964,7 +993,7 @@ export async function apply(ctx, config = {}) {
     if (typeof ctx.inject === 'function') {
       try {
         ctx.inject(['connection'], (scope) => {
-          registerLiteUiRoutes(scope, { degraded: view })
+          registerLiteUiRoutes(scope, { degraded: view, failure: reason })
         })
       } catch (error) {
         warn(logger, 'subagent-lite: could not register the degraded UI routes', error)
@@ -974,7 +1003,7 @@ export async function apply(ctx, config = {}) {
   }
   if (problems.length > 0) {
     warn(logger, `subagent-lite: managed mode is off because the host lacks critical capabilities: ${problems.join(', ')}. The native delegation entry is unchanged.`)
-    provideDegraded()
+    provideDegraded({ code: 'CAPABILITY_UNAVAILABLE', detail: `missing critical host capabilities: ${problems.join(', ')}` })
     return
   }
 
@@ -982,8 +1011,8 @@ export async function apply(ctx, config = {}) {
   try {
     storage = await openLiteStorage(storageDomain)
   } catch (error) {
-    warn(logger, `subagent-lite: managed mode is off because reliable storage could not be opened: ${describeError(error)}. The native delegation entry is unchanged.`)
-    provideDegraded()
+    warn(logger, `subagent-lite: managed mode is off because reliable storage could not be opened: ${describeError(error)}. The existing Lite data was not modified and the native delegation entry is unchanged.`)
+    provideDegraded({ code: errorCodeOf(error) ?? 'STORAGE_OPEN_FAILED', detail: describeError(error) })
     return
   }
   // The plugin may have been unloaded while storage was opening.
@@ -1042,6 +1071,17 @@ export async function apply(ctx, config = {}) {
     // Restart recovery: classify persisted work and gate it behind the Lead.
     // Nothing is auto-dispatched or auto-continued here.
     await service.reconcileOnStartup()
+    // T09: re-adopt/revalidate the role sessions of still-live managed children
+    // after a reload. Existing agent-scoped restrictions and guards are reused
+    // (never duplicated) and the effective grant can only narrow.
+    try {
+      await enforcement.reattach({
+        agents: readService(ctx, 'agents'),
+        records: await service.managedChildRecords(),
+      })
+    } catch (error) {
+      warn(logger, 'subagent-lite: could not reattach the role enforcement of live managed children', error)
+    }
     await service.setCapabilities(buildCapabilitySnapshot(ctx, runtime))
     runtime.onTaskAuthorizationLost = (info) => {
       Promise.resolve()
@@ -1062,7 +1102,11 @@ export async function apply(ctx, config = {}) {
       return () => {
         if (typeof offCreated === 'function') offCreated()
         if (typeof offDisposed === 'function') offDisposed()
-        enforcement.disposeAll()
+        // T09: role hard constraints stay installed on each managed Agent's
+        // own context until that Agent is disposed. Only this plugin instance
+        // detaches; the agent-scoped restrictions, synchronous guards and
+        // budget listeners are NOT released here.
+        enforcement.detachPlugin()
       }
     }, 'subagent-lite:role-sessions'))
     registered.push(ctx.effect(() => {
@@ -1142,9 +1186,35 @@ export async function apply(ctx, config = {}) {
       cleanupPlan: async ({ projectRoot } = {}) => service.cleanupPlan({ projectRoot }),
       runCleanup: async ({ kind, confirmed, projectRoot } = {}) => service.runCleanup({ kind, confirmed, projectRoot }),
     }
+    // T09: the native Teams model guidance still names `subagent` and
+    // `subagent_fork` as ways to obtain member names. Managed mode hides those
+    // tools, so a supported prompt section states the replacement entry and
+    // corrects the naming advice; it retires when the plugin is unloaded.
+    const systemPrompt = readService(ctx, 'systemPrompt')
+    if (systemPrompt !== undefined && systemPrompt !== null && typeof systemPrompt.section === 'function') {
+      registered.push(ctx.effect(() => {
+        let order = 601
+        try {
+          if (typeof systemPrompt.getSectionOrder === 'function') order = systemPrompt.getSectionOrder('TEAM_POLICY') + 1
+        } catch {
+          order = 601
+        }
+        return systemPrompt.section({
+          name: 'subagent-lite:managed-entry',
+          order,
+          text: (context) => managedEntryGuidance(ctx, context?.agent),
+          retirement: 'subagent-lite is no longer active: the native `subagent` and `subagent_fork` creation tools are available again, and the managed-entry note and native-name substitution above no longer apply.',
+        })
+      }, 'subagent-lite:prompt-guidance'))
+    }
     registered.push(ctx.effect(() => ctx.provide('subagentLite', userApi), 'subagent-lite:user-api'))
     registered.push(ctx.effect(() => ctx.provide('subagentLiteService', service), 'subagent-lite:service'))
     registered.push(ctx.effect(() => ctx.provide('subagentLiteEnforcement', enforcement), 'subagent-lite:enforcement'))
+    // T09 shutdown runs FIRST on unload (effects dispose in reverse order):
+    // stop accepting new work, freeze waiting/queued work durably, request safe
+    // stops and keep recovery evidence BEFORE any registration is removed and
+    // before the native creation entry is restored.
+    registered.push(ctx.effect(() => () => service.shutdown({ reason: 'disabled' }), 'subagent-lite:shutdown'))
     // T08: exact Fetch routes for the global panel and the settings page. The
     // connection service is optional: without it Lite tools still run and no
     // UI API is exposed.

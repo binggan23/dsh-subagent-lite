@@ -295,13 +295,19 @@ export function createUiHostPorts(ctx, { service, hostPort, catalog }) {
 }
 
 /** A degraded (no managed mode) state payload with capability notices only. */
-export function degradedStatePayload({ capabilities, generatedAt }) {
+export function degradedStatePayload({ capabilities, failure, generatedAt }) {
   const view = capabilities ?? {}
   return {
     version: 1,
     generated_at: generatedAt ?? Date.now(),
     degraded: true,
     read_only: true,
+    ...(failure === undefined || failure === null ? {} : {
+      failure: {
+        code: typeof failure.code === 'string' ? failure.code.slice(0, 120) : 'CAPABILITY_UNAVAILABLE',
+        detail: typeof failure.detail === 'string' ? failure.detail.slice(0, 400) : '',
+      },
+    }),
     capabilities: {
       mode: 'degraded',
       auto_stop_allowed: false,
@@ -335,7 +341,7 @@ function jsonResponse(payload, status) {
  * fence makes exact routes owner-only; every resource is re-checked here too.
  */
 export function registerLiteUiRoutes(scope, options) {
-  const { service, ports, degraded } = options
+  const { service, ports, degraded, failure } = options
   scope.effect(() => scope.connection.fetch.register({
     path: LITE_UI_API.statePath,
     methods: ['GET'],
@@ -346,7 +352,7 @@ export function registerLiteUiRoutes(scope, options) {
           return jsonResponse({ ok: false, error: { code: 'FORBIDDEN', message: 'Cross-site Lite state requests are refused.' } }, 403)
         }
         if (degraded !== undefined) {
-          return jsonResponse(degradedStatePayload({ capabilities: degraded, generatedAt: Date.now() }), 200)
+          return jsonResponse(degradedStatePayload({ capabilities: degraded, failure, generatedAt: Date.now() }), 200)
         }
         const url = new URL(request.url)
         const query = {

@@ -42,6 +42,177 @@ function warn(logger, message, error) {
   else write(message, error)
 }
 
+/**
+ * Live role sessions keyed by the Agent object. This registry is process-wide
+ * (not per plugin instance) on purpose: a role restriction and its synchronous
+ * guard are installed on the managed Agent's own context, outlive a plugin
+ * unload, and are adopted by the next enforcement instance so reloads never
+ * duplicate or weaken them. A fresh process has no live Agents, so nothing
+ * stale can be adopted after a real restart.
+ */
+const SESSION_REGISTRY = Symbol.for('dsh-subagent-lite.role-sessions.v1')
+function sessionRegistry() {
+  let registry = globalThis[SESSION_REGISTRY]
+  if (registry === undefined) {
+    registry = new WeakMap()
+    Object.defineProperty(globalThis, SESSION_REGISTRY, { value: registry, configurable: true })
+  }
+  return registry
+}
+
+function taskBindingOf(session) {
+  return session?.taskBinding ?? null
+}
+
+function taskStateDenial(binding, name) {
+  if (binding === null) return undefined
+  if (binding.state === 'claiming') {
+    return {
+      code: 'TASK_CLAIM_PENDING',
+      reason: `Team task ${binding.taskId} has not been claimed for this execution yet; tool "${name}" is unavailable until Lite confirms the member as its owner.`,
+    }
+  }
+  if (binding.state === 'failed') {
+    return {
+      code: 'TASK_CLAIM_FAILED',
+      reason: `Team task ${binding.taskId} could not be claimed for this execution (${binding.claimCode ?? 'claim failed'}); tool "${name}" is blocked and this execution is ending without business side effects.`,
+    }
+  }
+  if (binding.state === 'lost') {
+    return {
+      code: 'TASK_AUTHORIZATION_LOST',
+      reason: `Team task ${binding.taskId} no longer authorizes this member (${binding.lostReason ?? 'the task authorization ended'}); tool "${name}" is blocked. The task was not reclaimed and nothing was retried.`,
+    }
+  }
+  return undefined
+}
+
+/** Board actions a bound member may apply to its own authorized task. */
+function taskToolDenial(session, args) {
+  const binding = taskBindingOf(session)
+  if (binding === null) return undefined
+  const taskId = args?.task_id
+  if (typeof taskId !== 'string' || taskId !== binding.taskId) {
+    return {
+      code: 'TASK_TOOL_DENIED',
+      reason: `A bound member may only operate its authorized team task ${binding.taskId}; refusing ${JSON.stringify(taskId ?? null)}. Reassigning, deleting, editing dependencies or changing other tasks is never allowed.`,
+    }
+  }
+  const action = args?.action
+  if (!AUTHORIZED_TASK_ACTIONS.includes(action)) {
+    return {
+      code: 'TASK_TOOL_DENIED',
+      reason: `Board action ${JSON.stringify(action ?? null)} is not allowed for a bound member; only ${AUTHORIZED_TASK_ACTIONS.map(name => `"${name}"`).join(', ')} on the authorized task ${binding.taskId} is permitted.`,
+    }
+  }
+  return undefined
+}
+
+function denialForCall(session, name, args) {
+  if (session.invalid !== null) return { code: 'ROLE_TOOL_DENIED', reason: `Role "${session.roleName}" is no longer available: ${session.invalid}` }
+  if (name === SKILL_TOOL_NAME) {
+    const requested = args?.name
+    if (typeof requested !== 'string') return undefined
+    if (!session.effectiveSkills.has(requested)) {
+      return { code: 'ROLE_SKILL_DENIED', reason: `Skill "${requested}" is not allowed by role "${session.roleName}" for this execution.` }
+    }
+    if (session.catalogSkills !== null && !session.catalogSkills.has(requested)) {
+      return { code: 'ROLE_SKILL_DENIED', reason: `Skill "${requested}" is not available in the current host skill catalog.` }
+    }
+    return undefined
+  }
+  if (isCollaborationToolName(name)) return undefined
+  if (!isBusinessToolName(name)) return undefined
+  if (session.effectiveTools.has(name)) return undefined
+  return { code: 'ROLE_TOOL_DENIED', reason: `Tool "${name}" is not allowed by role "${session.roleName}" for this execution.` }
+}
+
+function deny(code, reason) {
+  return { reason, info: { name: 'LiteError', code } }
+}
+
+/**
+ * The synchronous, monotonic role guard. It reads only the captured session
+ * (never the plugin's routing tables or the latest definition), so it keeps
+ * enforcing the captured grant after the plugin is unloaded. Installed on each
+ * managed Agent's own context; the same function backs the plugin-global
+ * defence while the plugin is loaded.
+ */
+function roleGuard(session, exec) {
+  if (session === undefined || session === null) return undefined
+  const name = exec?.name
+  const binding = taskBindingOf(session)
+  if (name === TASK_TOOL_UPDATE_NAME) {
+    if (binding === null) {
+      return deny('ROLE_MANAGEMENT_DENIED', `Tool "${name}" is management or delegation authority and is never available to a subagent without an authorized task.`)
+    }
+    if (session.invalid !== null) {
+      return deny('ROLE_TOOL_DENIED', `Role "${session.roleName}" is no longer available: ${session.invalid}`)
+    }
+    const stateDenial = taskStateDenial(binding, name)
+    if (stateDenial !== undefined) return deny(stateDenial.code, stateDenial.reason)
+    const policyDenial = taskToolDenial(session, exec?.arguments)
+    if (policyDenial !== undefined) return deny(policyDenial.code, policyDenial.reason)
+    return undefined
+  }
+  if (SUBAGENT_DENIED_TOOL_NAMES.includes(name)) {
+    return deny('ROLE_MANAGEMENT_DENIED', `Tool "${name}" is management or delegation authority and is never available to a subagent.`)
+  }
+  if (isCollaborationToolName(name)) return undefined
+  const gated = name === SKILL_TOOL_NAME || isBusinessToolName(name)
+  if (gated && binding !== null && binding.state !== 'authorized') {
+    const stateDenial = taskStateDenial(binding, name)
+    if (stateDenial !== undefined) return deny(stateDenial.code, stateDenial.reason)
+  }
+  if (name === SKILL_TOOL_NAME) {
+    const requested = exec?.arguments?.name
+    if (typeof requested === 'string' && !session.effectiveSkills.has(requested)) {
+      return deny('ROLE_SKILL_DENIED', `Skill "${requested}" is not allowed by role "${session.roleName}" for this execution.`)
+    }
+    if (typeof requested === 'string' && session.catalogSkills !== null && !session.catalogSkills.has(requested)) {
+      return deny('ROLE_SKILL_DENIED', `Skill "${requested}" is not available in the current host skill catalog.`)
+    }
+    if (session.invalid !== null) return deny('ROLE_SKILL_DENIED', `Role "${session.roleName}" is no longer available: ${session.invalid}`)
+    return undefined
+  }
+  if (!isBusinessToolName(name)) return undefined
+  if (session.invalid !== null) return deny('ROLE_TOOL_DENIED', `Role "${session.roleName}" is no longer available: ${session.invalid}`)
+  if (session.effectiveTools.has(name)) return undefined
+  return deny('ROLE_TOOL_DENIED', `Tool "${name}" is not allowed by role "${session.roleName}" for this execution.`)
+}
+
+/** Narrow a captured grant from a durable record: never wider than the record. */
+function intentFromRecord(record) {
+  const scope = record?.role?.scope
+  const tools = scope?.tools
+  const skills = scope?.skills
+  const claimed = record?.taskClaim?.state === 'claimed'
+    && (record.taskClaim.ownerId === record.childSessionId || record.task?.ownerId === record.childSessionId)
+  return {
+    parentId: typeof record?.treeId === 'string' ? record.treeId : '',
+    role: { name: record?.role?.name ?? 'unknown', source: record?.role?.source ?? 'unknown' },
+    projectId: record?.role?.projectRoot ?? '',
+    grant: {
+      tools: tools === undefined ? [] : (tools.mode === 'inherit' ? null : [...(tools.names ?? [])]),
+      skills: skills === undefined ? [] : (skills.mode === 'inherit' ? null : [...(skills.names ?? [])]),
+      maxSteps: scope?.maxSteps ?? null,
+    },
+    liveInherit: true,
+    preload: [],
+    knownSkills: [],
+    task: record?.task?.teamTaskId === null || record?.task?.teamTaskId === undefined
+      ? null
+      : {
+          taskId: record.task.teamTaskId,
+          revision: record.task.revision ?? null,
+          mode: claimed ? 'resume' : 'claim',
+        },
+    delegationId: record?.delegationId ?? null,
+    treeId: record?.treeId ?? null,
+    nativeWake: true,
+  }
+}
+
 export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, taskFacts, onTaskAuthorizationLost, logger }) {
   /** @type {Map<string, object>} agent id -> role session */
   const sessions = new Map()
@@ -51,10 +222,10 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
   const pendingContinuations = new Map()
   /** @type {Map<string, object>} child session id -> task-bound member facts (for old wakes) */
   const knownTaskMembers = new Map()
-
-  function deny(code, reason) {
-    return { reason, info: { name: 'LiteError', code } }
-  }
+  /** @type {Map<string, object>} child session id -> managed child facts (for native wakes) */
+  const managedChildren = new Map()
+  /** The enforcement controller shared with agent-scoped listeners after reload. */
+  let controller = null
 
   function toolNamesNow() {
     const tools = readService(ctx, 'tools')
@@ -67,33 +238,6 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
 
   function businessNow(knownTools) {
     return (knownTools ?? toolNamesNow()).filter(isBusinessToolName)
-  }
-
-  function taskBindingOf(session) {
-    return session?.taskBinding ?? null
-  }
-
-  function taskStateDenial(binding, name) {
-    if (binding === null) return undefined
-    if (binding.state === 'claiming') {
-      return {
-        code: 'TASK_CLAIM_PENDING',
-        reason: `Team task ${binding.taskId} has not been claimed for this execution yet; tool "${name}" is unavailable until Lite confirms the member as its owner.`,
-      }
-    }
-    if (binding.state === 'failed') {
-      return {
-        code: 'TASK_CLAIM_FAILED',
-        reason: `Team task ${binding.taskId} could not be claimed for this execution (${binding.claimCode ?? 'claim failed'}); tool "${name}" is blocked and this execution is ending without business side effects.`,
-      }
-    }
-    if (binding.state === 'lost') {
-      return {
-        code: 'TASK_AUTHORIZATION_LOST',
-        reason: `Team task ${binding.taskId} no longer authorizes this member (${binding.lostReason ?? 'the task authorization ended'}); tool "${name}" is blocked. The task was not reclaimed and nothing was retried.`,
-      }
-    }
-    return undefined
   }
 
   function reportTaskLoss(session, { code, reason, source }) {
@@ -165,6 +309,14 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
       }
       session.restriction = null
     }
+    if (session.guardDispose !== undefined) {
+      try {
+        session.guardDispose()
+      } catch {
+        // The agent scope may already be gone.
+      }
+      session.guardDispose = undefined
+    }
     for (const dispose of session.disposers.splice(0).reverse()) {
       try {
         dispose()
@@ -172,6 +324,7 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
         // Releasing is best effort; the guard's session is removed below.
       }
     }
+    sessionRegistry().delete(session.agent)
     sessions.delete(session.agentId)
   }
 
@@ -211,46 +364,6 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
       }
     }
     refreshRestriction(session)
-  }
-
-  function denialForCall(session, name, args) {
-    if (session.invalid !== null) return { code: 'ROLE_TOOL_DENIED', reason: `Role "${session.roleName}" is no longer available: ${session.invalid}` }
-    if (name === SKILL_TOOL_NAME) {
-      const requested = args?.name
-      if (typeof requested !== 'string') return undefined
-      if (!session.effectiveSkills.has(requested)) {
-        return { code: 'ROLE_SKILL_DENIED', reason: `Skill "${requested}" is not allowed by role "${session.roleName}" for this execution.` }
-      }
-      if (session.catalogSkills !== null && !session.catalogSkills.has(requested)) {
-        return { code: 'ROLE_SKILL_DENIED', reason: `Skill "${requested}" is not available in the current host skill catalog.` }
-      }
-      return undefined
-    }
-    if (isCollaborationToolName(name)) return undefined
-    if (!isBusinessToolName(name)) return undefined
-    if (session.effectiveTools.has(name)) return undefined
-    return { code: 'ROLE_TOOL_DENIED', reason: `Tool "${name}" is not allowed by role "${session.roleName}" for this execution.` }
-  }
-
-  /** Board actions a bound member may apply to its own authorized task. */
-  function taskToolDenial(session, args) {
-    const binding = taskBindingOf(session)
-    if (binding === null) return undefined
-    const taskId = args?.task_id
-    if (typeof taskId !== 'string' || taskId !== binding.taskId) {
-      return {
-        code: 'TASK_TOOL_DENIED',
-        reason: `A bound member may only operate its authorized team task ${binding.taskId}; refusing ${JSON.stringify(taskId ?? null)}. Reassigning, deleting, editing dependencies or changing other tasks is never allowed.`,
-      }
-    }
-    const action = args?.action
-    if (!AUTHORIZED_TASK_ACTIONS.includes(action)) {
-      return {
-        code: 'TASK_TOOL_DENIED',
-        reason: `Board action ${JSON.stringify(action ?? null)} is not allowed for a bound member; only ${AUTHORIZED_TASK_ACTIONS.map(name => `"${name}"`).join(', ')} on the authorized task ${binding.taskId} is permitted.`,
-      }
-    }
-    return undefined
   }
 
   /**
@@ -390,16 +503,20 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
     const latestSkills = latest.role.scope.skills.mode === 'inherit'
       ? new Set(catalogSkillNames(facts.knownSkills))
       : new Set(latest.role.scope.skills.names)
-    session.effectiveTools = intersectSet(session.grantedTools, latestTools)
-    session.effectiveSkills = intersectSet(session.grantedSkills, latestSkills)
+    session.effectiveTools = session.grantedTools === null ? new Set(latestTools) : intersectSet(session.grantedTools, latestTools)
+    session.effectiveSkills = session.grantedSkills === null ? new Set(latestSkills) : intersectSet(session.grantedSkills, latestSkills)
     session.invalid = null
     refreshRestriction(session)
     return null
   }
 
+  function sessionOf(agent) {
+    return agent === undefined || agent === null ? undefined : sessionRegistry().get(agent)
+  }
+
   async function onPreExecute(exec, next) {
     const agent = exec?.agent
-    const session = agent === undefined || agent === null ? undefined : sessions.get(agent.id)
+    const session = sessionOf(agent)
     if (session === undefined) return next()
     const name = exec.name
     const taskBound = taskBindingOf(session) !== null
@@ -458,61 +575,92 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
     return next()
   }
 
-  /** Synchronous monotonic guard: never re-permits after a mask bypass. */
+  /** Synchronous monotonic guard (plugin-global defence for the loaded case). */
   function guard(exec) {
-    const agent = exec?.agent
-    if (agent === undefined || agent === null) return undefined
-    const session = sessions.get(agent.id)
-    if (session === undefined) return undefined
-    const name = exec.name
-    const binding = taskBindingOf(session)
-    if (name === TASK_TOOL_UPDATE_NAME) {
-      if (binding === null) {
-        return deny('ROLE_MANAGEMENT_DENIED', `Tool "${name}" is management or delegation authority and is never available to a subagent without an authorized task.`)
-      }
-      if (session.invalid !== null) {
-        return deny('ROLE_TOOL_DENIED', `Role "${session.roleName}" is no longer available: ${session.invalid}`)
-      }
-      const stateDenial = taskStateDenial(binding, name)
-      if (stateDenial !== undefined) return deny(stateDenial.code, stateDenial.reason)
-      const policyDenial = taskToolDenial(session, exec.arguments)
-      if (policyDenial !== undefined) return deny(policyDenial.code, policyDenial.reason)
-      return undefined
+    return roleGuard(sessionOf(exec?.agent), exec)
+  }
+
+  /** Install the decisive synchronous guard on the managed Agent's own ctx. */
+  function installGuard(session) {
+    if (session.guardDispose !== undefined) return
+    const scoped = session.agent.ctx?.tools
+    if (scoped === undefined || typeof scoped.guard !== 'function') return
+    try {
+      session.guardDispose = scoped.guard(exec => roleGuard(session, exec))
+    } catch (error) {
+      warn(logger, 'subagent-lite: could not install the agent-scoped role guard; the plugin-global guard still enforces it while loaded', error)
     }
-    if (SUBAGENT_DENIED_TOOL_NAMES.includes(name)) {
-      return deny('ROLE_MANAGEMENT_DENIED', `Tool "${name}" is management or delegation authority and is never available to a subagent.`)
+  }
+
+  /**
+   * Agent-scoped listeners for the step budget and per-step revalidation. They
+   * belong to the Agent's fiber, so they survive a plugin unload; after unload
+   * (`session.owner === null`) the pre-step only enforces the captured budget.
+   */
+  function installListeners(session) {
+    if (session.listenersInstalled === true) return
+    const agent = session.agent
+    if (typeof agent.ctx?.on !== 'function') return
+    session.listenersInstalled = true
+    try {
+      const disposeStepCount = agent.ctx.on('session/event', (childSession, event) => {
+        if (childSession !== agent.session) return
+        if (event?.type === 'step/start') session.steps += 1
+      })
+      session.disposers.push(disposeStepCount)
+      const disposePreStep = agent.ctx.on('agent/pre-step', async (payload, next) => {
+        const ownerNow = session.owner
+        if (ownerNow !== null && ownerNow !== undefined) {
+          // Refresh the latest role/authorization at the step boundary too, so
+          // the visible tool mask follows a narrowing or invalidation before
+          // the next model step (calls are still guarded individually).
+          try {
+            await ownerNow.revalidate(session, payload?.signal)
+          } catch (error) {
+            warn(logger, 'subagent-lite: could not revalidate the role before a model step', error)
+          }
+        }
+        if (session.budgetExhausted) return { kind: 'reject' }
+        if (session.maxSteps !== null && session.steps >= session.maxSteps) {
+          session.budgetExhausted = true
+          return { kind: 'reject' }
+        }
+        return next()
+      })
+      session.disposers.push(disposePreStep)
+    } catch (error) {
+      warn(logger, 'subagent-lite: could not attach the role pre-step enforcement', error)
     }
-    if (isCollaborationToolName(name)) return undefined
-    const gated = name === SKILL_TOOL_NAME || isBusinessToolName(name)
-    if (gated && binding !== null && binding.state !== 'authorized') {
-      const stateDenial = taskStateDenial(binding, name)
-      if (stateDenial !== undefined) return deny(stateDenial.code, stateDenial.reason)
-    }
-    if (name === SKILL_TOOL_NAME) {
-      const requested = exec.arguments?.name
-      if (typeof requested === 'string' && !session.effectiveSkills.has(requested)) {
-        return deny('ROLE_SKILL_DENIED', `Skill "${requested}" is not allowed by role "${session.roleName}" for this execution.`)
-      }
-      if (typeof requested === 'string' && session.catalogSkills !== null && !session.catalogSkills.has(requested)) {
-        return deny('ROLE_SKILL_DENIED', `Skill "${requested}" is not available in the current host skill catalog.`)
-      }
-      if (session.invalid !== null) return deny('ROLE_SKILL_DENIED', `Role "${session.roleName}" is no longer available: ${session.invalid}`)
-      return undefined
-    }
-    if (!isBusinessToolName(name)) return undefined
-    if (session.invalid !== null) return deny('ROLE_TOOL_DENIED', `Role "${session.roleName}" is no longer available: ${session.invalid}`)
-    if (session.effectiveTools.has(name)) return undefined
-    return deny('ROLE_TOOL_DENIED', `Tool "${name}" is not allowed by role "${session.roleName}" for this execution.`)
+  }
+
+  function ensureAgentScope(session) {
+    refreshRestriction(session)
+    installGuard(session)
+    installListeners(session)
   }
 
   function attach(agent, intent) {
-    if (sessions.has(agent.id)) return sessions.get(agent.id)
+    const existing = sessionOf(agent)
+    if (existing !== undefined) {
+      // Adopt the session that already guards this Agent (a reload, or a
+      // native wake of a live member): never widen its captured grant.
+      existing.owner = controller
+      sessions.set(agent.id, existing)
+      ensureAgentScope(existing)
+      return existing
+    }
     const { role, projectId, grant, preload } = intent
     const knownTools = toolNamesNow()
     const knownSkills = intent.knownSkills ?? []
     const business = businessNow(knownTools)
-    const grantedTools = grant.tools === null ? new Set(business) : new Set(grant.tools)
-    const grantedSkills = grant.skills === null ? new Set(catalogSkillNames(knownSkills)) : new Set(grant.skills)
+    const liveInherit = intent.liveInherit === true
+    const nativeWake = intent.nativeWake === true
+    // Normal starts snapshot an "inherit" grant into concrete sets so later
+    // catalog additions never widen a running execution. A session rebuilt from
+    // a durable record cannot know the start-time catalog; its inherit grant is
+    // resolved by the first revalidate (never wider than the role's scope).
+    const grantedTools = grant.tools === null ? (liveInherit ? null : new Set(business)) : new Set(grant.tools)
+    const grantedSkills = grant.skills === null ? (liveInherit ? null : new Set(catalogSkillNames(knownSkills))) : new Set(grant.skills)
     const taskIntent = intent.task !== undefined && intent.task !== null && typeof intent.task.taskId === 'string' && intent.task.taskId !== ''
       ? intent.task
       : null
@@ -557,23 +705,32 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
       projectRoot: projectId,
       grantedTools,
       grantedSkills,
-      effectiveTools: new Set(grantedTools),
-      effectiveSkills: new Set(grantedSkills),
+      effectiveTools: grantedTools === null ? new Set() : new Set(grantedTools),
+      effectiveSkills: grantedSkills === null ? new Set() : new Set(grantedSkills),
       knownTools,
       knownSkills,
       catalogSkills: new Set(catalogSkillNames(knownSkills)),
-      maxSteps: grant.maxSteps ?? null,
+      maxSteps: nativeWake ? null : (grant.maxSteps ?? null),
       steps: 0,
       budgetExhausted: false,
-      preload: preload ?? [],
-      preloadDelivered: (preload ?? []).length === 0,
+      preload: nativeWake ? [] : (preload ?? []),
+      preloadDelivered: nativeWake || (preload ?? []).length === 0,
       invalid: null,
       restriction: null,
+      guardDispose: undefined,
+      listenersInstalled: false,
+      owner: controller,
+      nativeWake,
       taskBinding,
       disposers: [],
     }
+    sessionRegistry().set(agent, session)
     sessions.set(agent.id, session)
+    if (intent.delegationId !== undefined && intent.delegationId !== null) {
+      managedChildren.set(agent.id, { intent: { ...intent, agentId: agent.id } })
+    }
     refreshRestriction(session)
+    installGuard(session)
     if (intent.blockedWake === true) {
       // Old work is blocked and reported; no role work, preload or pre-step is attached.
       if (taskBinding !== null) {
@@ -599,36 +756,7 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
         }
       }
     }
-    if (typeof agent.ctx?.on === 'function') {
-      try {
-        const disposeStepCount = agent.ctx.on('session/event', (childSession, event) => {
-          if (childSession !== agent.session) return
-          if (event?.type === 'step/start') session.steps += 1
-        })
-        session.disposers.push(disposeStepCount)
-        const disposePreStep = agent.ctx.on('agent/pre-step', async (payload, next) => {
-          // Refresh the latest role/authorization at the step boundary too, so
-          // the visible tool mask follows a narrowing or invalidation before
-          // the next model step (calls are still guarded individually).
-          try {
-            await revalidate(session, payload?.signal)
-          } catch (error) {
-            warn(logger, 'subagent-lite: could not revalidate the role before a model step', error)
-          }
-          if (session.budgetExhausted) return { kind: 'reject' }
-          if (session.maxSteps !== null && session.steps >= session.maxSteps) {
-            session.budgetExhausted = true
-            return { kind: 'reject' }
-          }
-          const decision = await next()
-          if (decision.kind === 'reject') return decision
-          return decision
-        })
-        session.disposers.push(disposePreStep)
-      } catch (error) {
-        warn(logger, 'subagent-lite: could not attach the role pre-step enforcement', error)
-      }
-    }
+    installListeners(session)
     return session
   }
 
@@ -661,8 +789,16 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
       attach(agent, intent)
       return
     }
+    const existing = sessionOf(agent)
+    if (existing !== undefined) {
+      // The live Agent already carries a role session across a plugin reload.
+      existing.owner = controller
+      sessions.set(agent.id, existing)
+      ensureAgentScope(existing)
+      return
+    }
     const known = knownTaskMembers.get(agent.id)
-    if (known !== undefined && !sessions.has(agent.id)) {
+    if (known !== undefined) {
       // A task-bound member was woken without a Lite continuation (for
       // example a late native message). Never let that grant old work:
       // attach a blocked session and report it to the Lead.
@@ -678,12 +814,32 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
         delegationId: known.delegationId,
         treeId: known.treeId,
       })
+      return
+    }
+    const managed = managedChildren.get(agent.id)
+    if (managed !== undefined) {
+      // A previously managed child resumed outside Lite (native message/UI)
+      // while this plugin is loaded: reattach its captured role bounds.
+      if (managed.intent !== undefined) {
+        attach(agent, { ...managed.intent, preload: [], nativeWake: true, agentId: agent.id })
+      } else {
+        const session = attach(agent, intentFromRecord(managed.record))
+        Promise.resolve()
+          .then(() => revalidate(session, undefined))
+          .catch(error => warn(logger, 'subagent-lite: could not revalidate a natively resumed managed child', error))
+      }
     }
   }
 
   function onDisposed(agent) {
-    const session = agent === undefined || agent === null ? undefined : sessions.get(agent.id)
+    const session = sessionOf(agent)
     if (session !== undefined) disposeAgentSession(session)
+    // `knownTaskMembers` is intentionally kept across agent disposal: a later
+    // native wake of the same session must still be blocked and reported
+    // (T05), never authorized. `managedChildren` likewise keeps the record so
+    // a native wake while this plugin is loaded can be re-bound (T09). Both
+    // maps are bounded/cleared on agent disposal only by the host's own
+    // retirement paths, never by unload (see detachPlugin).
   }
 
   /**
@@ -693,7 +849,7 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
    * listener) is released first.
    */
   function prepareContinuation(agent, intent) {
-    const existing = sessions.get(agent.id)
+    const existing = sessionOf(agent)
     if (existing !== undefined) disposeAgentSession(existing)
     intent.consumed = true
     intent.parentId = intent.parentId ?? agent.session?.header?.parentSession ?? ''
@@ -755,7 +911,7 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
   }
 
   function finalizeResult(childId, result) {
-    const session = sessions.get(childId)
+    const session = sessionOf(readService(ctx, 'agents')?.get?.(childId))
     if (session === undefined || session.budgetExhausted !== true) return result
     const base = result === null || typeof result !== 'object' ? {} : result
     return {
@@ -765,11 +921,84 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
     }
   }
 
+  /**
+   * Adopt the role sessions of still-live managed children after a plugin
+   * reload and revalidate them against the latest role/trust/model facts.
+   * Existing agent-scoped restrictions and guards are reused, never duplicated;
+   * a live child whose session was lost is rebuilt from its durable record and
+   * can only ever narrow.
+   */
+  async function reattach({ agents, records } = {}) {
+    const list = Array.isArray(records) ? records : []
+    for (const record of list) {
+      const childId = record?.childSessionId
+      if (typeof childId !== 'string' || childId === '') continue
+      managedChildren.set(childId, { record })
+      if (record.task?.teamTaskId !== null && record.task?.teamTaskId !== undefined) {
+        knownTaskMembers.set(childId, {
+          taskId: record.task.teamTaskId,
+          delegationId: record.delegationId ?? null,
+          treeId: record.treeId ?? null,
+          roleName: record.role?.name ?? 'unknown',
+          projectId: record.role?.projectRoot ?? '',
+        })
+      }
+    }
+    const live = []
+    for (const record of list) {
+      const childId = record?.childSessionId
+      if (typeof childId !== 'string' || childId === '') continue
+      const agent = agents?.get?.(childId)
+      if (agent === undefined || agent === null) continue
+      let session = sessionOf(agent)
+      if (session === undefined) {
+        session = attach(agent, intentFromRecord(record))
+      } else {
+        session.owner = controller
+        sessions.set(agent.id, session)
+        ensureAgentScope(session)
+      }
+      live.push(session)
+    }
+    for (const session of live) {
+      try {
+        await revalidate(session, undefined)
+      } catch (error) {
+        warn(logger, 'subagent-lite: could not revalidate an existing managed child after reload', error)
+      }
+    }
+    return live.length
+  }
+
+  /**
+   * Plugin unload: stop consulting live sessions, but keep the agent-scoped
+   * restrictions, guards and budget listeners installed. They belong to the
+   * Agent and remain in force until the Agent is disposed, which is what keeps
+   * the captured role grant a hard constraint while Lite is disabled.
+   */
+  function detachPlugin() {
+    for (const session of sessions.values()) session.owner = null
+    sessions.clear()
+    pending.clear()
+    pendingContinuations.clear()
+    knownTaskMembers.clear()
+    managedChildren.clear()
+  }
+
+  /** Release every agent-scoped role registration (agent disposal / teardown). */
   function disposeAll() {
     for (const session of [...sessions.values()]) disposeAgentSession(session)
     sessions.clear()
     pending.clear()
     pendingContinuations.clear()
+    knownTaskMembers.clear()
+    managedChildren.clear()
+  }
+
+  controller = {
+    revalidate,
+    guard,
+    sessions,
   }
 
   return {
@@ -787,6 +1016,8 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
     onPreExecute,
     guard,
     finalizeResult,
+    reattach,
+    detachPlugin,
     disposeAll,
     _sessions: sessions,
   }

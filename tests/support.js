@@ -58,12 +58,15 @@ export function notificationText(note) {
 }
 
 /**
- * Simulate a process restart: unload the plugin (listeners, timers, tools are
- * released) and apply it again over the same fake host, so the durable store
- * and the native host facts survive while all in-memory Lite state is lost.
+ * Simulate a process restart: the running process dies (no cleanup effect
+ * runs — `host.crash()`) and the plugin is applied again over the same fake
+ * host, so the durable store and the native host facts survive while all
+ * in-memory Lite state is lost. Use this for crash/restart semantics; use
+ * `host.dispose()` for a graceful plugin unload/disable, which does run the
+ * T09 shutdown pass.
  */
 export async function restart(host) {
-  await host.dispose()
+  await host.crash()
   const { apply } = await import('../index.js')
   await apply(host.ctx)
   return host
