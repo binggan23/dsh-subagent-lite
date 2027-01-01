@@ -61,10 +61,6 @@ export function isCollaborationToolName(name) {
   return COLLABORATION_TOOL_NAMES.includes(name)
 }
 
-export function isManagementToolName(name) {
-  return MANAGEMENT_TOOL_NAMES.includes(name)
-}
-
 function toSet(names) {
   return names === null || names === undefined ? null : new Set(names)
 }
@@ -83,16 +79,6 @@ export function intersectPermission(granted, latest) {
   if (a === null) return new Set(b)
   if (b === null) return new Set(a)
   return new Set([...a].filter(name => b.has(name)))
-}
-
-/** Whether a business tool name is within an effective permission set. */
-export function permissionAllows(effectiveSet, name) {
-  return effectiveSet === null || effectiveSet.has(name)
-}
-
-/** Whether a skill name is within an effective permission set. */
-export function skillAllows(effectiveSet, name) {
-  return effectiveSet === null || effectiveSet.has(name)
 }
 
 /** Intersection of two concrete name sets. */

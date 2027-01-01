@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { AGENT_ARGS, completed, expectLiteError, loadedHost, notificationText } from './support.js'
-import { applyTransition, createDelegationRecord, delegationKey } from '../src/core/model.js'
+import { applyTransition, createDelegationRecord } from '../src/core/model.js'
 
 test('a background delegation at full capacity waits in the tree ready queue and starts when a slot frees', async () => {
   const host = await loadedHost({ capacityLimit: 1 })
@@ -217,7 +217,7 @@ test('the default unstarted limit rejects the 101st request with no side effects
     record = applyTransition(record, { to: 'accepted', at: 1000, reason: 'acceptance-committed', callerScope: 'lead', evidence: { kind: 'acceptance-committed', ref: null } }).record
     record = applyTransition(record, { to: 'waiting-capacity', at: 1000, reason: 'ready-queued', callerScope: 'lite', evidence: { kind: 'ready-queued', ref: delegationId } }).record
     record.waitReason = { kind: 'capacity', since: 1000, readyAt: 1000, reminderSentAt: null, reminder: 'pending' }
-    host.storage.tableMap('delegations').set(delegationKey(treeId, delegationId), record)
+    host.seedDelegation(record)
   }
   const before = { delegations: host.storage.records('delegations').length, startCalls: host.startCalls.length, notifications: host.notifications.length, agents: host.facts().agentCount }
   await expectLiteError(
@@ -370,14 +370,15 @@ test('a drained queued resume that fails to start notifies the Lead once instead
   const queued = await host.callTool('AgentControl', { action: 'resume', delegation_id: first.delegation_id, message: 'go' }, root)
   assert.equal(queued.state, 'queued')
 
-  host.subagents.failNextSend(Object.assign(new Error('the target cannot be restored'), { name: 'SubagentError', code: 'NOT_RESUMABLE' }))
+  // A provably pre-dispatch send rejection (same-tree sender/target check).
+  host.subagents.failNextSend(Object.assign(new Error('the target is not a member of this tree'), { name: 'SubagentError', code: 'UNAUTHORIZED' }))
   host.settleActivation(1, completed('blocker done'))
   await host.waitFor(() => host.notifications.length === 3)
   const texts = host.notifications.map(notificationText)
   assert.match(texts[0], /handed control back/i)
   assert.match(texts[1], /blocker done/)
   assert.match(texts[2], /d-1/)
-  assert.match(texts[2], /fail|NOT_RESUMABLE/i)
+  assert.match(texts[2], /fail|UNAUTHORIZED/i)
   const record = host.storage.records('delegations').find(item => item.delegationId === first.delegation_id)
   assert.equal(record.status, 'failed')
   assert.equal(record.result.version, 1)
@@ -392,13 +393,13 @@ test('a queued new request whose start fails later notifies the Lead once', asyn
   await host.callTool('Agent', { ...AGENT_ARGS, name: 'holder' }, root)
   const queued = await host.callTool('Agent', { ...AGENT_ARGS, name: 'queued' }, root)
   assert.equal(queued.status, 'waiting-capacity')
-  host.failNextStart(Object.assign(new Error('host provider unavailable'), { name: 'SubagentError', code: 'HOST_UNAVAILABLE' }))
+  host.failNextStart(Object.assign(new Error('no subagent provider is registered'), { name: 'SubagentError', code: 'NO_PROVIDER' }))
   host.settleActivation(0, completed('holder done'))
   await host.waitFor(() => host.notifications.length === 2)
   const texts = host.notifications.map(notificationText)
   assert.match(texts[0], /holder done/)
   assert.match(texts[1], /d-2/)
-  assert.match(texts[1], /HOST_UNAVAILABLE|fail/i)
+  assert.match(texts[1], /NO_PROVIDER|fail/i)
   const record = host.storage.records('delegations').find(item => item.delegationId === 'd-2')
   assert.equal(record.status, 'failed')
   assert.equal(record.result.notification, 'received')

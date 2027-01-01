@@ -39,7 +39,7 @@
         "interrupts": 0,
         "activations": 1,
         "task_updates": [],
-        "notifications": 0,
+        "notifications": 3,
         "agents_created": 2,
         "storage_writes": 30,
         "business_side_effects": {

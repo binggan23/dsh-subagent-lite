@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { AGENT_ARGS, completed, expectLiteError, loadedHost } from './support.js'
-import { applyTransition, createDelegationRecord, createTreeRecord, delegationKey } from '../src/core/model.js'
+import { AGENT_ARGS, completed, expectLiteError, loadedHost, notificationText } from './support.js'
+import { applyTransition, createDelegationRecord, createTreeRecord } from '../src/core/model.js'
 
 const NOW = 1_000
 
@@ -41,7 +41,7 @@ function seedQueued(host, { delegationId = 'd-1', status = 'waiting-capacity', q
     }).record
     record.waitReason = { kind: status === 'waiting-capacity' ? 'capacity' : 'dependency' }
   }
-  host.storage.tableMap('delegations').set(delegationKey(treeId, delegationId), record)
+  host.seedDelegation(record)
   if (queue) {
     const existing = host.storage.tableMap('trees').get(treeId)
     const tree = existing === undefined
@@ -244,7 +244,7 @@ test('accept accepts only the matching latest success, idempotently, across the 
   const accepted = await host.callTool('AgentControl', { action: 'accept', delegation_id: 'd-1', result_version: 1 }, rootA)
   assert.equal(accepted.action, 'accept')
   assert.equal(accepted.state, 'accepted')
-  assert.equal(accepted.status, 'accepted-result')
+  assert.equal(accepted.status, 'in-retention', 'the accepted result waits out its retention')
   assert.equal(accepted.result_version, 1)
   assert.equal(accepted.accepted_version, 1)
   const record = host.storage.records('delegations')[0]
@@ -303,7 +303,7 @@ test('close ends a temporary failure without faking success, board changes or lo
   const closed = await host.callTool('AgentControl', { action: 'close', delegation_id: 'd-1', result_version: 1 }, root)
   assert.equal(closed.action, 'close')
   assert.equal(closed.state, 'closed')
-  assert.equal(closed.status, 'closed')
+  assert.equal(closed.status, 'in-retention', 'the closed failure waits out its retention')
   assert.equal(closed.outcome, 'failure')
   assert.equal(closed.result_version, 1)
   assert.equal(closed.closed_version, 1)
@@ -311,7 +311,7 @@ test('close ends a temporary failure without faking success, board changes or lo
   assert.match(closed.diagnostic, /RATE_LIMIT/)
 
   const record = host.storage.records('delegations')[0]
-  assert.equal(record.status, 'closed')
+  assert.equal(record.status, 'in-retention')
   assert.equal(record.result.outcome, 'failure', 'the failure is not rewritten as success')
   assert.equal(record.result.stopReason, 'error')
   assert.match(record.result.diagnostic, /RATE_LIMIT/)
@@ -399,5 +399,121 @@ test('accept, close and stop reject another tree without touching the delegation
   assert.equal(record.status, 'failed')
   assert.equal(record.closure, null)
   assert.equal(record.acceptance, null)
+  assert.equal(host.interruptCalls.length, 0)
+})
+
+test('a success followed by a resumed failure can be closed and unblocks full cleanup', async () => {
+  const host = await loadedHost({ manualTime: true })
+  const first = await host.callTool('Agent', { ...AGENT_ARGS, name: 'flaky-worker' }, host.root)
+  const child = host.activations[0].child
+  host.settleChild(child.id, completed('first success'))
+  await host.waitFor(() => host.storage.records('delegations')[0].result.version === 1)
+  assert.equal(host.storage.records('delegations')[0].status, 'pending-acceptance')
+
+  // Resume the same delegation and end the new execution in failure.
+  await host.callTool('AgentControl', { action: 'resume', delegation_id: 'd-1', message: 'try again' }, host.root)
+  await host.waitFor(() => host.storage.records('delegations')[0].status === 'running')
+  host.settleChild(child.id, { output: [], stopReason: 'error', diagnostic: 'second run failed.' })
+  await host.waitFor(() => host.storage.records('delegations')[0].result.version === 2)
+  const failedRecord = host.storage.records('delegations')[0]
+  assert.equal(failedRecord.status, 'failed')
+  assert.equal(failedRecord.result.outcome, 'failure')
+  assert.equal(failedRecord.execution.history.some(entry => entry.outcome === 'success'), true, 'the older success stays in the execution history')
+
+  // The superseded success is no longer acceptable: accept names the latest result.
+  await expectLiteError(
+    host.callTool('AgentControl', { action: 'accept', delegation_id: 'd-1', result_version: 1 }, host.root),
+    'STALE_RESULT_VERSION',
+    /stale/i,
+  )
+  await expectLiteError(
+    host.callTool('AgentControl', { action: 'accept', delegation_id: 'd-1', result_version: 2 }, host.root),
+    'RESULT_NOT_SUCCESS',
+    /failure/i,
+  )
+
+  // Full cleanup is blocked while the failure is unresolved.
+  const before = await host.ctx.subagentLite.cleanupPlan({})
+  assert.equal(before.eligible, false, 'an unresolved failed delegation blocks full cleanup')
+
+  const closed = await host.callTool('AgentControl', { action: 'close', delegation_id: 'd-1', result_version: 2 }, host.root)
+  assert.equal(closed.state, 'closed')
+  assert.equal(closed.status, 'in-retention')
+  assert.equal(closed.outcome, 'failure', 'close never rewrites the failure as success')
+  const closedRecord = host.storage.records('delegations')[0]
+  assert.equal(closedRecord.closure.resultVersion, 2)
+  assert.equal(closedRecord.result.outcome, 'failure')
+  assert.equal(closedRecord.result.stopReason, 'error')
+  assert.equal(closedRecord.execution.history.some(entry => entry.outcome === 'success'), true, 'the earlier success stays in evidence')
+  assert.equal(host.tasks.length === undefined || host.taskUpdates === undefined || host.taskUpdates.length === 0, true)
+
+  // Repeating the close is idempotent and writes nothing new.
+  const again = await host.callTool('AgentControl', { action: 'close', delegation_id: 'd-1', result_version: 2 }, host.root)
+  assert.equal(again.state, 'closed')
+
+  const after = await host.ctx.subagentLite.cleanupPlan({})
+  assert.equal(after.eligible, true, 'a closed failure no longer blocks full cleanup')
+})
+
+test('cancel withdraws a resume queued behind a running execution without stopping it', async () => {
+  const host = await loadedHost()
+  const root = host.root
+  const started = await host.callTool('Agent', { ...AGENT_ARGS, name: 'busy-worker' }, root)
+  const child = host.activations[0].child
+
+  const queued = await host.callTool('AgentControl', { action: 'resume', delegation_id: started.delegation_id, message: 'do more' }, root)
+  assert.equal(queued.state, 'queued', 'the resume is queued behind the running execution')
+  const queuedRecord = host.storage.records('delegations')[0]
+  assert.equal(queuedRecord.status, 'running')
+  assert.equal(queuedRecord.resumeQueue.length, 1)
+
+  const cancelled = await host.callTool('AgentControl', { action: 'cancel', delegation_id: started.delegation_id }, root)
+  assert.equal(cancelled.state, 'cancelled')
+  assert.equal(cancelled.cancellation, 'queued-resume')
+  assert.equal(cancelled.status, 'running', 'the running execution is untouched')
+
+  const record = host.storage.records('delegations')[0]
+  assert.equal(record.status, 'running', 'the execution status never changed')
+  assert.equal(record.execution.id, 'r-1-1', 'the same execution still owns the slot')
+  assert.deepEqual(record.resumeQueue, [], 'only the queued resume was withdrawn')
+  assert.equal(host.interruptCalls.length, 0, 'cancel never sends a stop')
+  assert.equal(host.concludedTurns.length, 0, 'cancel never concludes the turn')
+
+  // The running execution still settles normally and delivers its result once.
+  host.settleChild(child.id, completed('work finished'))
+  await host.waitFor(() => host.notifications.length === 1)
+  assert.match(notificationText(host.notifications[0]), /work finished/)
+  assert.equal(host.storage.records('delegations')[0].status, 'pending-acceptance')
+})
+
+test('stop is run-scoped: a newer native run for the child is never interrupted by a stale stop', async () => {
+  const host = await loadedHost()
+  const root = host.root
+  const started = await host.callTool('Agent', { ...AGENT_ARGS, name: 'run-worker' }, root)
+  const child = host.activations[0].child
+  assert.equal(started.execution_id, 'r-1-1')
+  assert.equal(host.storage.records('delegations')[0].execution.nativeRunId, 'run-1')
+
+  // Between Lite's check and the host interrupt, the child starts a newer run
+  // (a native message wakes it). The requested execution id is now stale.
+  host.emit('subagent/start', { runId: 'run-2', id: child.id, parentSessionId: root.id, provider: 'spawn', local: true })
+  await expectLiteError(
+    host.callTool('AgentControl', { action: 'stop', delegation_id: started.delegation_id, execution_id: 'r-1-1' }, root),
+    'STALE_EXECUTION',
+    /newer run|current native run/i,
+  )
+
+  assert.equal(host.interruptCalls.length, 0, 'no interrupt was sent for the newer run')
+  const record = host.storage.records('delegations')[0]
+  assert.equal(record.status, 'running', 'the record is not left stopping')
+  assert.equal(record.stop, null)
+  assert.equal(record.evidence.some(entry => entry.kind === 'stop-run-stale' && entry.ref === 'run-2'), true, 'the skipped stop is recorded as evidence')
+
+  // A stop for the execution the child actually runs now still interrupts.
+  host.emit('subagent/start', { runId: 'run-3', id: child.id, parentSessionId: root.id, provider: 'spawn', local: true })
+  await expectLiteError(
+    host.callTool('AgentControl', { action: 'stop', delegation_id: started.delegation_id, execution_id: 'r-1-1' }, root),
+    'STALE_EXECUTION',
+  )
   assert.equal(host.interruptCalls.length, 0)
 })

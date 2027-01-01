@@ -121,16 +121,51 @@ function isRecord(value) {
 }
 
 /**
+ * Host start/send error codes that prove the request was rejected before any
+ * child existed or any message was accepted. Only these become a definite
+ * `failed` delegation. Every other start/send error is ambiguous: the host may
+ * have created the child or accepted the message and then failed to report
+ * it, so the intent is preserved as needs-verification for the Lead to check.
+ */
+const PROVABLY_PRE_DISPATCH_CODES = Object.freeze([
+  'UNAUTHORIZED',
+  'UNSUPPORTED_CAPABILITY',
+  'NO_PROVIDER',
+  'INVALID_AGENT_NAME',
+  'DUPLICATE_AGENT_NAME',
+  'EXEC_HOST_CWD_UNSUPPORTED',
+  'INVALID_ARGUMENT',
+  'INVALID_REQUEST',
+])
+
+function isProvablyPreDispatch(error) {
+  const code = errorCodeOf(error)
+  if (typeof code !== 'string' || code === '') return false
+  if (PROVABLY_PRE_DISPATCH_CODES.includes(code)) return true
+  // Model resolution rejects before any host start.
+  return code.startsWith('MODEL_')
+}
+
+/**
  * Create the Lite service over injected ports.
- * @param {object} ports - `clock`, `store`, `host`, `roles`, `scheduler`, optional `log`.
+ * @param {object} ports - `clock`, `store`, `host`, `roles`, `scheduler`, `ids`,
+ *   optional `log`.
+ * @param {{ now: () => number }} ports.clock - all timestamps.
+ * @param {{ read: Function, list: Function, write: Function, remove: Function, isUnknownOutcome: Function }} ports.store - persistence; `isUnknownOutcome(error)` decides unknown vs known write failure.
+ * @param {object} ports.host - host adapter (subagents, tasks, notifications, native facts, ...).
+ * @param {object} ports.roles - role catalog and trust store.
+ * @param {{ setTimeout: (fn: Function, ms: number) => Function }} ports.scheduler - timers.
+ * @param {{ reserveChildId: () => string }} ports.ids - required child-session id port. The pure core has no clock or randomness of its own: the host adapter supplies `node:crypto.randomUUID()`, tests supply a deterministic counter. Missing or malformed ports fail fast at construction.
+ * @param {Function} [ports.log] - `(level, message, error)` logging sink.
  * @returns the managed delegation API.
  */
 export function createLiteService({ clock, store, host, roles, scheduler, log = () => {}, ids }) {
   const chains = new Map()
   /** Reserved child session ids for creations (internal until the host confirms). */
-  const idPort = ids ?? {
-    reserveChildId: () => `lite-child-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+  if (ids === undefined || ids === null || typeof ids.reserveChildId !== 'function') {
+    throw new LiteError('INVALID_PORT', 'subagent-lite: createLiteService requires an `ids` port with reserveChildId(). The pure core has no clock or randomness of its own; the host adapter supplies node:crypto randomUUID and tests supply a deterministic counter.')
   }
+  const idPort = ids
   /** Set once the startup recovery classification over persisted work has run. */
   let startupReconciled = false
   /** Latest bounded host capability/notice snapshot (set by the host adapter). */
@@ -140,6 +175,8 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
   const notified = new Set()
   /** Foreground waiters keyed by tree/delegation/execution. */
   const waiters = new Map()
+  /** Frozen-request notices already sent, keyed by tree/delegation/since (bounded). */
+  const freezeNotified = new Set()
   /** Native `subagent/start` facts keyed by child session id, consumed at start. */
   const nativeStarts = new Map()
   /** Executions with a live activation watcher (their result is the end evidence). */
@@ -604,7 +641,12 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     const base = structuredClone(record)
     base.recovery = recoveryConfirmed(record, at, 'requeued')
     base.frozen = null
-    base.role = roleSnapshot(verdict.plan.role, verdict.plan.projectRoot)
+    // Re-adoption must keep the start-time captured grant: a plain snapshot
+    // would drop `role.captured` and let a rebuilt session resolve `inherit`
+    // against the current catalog (picking up tools/skills added after the
+    // execution started). `liveInherit` stays only for a legacy record that
+    // never had a capture.
+    base.role = roleSnapshotWithGrant(verdict.plan.role, verdict.plan.projectRoot, verdict.plan, { captured: record.role?.captured })
     if (hasChild) {
       if (message.trim() !== '') {
         const reservation = reserveResumeRequestId(base)
@@ -871,6 +913,16 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         }
         next.updatedAt = at
         await persist(next)
+        // The adopted run was not started by this process (a real restart
+        // dropped every in-memory role session): bind the live child back to
+        // its captured grant and task state through the host adapter.
+        if (typeof host.attachRoleSession === 'function') {
+          try {
+            await host.attachRoleSession(next)
+          } catch (error) {
+            log('warn', `subagent-lite: could not bind adopted child ${next.childSessionId} to its role session`, error)
+          }
+        }
         if (next.status === STATUS.RUNNING) armWatchdog()
         if (next.status === STATUS.STOPPING) await armStopEscalation(next)
         return {
@@ -1866,7 +1918,13 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     }
   }
 
-  /** Persisted records that still reference a child session (for enforcement reattach). */
+  /**
+   * Persisted records that reference a native child (for enforcement reattach).
+   * A creation interrupted after the host created the child but before Lite
+   * recorded it only carries `execution.reservedChildId`, which is the child's
+   * real id; it must be covered too or the adopted live child would run with
+   * no role session after a real restart.
+   */
   async function managedChildRecords() {
     let all
     try {
@@ -1874,7 +1932,10 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     } catch {
       return []
     }
-    return all.filter(record => typeof record?.childSessionId === 'string' && record.childSessionId !== '')
+    return all.filter((record) => {
+      const childId = record?.childSessionId ?? record?.execution?.reservedChildId
+      return typeof childId === 'string' && childId !== ''
+    })
   }
 
   function dispose() {
@@ -2069,6 +2130,18 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
 
   // ---- plan helpers -------------------------------------------------------
 
+  /**
+   * Append one evidence entry with the next sequential id. Every manual push
+   * goes through here so ids stay unique and ordered; `applyTransition` used
+   * to be the only other writer and keeps the same `e-<n>` scheme.
+   */
+  function appendEvidence(record, entry) {
+    const next = record.evidence ?? []
+    const id = `e-${next.length + 1}`
+    record.evidence = [...next, { id, ...entry }]
+    return id
+  }
+
   function roleSnapshot(role, projectRoot) {
     return {
       name: role.name,
@@ -2102,8 +2175,20 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     return { tools: [...new Set(tools)].sort(), skills: [...new Set(skills)].sort() }
   }
 
-  function roleSnapshotWithGrant(role, projectRoot, plan) {
+  /**
+   * @param {object} role - latest effective role definition.
+   * @param {string} projectRoot - project the grant belongs to.
+   * @param {{ grant: object, knownTools?: string[], knownSkills?: string[] }} plan
+   * @param {{ captured?: object }} [previous] - a record's existing capture. A
+   *   confirmation (frozen/unstarted recovery) must never widen a grant that was
+   *   snapshotted at execution start, so an existing capture is kept as-is.
+   */
+  function roleSnapshotWithGrant(role, projectRoot, plan, previous = undefined) {
     const snapshot = roleSnapshot(role, projectRoot)
+    const captured = previous?.captured
+    if (captured !== undefined && captured !== null && Array.isArray(captured.tools) && Array.isArray(captured.skills)) {
+      return { ...snapshot, captured }
+    }
     return { ...snapshot, captured: capturedGrantOf(plan) }
   }
 
@@ -2267,6 +2352,12 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     try {
       await persistRecord(key, starting)
     } catch (error) {
+      // A known write failure provably did not land: the dispatch intent is
+      // not durable, so nothing may start and the record must not be left
+      // saying "verify". Only an unknown outcome keeps the verification path.
+      if (!store.isUnknownOutcome(error)) {
+        throw new LiteError('STORAGE_WRITE_FAILED', `Could not record the start attempt for ${delegationId} (${describeError(error)}). Nothing was started; fix storage and retry, or cancel the delegation.`, { cause: error })
+      }
       if (direct) {
         return { kind: 'verification', receipt: verificationReceipt(record, `the start attempt could not be recorded: ${describeError(error)}`, foreground) }
       }
@@ -2303,6 +2394,23 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       if (errorCodeOf(error) === 'ACTIVATION_LIMIT_REACHED') {
         const queued = await requeueAfterCapacity({ record, starting, key, treeId, delegationId, executionId, queueEntryAdded, kind: 'new' })
         return { kind: 'capacity', record: queued }
+      }
+      if (!isProvablyPreDispatch(error)) {
+        // The host may have created the child and failed to report it
+        // (DUPLICATE_CHILD means a child with the durable id exists): never
+        // collapse that into a terminal failure.
+        const uncertain = await recordDispatchUncertain({
+          key,
+          delegationId,
+          starting,
+          error,
+          executionId,
+          kind: 'new',
+          notify: notifyOnFailure,
+          foreground,
+          caller,
+        })
+        return { kind: 'verification', record: uncertain.record, receipt: uncertain.receipt }
       }
       const failure = await recordStartFailure({ key, delegationId, starting, error, notify: notifyOnFailure, foreground, caller, treeId })
       return { kind: 'failed', record: failure.record, receipt: failure.receipt }
@@ -2520,7 +2628,11 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     starting.resumeBaseStatus = record.resumeBaseStatus ?? record.status
     starting.resumeBaseDelivery = record.resumeBaseDelivery ?? record.delivery
     starting.delivery = { ...base.delivery, state: 'pending-delivery', messageId: null, updatedAt: at, intentAt: at }
-    starting.role = roleSnapshotWithGrant(plan.role, plan.projectRoot, plan)
+    // A resume attempt may still be requeued at capacity: until the host
+    // accepts the send, the live child keeps the grant captured when its
+    // current execution started. The new execution's own capture is taken
+    // only once the host accepts the continuation (see below).
+    starting.role = roleSnapshotWithGrant(plan.role, plan.projectRoot, plan, { captured: record.role?.captured })
     starting.updatedAt = at
     try {
       await persistRecord(key, starting)
@@ -2574,6 +2686,22 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         })
         return { kind: 'capacity', record: queuedRecord }
       }
+      if (!isProvablyPreDispatch(error)) {
+        // The message may already be in the child's inbox: keep the queued
+        // message and the pre-send run baseline, and let the Lead verify.
+        const uncertain = await recordDispatchUncertain({
+          key,
+          delegationId,
+          starting,
+          error,
+          executionId,
+          kind: 'resume',
+          notify: notifyOnFailure,
+          foreground: false,
+          caller,
+        })
+        return { kind: 'verification', record: uncertain.record, receipt: uncertain.receipt }
+      }
       const failure = await recordResumeFailure({ record, starting, key, error, notify: notifyOnFailure, caller, treeId, foreground: false })
       return { kind: 'failed', record: failure.record, receipt: failure.receipt }
     }
@@ -2596,6 +2724,9 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       startedAt: runningAt,
     }
     running.delivery = { state: 'received', messageId: sent?.messageId ?? null, updatedAt: runningAt }
+    // The host accepted this continuation: it is a new execution and snapshots
+    // the effective grant of this moment for any later rebuild.
+    running.role = roleSnapshotWithGrant(plan.role, plan.projectRoot, plan)
     running.resumeQueue = (starting.resumeQueue ?? []).filter(item => item.requestId !== requestId)
     running.resumeBaseStatus = null
     running.resumeBaseDelivery = null
@@ -2678,7 +2809,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     }
   }
 
-  async function freezeRecord(record, freeze, key) {
+  async function freezeRecord(record, freeze, key, { announce = false } = {}) {
     const at = now()
     const transitioned = applyTransition(record, {
       to: STATUS.FROZEN,
@@ -2700,7 +2831,34 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     }
     clearReminders(record.treeId, record.delegationId)
     await removeQueueEntry(record.treeId, record.delegationId)
+    if (announce) await announceFreeze(next)
     return next
+  }
+
+  /**
+   * A queued background request frozen at dequeue is otherwise invisible until
+   * the Lead happens to poll it: report each freeze once (delegation, reason
+   * and the next step), like the wait reminders, and never repeat it.
+   */
+  async function announceFreeze(record) {
+    const frozen = record.frozen
+    if (frozen === null || frozen === undefined) return
+    const token = `${record.treeId}|${record.delegationId}|${frozen.since}`
+    if (freezeNotified.has(token)) return
+    rememberBoundedToken(freezeNotified, token, BLOCKED_REPORT_LIMIT)
+    const caller = await callerOfTree(record.treeId)
+    if (caller === undefined) return
+    const detail = frozen.detail === null || frozen.detail === undefined ? '' : `: ${frozen.detail}`
+    const text = boundText([
+      `[subagent-lite] Delegation ${record.delegationId} was frozen (${frozen.reason}${detail}).`,
+      `Role: ${record.role.name}; lifetime: ${record.lifetime}; it was removed from this tree's ready queue and nothing was dispatched, dropped or changed upstream.`,
+      `Next: fix the missing condition, then confirm with AgentControl resume {delegation_id:"${record.delegationId}"} — the request is revalidated and re-enters the ready queue with a new ready time. The Lead can also cancel it.`,
+    ].join('\n'), LIMITS.NOTIFICATION_MAX)
+    try {
+      await host.notifyLead(caller, text)
+    } catch (error) {
+      log('warn', `subagent-lite: could not deliver the freeze notice for ${record.delegationId}`, error)
+    }
   }
 
   async function failFromRevalidation(record, freeze, key, { foreground = false } = {}) {
@@ -2875,12 +3033,12 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
           })
           clearReminders(treeId, next.delegationId)
         } else if (verdict.kind === 'freeze') {
-          const frozen = await freezeRecord(record, verdict, delegationKey(treeId, record.delegationId))
+          const frozen = await freezeRecord(record, verdict, delegationKey(treeId, record.delegationId), { announce: true })
           replace(frozen)
         }
         continue
       }
-      if (isRecoveryGated(record)) continue
+      // (The recovery gate was already applied at the top of this loop.)
       if (record.childSessionId === null || record.childSessionId === undefined) continue
       if ((record.resumeQueue ?? []).length === 0) continue
       if (record.status === STATUS.WAITING_CAPACITY || record.status === STATUS.FROZEN || record.status === STATUS.WAITING_DEPENDENCY) continue
@@ -2985,7 +3143,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
           replace((await store.read(TABLES.delegations, key)) ?? record)
           continue
         }
-        const frozen = await freezeRecord(record, verdict.freeze, key)
+        const frozen = await freezeRecord(record, verdict.freeze, key, { announce: true })
         replace(frozen)
         continue
       }
@@ -2993,30 +3151,40 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       // began meanwhile must still win over this dispatch.
       if (!accepting) break
       let result
-      if (isResume) {
-        const entry = record.resumeQueue[0]
-        result = await startResumeAttempt({
-          caller,
-          record,
-          key,
-          plan: verdict.plan,
-          message: entry.message,
-          requestId: entry.requestId,
-          queued: true,
-          direct: direct !== undefined,
-          notifyOnFailure: direct === undefined,
-        })
-      } else {
-        result = await startNewAttempt({
-          caller,
-          record,
-          key,
-          plan: verdict.plan,
-          direct: direct !== undefined,
-          foreground: direct?.foreground === true,
-          notifyOnFailure: direct === undefined,
-          queueEntryAdded: true,
-        })
+      try {
+        if (isResume) {
+          const entry = record.resumeQueue[0]
+          result = await startResumeAttempt({
+            caller,
+            record,
+            key,
+            plan: verdict.plan,
+            message: entry.message,
+            requestId: entry.requestId,
+            queued: true,
+            direct: direct !== undefined,
+            notifyOnFailure: direct === undefined,
+          })
+        } else {
+          result = await startNewAttempt({
+            caller,
+            record,
+            key,
+            plan: verdict.plan,
+            direct: direct !== undefined,
+            foreground: direct?.foreground === true,
+            notifyOnFailure: direct === undefined,
+            queueEntryAdded: true,
+          })
+        }
+      } catch (error) {
+        // A dropped dispatch intent is a known, provable non-delivery: report
+        // it to a direct caller, and keep the record out of this pass instead of
+        // letting the whole pump reject.
+        if (direct !== undefined) throw error
+        log('warn', `subagent-lite: could not record the dispatch intent for ${record.delegationId}; leaving it queued`, error)
+        replace((await store.read(TABLES.delegations, key)) ?? record)
+        break
       }
       if (result.kind === 'capacity') {
         if (direct !== undefined) context.directOutcome = { kind: 'queued', record: result.record }
@@ -3229,7 +3397,18 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       try {
         await store.write(TABLES.delegations, key, accepted)
       } catch (error) {
-        return { kind: 'receipt', receipt: verificationReceipt(record, `the acceptance commit was not confirmed: ${describeError(error)}`, foreground) }
+        if (store.isUnknownOutcome(error)) {
+          return { kind: 'receipt', receipt: verificationReceipt(record, `the acceptance commit was not confirmed: ${describeError(error)}`, foreground) }
+        }
+        // Known failure: the acceptance provably did not commit and nothing
+        // was dispatched. Withdraw the interim needs-verification record so a
+        // definite failure is never mistaken for an unknown outcome.
+        try {
+          await store.remove(TABLES.delegations, key)
+        } catch (removeError) {
+          log('warn', `subagent-lite: could not withdraw the unaccepted record for ${delegationId}`, removeError)
+        }
+        throw new LiteError('STORAGE_WRITE_FAILED', `Could not commit the acceptance of ${delegationId} to Lite storage (${describeError(error)}). Nothing was started; fix storage and try again.`, { cause: error })
       }
 
       // T09: an unload that began while this acceptance was in flight still
@@ -3316,7 +3495,15 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
           })
           return { kind: 'receipt', receipt }
         }
-        const result = await startNewAttempt({ caller, record: accepted, key, plan, direct: true, foreground })
+        let result
+        try {
+          result = await startNewAttempt({ caller, record: accepted, key, plan, direct: true, foreground })
+        } catch (error) {
+          // A known failure to record the dispatch intent: nothing started, so
+          // never leave a foreground waiter behind.
+          if (foreground) dropWaiter(waiterToken)
+          throw error
+        }
         if (result.kind === 'started') {
           if (foreground) return { kind: 'await', waiter, delegationId, treeId, executionId }
           return { kind: 'receipt', receipt: receiptFromRecord(result.record) }
@@ -3439,17 +3626,13 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       runInBackground: true,
       foregroundConverted: { at, reason },
     }
-    next.evidence = [
-      ...next.evidence,
-      {
-        id: `e-${next.evidence.length + 1}`,
-        kind: 'foreground-converted',
-        at,
-        reason: `foreground-converted-${reason}`,
-        callerScope: 'lite',
-        ref: reason,
-      },
-    ]
+    appendEvidence(next, {
+      kind: 'foreground-converted',
+      at,
+      reason: `foreground-converted-${reason}`,
+      callerScope: 'lite',
+      ref: reason,
+    })
     next.updatedAt = at
     try {
       await persistRecord(key, next)
@@ -3710,6 +3893,84 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         task_claim: taskClaimView(failed),
         ...(taskReturnsView(failed).length > 0 ? { task_returns: taskReturnsView(failed) } : {}),
         message,
+      },
+    }
+  }
+
+  /**
+   * A start or continuation host call failed with an error that does NOT prove
+   * the request was rejected before dispatch. The child may exist (the
+   * reserved id is the child's real id on DUPLICATE_CHILD) or the message may
+   * already be in the inbox. Preserve the durable intent, record
+   * needs-verification with a possibly-executed recovery block, and never
+   * report or notify it as a terminal failure; the Lead verifies with native
+   * facts and confirms with `resume {confirm:true}`.
+   */
+  async function recordDispatchUncertain({ key, delegationId, starting, error, executionId, kind, notify = false, foreground = false, caller }) {
+    const at = now()
+    const isResume = kind === 'resume'
+    const code = errorCodeOf(error) ?? 'HOST_CALL_UNKNOWN'
+    const diagnostic = sanitizeText(describeError(error), LIMITS.RESULT_DIAGNOSTIC_MAX)
+    const transitioned = applyTransition(starting, {
+      to: STATUS.NEEDS_VERIFICATION,
+      at,
+      reason: isResume ? 'resume-outcome-unknown' : 'start-outcome-unknown',
+      callerScope: 'lite',
+      evidence: { kind: isResume ? 'resume-outcome-unknown' : 'start-outcome-unknown', ref: code },
+    }).record
+    const next = {
+      ...transitioned,
+      waitReason: null,
+      frozen: null,
+      delivery: { ...starting.delivery, state: 'unknown', messageId: null, updatedAt: at, code, detail: diagnostic },
+      updatedAt: at,
+    }
+    next.recovery = buildRecoveryBlock({
+      category: 'possibly-executed',
+      state: 'needs-verification',
+      requires: 'item-verification',
+      evidence: [
+        { kind: 'dispatch-intent', detail: `the ${isResume ? 'continuation message' : 'creation'} intent was durably recorded before the host call`, ref: executionId },
+        ...(isResume
+          ? [{ kind: 'prior-run', detail: 'the target session run baseline captured before the send', ref: starting.execution.priorRunId ?? null }]
+          : [{ kind: 'reserved-child', detail: 'the child may exist under the reserved child id', ref: starting.execution.reservedChildId ?? null }]),
+        { kind: 'host-error', detail: `${code}: ${diagnostic}`, ref: code },
+      ],
+      verify: isResume
+        ? 'The host call that continues this child failed ambiguously, so the message may already be in its inbox. Review the native session/run facts, then confirm individually with AgentControl resume {delegation_id, confirm:true}. Nothing was resent automatically.'
+        : 'The host start call failed ambiguously, so a child may exist under the reserved child id. Review the native member/session facts, then confirm individually with AgentControl resume {delegation_id, confirm:true}. Nothing was recreated or resent automatically.',
+      detail: `the ${isResume ? 'continuation' : 'start'} host call failed with an ambiguous error (${code})`,
+    }, at)
+    try {
+      await store.write(TABLES.delegations, key, next)
+    } catch (writeError) {
+      log('warn', `subagent-lite: could not record the uncertain outcome for ${delegationId}`, writeError)
+    }
+    if (notify && caller !== undefined) {
+      const text = boundText(
+        `[subagent-lite] Delegation ${delegationId}: the host ${isResume ? 'continuation' : 'start'} call failed with an ambiguous error (${code}). Work may already be present, so it was NOT reported as a terminal failure and nothing was retried. Review the native facts with AgentControl status {delegation_id:"${delegationId}"}, then confirm with AgentControl resume {delegation_id:"${delegationId}", confirm:true}.`,
+        LIMITS.NOTIFICATION_MAX,
+      )
+      try {
+        await host.notifyLead(caller, text)
+      } catch (notifyError) {
+        log('warn', `subagent-lite: could not deliver the verification notice for ${delegationId}`, notifyError)
+      }
+    }
+    return {
+      record: next,
+      receipt: {
+        ...(isResume ? { action: 'resume' } : {}),
+        ...(isResume ? { state: STATUS.NEEDS_VERIFICATION } : {}),
+        delegation_id: delegationId,
+        status: STATUS.NEEDS_VERIFICATION,
+        role: next.role.name,
+        lifetime: next.lifetime,
+        background: !foreground,
+        next_actor: 'lead',
+        error_code: code,
+        error: diagnostic,
+        message: `Delegation ${delegationId}: the host ${isResume ? 'continuation' : 'start'} call failed with an ambiguous error (${code}), so the outcome needs verification. Review the native facts, then confirm with AgentControl resume {delegation_id:"${delegationId}", confirm:true}. Nothing was retried automatically. ${diagnostic}`,
       },
     }
   }
@@ -4029,8 +4290,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
           nextSettled.openTasks = open
           nextSettled.updatedAt = now()
           if (open.length > 0) {
-            nextSettled.evidence.push({
-              id: `e-${nextSettled.evidence.length + 1}`,
+            appendEvidence(nextSettled, {
               kind: 'normal-end-open-tasks',
               at: now(),
               reason: 'normal-end-with-in-progress-tasks',
@@ -4148,17 +4408,13 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     }
     next.handoff = { ...next.handoff, endedAt, endStopReason: stopReason }
     next.updatedAt = endedAt
-    next.evidence = [
-      ...next.evidence,
-      {
-        id: `e-${next.evidence.length + 1}`,
-        kind: 'execution-ended',
-        at: endedAt,
-        reason: 'handoff-execution-ended',
-        callerScope: 'lite',
-        ref: stopReason,
-      },
-    ]
+    appendEvidence(next, {
+      kind: 'execution-ended',
+      at: endedAt,
+      reason: 'handoff-execution-ended',
+      callerScope: 'lite',
+      ref: stopReason,
+    })
     try {
       await store.write(TABLES.delegations, key, next)
     } catch (error) {
@@ -4274,9 +4530,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     if (!Array.isArray(items) || items.length === 0) return record
     const next = structuredClone(record)
     for (const item of items) {
-      const id = `e-${next.evidence.length + 1}`
-      next.evidence.push({
-        id,
+      const id = appendEvidence(next, {
         kind: 'task-return',
         at: item.at,
         reason: `task-return-${item.outcome}`,
@@ -5072,7 +5326,10 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       next.resumeBaseDelivery = null
     }
     next.updatedAt = at
-    next.role = roleSnapshot(plan.role, plan.projectRoot)
+    // Same rule as confirmUnstarted: a confirmation never erases the
+    // start-time captured grant, so a rebuilt session cannot pick up a tool or
+    // skill added after the execution started.
+    next.role = roleSnapshotWithGrant(plan.role, plan.projectRoot, plan, { captured: record.role?.captured })
     if (task !== null) next.task = { ...next.task, ...taskSnapshotOf(task, at) }
     if (hasChild && message !== '') {
       const reservation = reserveResumeRequestId(next)
@@ -5158,6 +5415,10 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     const { requestId, seq } = reserveResumeRequestId(next)
     next.resumeRequestSeq = seq
     next.resumeQueue = [...(next.resumeQueue ?? []), { requestId, message, at }]
+    // Keep the running execution's status/delivery as the base so withdrawing
+    // the queued resume can restore them exactly.
+    next.resumeBaseStatus = next.resumeBaseStatus ?? record.status
+    next.resumeBaseDelivery = next.resumeBaseDelivery ?? record.delivery
     next.delivery = { ...next.delivery, state: 'pending-delivery', messageId: null, updatedAt: at }
     next.updatedAt = at
     try {
@@ -5330,8 +5591,14 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       next_actor: nextActorOf(observed.status),
       message,
     })
+    const queuedResumeBehindExecution = (status, record) => (status === STATUS.RUNNING || status === STATUS.STOPPING)
+      && Array.isArray(record.resumeQueue) && record.resumeQueue.length > 0
     if (observed.status === STATUS.STARTING || observed.status === STATUS.RUNNING || observed.status === STATUS.STOPPING || observed.status === STATUS.WAITING_LEAD) {
-      return observedNotCancelled(`Delegation ${observed.delegationId} is already ${observed.status}: the start already happened, so cancel is not converted into a stop and nothing changed. Use stop with execution_id ${observed.execution.id ?? 'unknown'} to target the active execution.`)
+      // A resume queued behind a running execution can be withdrawn on its own:
+      // cancel must not become a stop, and the execution stays untouched.
+      if (!queuedResumeBehindExecution(observed.status, observed)) {
+        return observedNotCancelled(`Delegation ${observed.delegationId} is already ${observed.status}: the start already happened, so cancel is not converted into a stop and nothing changed. Use stop with execution_id ${observed.execution.id ?? 'unknown'} to target the active execution.`)
+      }
     }
     if (observed.status === STATUS.CLOSED) {
       return observed.cancelled !== undefined && observed.cancelled !== null
@@ -5349,7 +5616,8 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     if (observed.status === STATUS.NEEDS_VERIFICATION) {
       throw new LiteError('NEEDS_VERIFICATION', `Delegation ${observed.delegationId} needs verification; cancel would guess whether it was dispatched. Verify with the host first.`)
     }
-    if (![STATUS.PENDING_VALIDATION, STATUS.ACCEPTED, STATUS.WAITING_DEPENDENCY, STATUS.WAITING_CAPACITY, STATUS.FROZEN].includes(observed.status)) {
+    if (![STATUS.PENDING_VALIDATION, STATUS.ACCEPTED, STATUS.WAITING_DEPENDENCY, STATUS.WAITING_CAPACITY, STATUS.FROZEN].includes(observed.status)
+      && !queuedResumeBehindExecution(observed.status, observed)) {
       return observedNotCancelled(`Delegation ${observed.delegationId} is ${observed.status}; only a request that has not been dispatched can be cancelled. Nothing changed.`)
     }
     const cancelledResult = await withTreeLock(treeId, async () => {
@@ -5377,6 +5645,35 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
             message: `Delegation ${record.delegationId} had already been cancelled before dispatch. No child session or queued record remains.`,
           }
           : notCancelled(`Delegation ${record.delegationId} is already closed; cancel changes nothing.`)
+      }
+      if (queuedResumeBehindExecution(record.status, record)) {
+        // Withdraw only the queued resume(s): the running/stopping execution
+        // keeps its slot, ownership and stop state. Never stops anything.
+        const next = structuredClone(record)
+        const baseDelivery = record.resumeBaseDelivery
+        next.resumeQueue = []
+        next.resumeBaseStatus = null
+        next.resumeBaseDelivery = null
+        if (baseDelivery !== null && baseDelivery !== undefined) next.delivery = baseDelivery
+        next.updatedAt = now()
+        await removeFromTreeQueue(treeId, record.delegationId)
+        clearReminders(treeId, record.delegationId)
+        try {
+          await store.write(TABLES.delegations, key, next)
+        } catch (error) {
+          throw new LiteError('STORAGE_WRITE_FAILED', `Could not withdraw the queued resume for ${record.delegationId} (${describeError(error)}).`, { cause: error })
+        }
+        return {
+          action: 'cancel',
+          state: 'cancelled',
+          cancellation: 'queued-resume',
+          delegation_id: record.delegationId,
+          status: record.status,
+          child_session_id: record.childSessionId,
+          ...(record.execution.id === null || record.execution.id === undefined ? {} : { execution_id: record.execution.id }),
+          next_actor: nextActorOf(record.status),
+          message: `The queued resume request for delegation ${record.delegationId} was withdrawn and its extra stored message text was cleared. The ${record.status} execution${record.execution.id === null || record.execution.id === undefined ? '' : ` ${record.execution.id}`} was not stopped and keeps its slot and ownership; only the queued continuation was cancelled.`,
+        }
       }
       if (record.status === STATUS.STARTING || record.status === STATUS.RUNNING || record.status === STATUS.STOPPING || record.status === STATUS.WAITING_LEAD) {
         return notCancelled(`Delegation ${record.delegationId} is already ${record.status}: the start already happened, so cancel is not converted into a stop and nothing changed. Use stop with execution_id ${record.execution.id ?? 'unknown'} to target the active execution.`)
@@ -5473,6 +5770,47 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
   }
 
   /**
+   * Is the child's current native run still the one this execution owns?
+   * `mismatched` is true only when the host could report a run identity and it
+   * differs from the record's bound run; an unreadable host reports
+   * `available: false` and the caller keeps its best available guard.
+   */
+  async function currentRunMismatch({ record, childSessionId, executionId }) {
+    const boundRunId = record.execution?.nativeRunId
+      ?? boundRuns.get(tokenOf(record.treeId, record.delegationId, executionId))
+      ?? record.lastStop?.runId
+      ?? null
+    if (boundRunId === null || boundRunId === undefined) return { available: false, mismatched: false, observedRunId: null }
+    if (typeof host.nativeFacts !== 'function') return { available: false, mismatched: false, observedRunId: null }
+    let facts
+    try {
+      facts = await host.nativeFacts({
+        treeId: record.treeId,
+        childSessionId,
+        reservedChildId: null,
+        taskId: record.task?.teamTaskId ?? null,
+      })
+    } catch {
+      return { available: false, mismatched: false, observedRunId: null }
+    }
+    const session = facts?.session
+    const observed = []
+    if (session !== null && session !== undefined && session.available === true) {
+      const fromFacts = session.activeRunId ?? session.lastRunId ?? null
+      if (typeof fromFacts === 'string' && fromFacts !== '') observed.push(fromFacts)
+    }
+    // Fallback guard: the latest `subagent/start` observed for this child
+    // (available even when the host exposes no run facts).
+    const latest = latestMemberRun(childSessionId)
+    if (latest !== null && typeof latest.runId === 'string' && latest.runId !== '') observed.push(latest.runId)
+    if (observed.length === 0) {
+      return { available: session?.available === true, mismatched: false, observedRunId: null }
+    }
+    const mismatchedId = observed.find(id => id !== boundRunId) ?? null
+    return { available: true, mismatched: mismatchedId !== null, observedRunId: mismatchedId ?? observed[0] }
+  }
+
+  /**
    * Shared stop path for AgentControl stop and for interrupting a foreground
    * wait. It persists `stopping` before the host interrupt and only asks the
    * host to stop the exact execution. A rejected interrupt reverts to
@@ -5496,6 +5834,29 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       await store.write(TABLES.delegations, key, stopping)
     } catch (error) {
       return { state: 'storage-failed', record, error }
+    }
+    // For a Lite-started run the native run id is bound; re-read the child's
+    // current run immediately before interrupting so a newer run (a native
+    // message waking the same child between the check and the interrupt) is
+    // never cancelled by a stale stop. Hosts that cannot report run identity
+    // keep the best available guard (see docs/COMPATIBILITY.md).
+    const runGuard = await currentRunMismatch({ record, childSessionId: record.childSessionId, executionId })
+    if (runGuard.mismatched === true) {
+      const reverted = applyTransition(stopping, {
+        to: STATUS.RUNNING,
+        at: now(),
+        reason: 'stop-run-stale',
+        callerScope: 'lite',
+        evidence: { kind: 'stop-run-stale', ref: runGuard.observedRunId ?? null },
+      }).record
+      reverted.stop = null
+      reverted.waitReason = null
+      try {
+        await store.write(TABLES.delegations, key, reverted)
+      } catch {
+        // The persisted stopping record stays; T06 reconciles.
+      }
+      return { state: 'stale-run', record: reverted, observedRunId: runGuard.observedRunId ?? null }
     }
     try {
       await host.interrupt(caller, record.childSessionId, executionId)
@@ -5627,6 +5988,22 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
   }
 
   /** Transition a reviewed temporary record to `reclaimed` when retention elapsed. */
+  /**
+   * A reviewed result whose minimum retention has not elapsed yet is expressed
+   * as the spec's `in-retention` state (not left as the review status): the
+   * review transition stays in the record's evidence/transitions, and the
+   * retention block drives grouping until `reclaimed`.
+   */
+  function enterRetention(record, { at }) {
+    return applyTransition(record, {
+      to: STATUS.IN_RETENTION,
+      at,
+      reason: 'retention-waiting',
+      callerScope: 'lite',
+      evidence: { kind: 'retention-waiting', ref: String(record.result.version) },
+    }).record
+  }
+
   async function reclaimOnReview(record, { at, leadSteps, reason }) {
     if (reclaimDecision(record, leadSteps).reclaim !== true) return record
     const transitioned = applyTransition(record, {
@@ -5694,7 +6071,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
             reclaimedAt: null,
           }
           stamped.updatedAt = at
-          await storeAgree(key, stamped)
+          await writeDelegationBestEffort(key, stamped)
           return null
         }
         if (reclaimDecision(current, leadSteps).reclaim !== true) return null
@@ -5825,21 +6202,20 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         waitKind: null,
       }
       if (kind !== undefined) {
-        next.evidence = [...next.evidence, {
-          id: `e-${next.evidence.length + 1}`,
+        appendEvidence(next, {
           kind: 'watchdog-progress',
           at: progressAt,
           reason: 'watchdog-progress',
           callerScope: 'lite',
           ref: kind,
-        }]
+        })
       }
       next.updatedAt = progressAt
-      await storeAgree(key, next)
+      await writeDelegationBestEffort(key, next)
     })
   }
 
-  async function storeAgree(key, record) {
+  async function writeDelegationBestEffort(key, record) {
     try {
       await store.write(TABLES.delegations, key, record)
     } catch (error) {
@@ -5975,7 +6351,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       }
       if (!active) next.watchdog.progressAt = at
       next.updatedAt = at
-      await storeAgree(key, next)
+      await writeDelegationBestEffort(key, next)
     })
   }
 
@@ -6116,7 +6492,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         }
         if (changed) {
           next.updatedAt = at
-          await storeAgree(key, next)
+          await writeDelegationBestEffort(key, next)
         }
         return
       }
@@ -6127,7 +6503,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       if (verdict.anomaly === null) {
         if (changed) {
           next.updatedAt = at
-          await storeAgree(key, next)
+          await writeDelegationBestEffort(key, next)
         }
         return
       }
@@ -6147,7 +6523,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         }
         if (changed) {
           next.updatedAt = at
-          await storeAgree(key, next)
+          await writeDelegationBestEffort(key, next)
         }
         await maybeAutoStop({ record: next, settings, autoStopAllowed, anomaly })
         return
@@ -6160,15 +6536,14 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         rechecks: 0,
       }
       next.updatedAt = at
-      next.evidence = [...next.evidence, {
-        id: `e-${next.evidence.length + 1}`,
+      appendEvidence(next, {
         kind: 'watchdog-alert',
         at,
         reason: anomaly.kind === 'same-tool' ? 'watchdog-same-tool' : 'watchdog-no-progress',
         callerScope: 'lite',
         ref: anomaly.tool ?? String(anomaly.elapsedMs),
-      }]
-      await storeAgree(key, next)
+      })
+      await writeDelegationBestEffort(key, next)
       const caller = await callerOfTree(treeId)
       if (caller !== undefined) {
         try {
@@ -6239,14 +6614,13 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     const watchdog = current.watchdog ?? emptyWatchdogBlock()
     if (!autoStopDue({ watchdog, executionId: current.execution.id, at, settings })) return
     const withRequest = structuredClone(current)
-    withRequest.evidence = [...(current.evidence ?? []), {
-      id: `e-${(current.evidence ?? []).length + 1}`,
+    appendEvidence(withRequest, {
       kind: 'watchdog-auto-stop',
       at,
       reason: 'watchdog-auto-stop',
       callerScope: 'lite',
       ref: anomaly.kind,
-    }]
+    })
     withRequest.watchdog = { ...watchdog, stopRequest: { at } }
     withRequest.updatedAt = at
     try {
@@ -6310,14 +6684,13 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       const next = structuredClone(record)
       next.watchdog = { ...watchdog, executionId, escalation: { at, executionId } }
       next.updatedAt = at
-      next.evidence = [...next.evidence, {
-        id: `e-${next.evidence.length + 1}`,
+      appendEvidence(next, {
         kind: 'stop-escalation',
         at,
         reason: 'stop-confirmation-escalated',
         callerScope: 'lite',
         ref: executionId,
-      }]
+      })
       try {
         await store.write(TABLES.delegations, key, next)
       } catch (error) {
@@ -6376,6 +6749,9 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       const outcome = await stopExecutionLocked({ record, key, caller, executionId: input.executionId, by: scope })
       if (outcome.state === 'stale') {
         throw new LiteError('STALE_EXECUTION', `Execution ${input.executionId} is not the current execution of delegation ${record.delegationId} (current: ${record.execution.id ?? 'none'}). Nothing was stopped and no newer execution or other member was affected.`)
+      }
+      if (outcome.state === 'stale-run') {
+        throw new LiteError('STALE_EXECUTION', `Execution ${input.executionId} of delegation ${record.delegationId} is no longer the child's current native run (now ${outcome.observedRunId ?? 'unknown'}); a newer run started, so the stop was NOT sent and nothing was stopped. Target the current execution or leave the newer run alone.`)
       }
       if (outcome.state === 'storage-failed') {
         throw new LiteError('STORAGE_WRITE_FAILED', `Could not record the stop request for ${record.delegationId} (${describeError(outcome.error)}); the host interrupt was not sent.`, { cause: outcome.error })
@@ -6448,8 +6824,17 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         acceptedAt: at,
       }
       // Both conditions now hold? Then this temporary delegation is logically
-      // reclaimed immediately; otherwise it stays visible in retention.
-      const acceptedFinal = await reclaimOnReview(accepted, { at, leadSteps, reason: 'accepted-and-retention-elapsed' })
+      // reclaimed immediately; otherwise it enters the explicit retention
+      // state the spec names (`in-retention`) instead of staying `accepted-result`.
+      // Persistent agents are never auto-reclaimed and carry no retention
+      // phase, so they stay `accepted-result`; a temporary result waiting out
+      // its minimum retention is expressed as `in-retention`.
+      const acceptedReviewed = accepted.lifetime !== 'temporary'
+        ? accepted
+        : reclaimDecision(accepted, leadSteps).reclaim === true
+          ? accepted
+          : enterRetention(accepted, { at })
+      const acceptedFinal = await reclaimOnReview(acceptedReviewed, { at, leadSteps, reason: 'accepted-and-retention-elapsed' })
       try {
         await store.write(TABLES.delegations, key, acceptedFinal)
       } catch (error) {
@@ -6470,7 +6855,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       status: record.status,
       outcome: 'success',
       result_version: record.result.version,
-      accepted_version: input_version(record),
+      accepted_version: acceptedVersionOf(record),
       next_actor: nextActorOf(record.status),
       lifetime: record.lifetime,
       member_name: record.member.name,
@@ -6480,7 +6865,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     }
   }
 
-  function input_version(record) {
+  function acceptedVersionOf(record) {
     return record.acceptance?.resultVersion ?? record.result.version
   }
 
@@ -6514,10 +6899,15 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       if (record.status !== STATUS.FAILED || record.result.outcome !== 'failure') {
         throw new LiteError('NOT_CLOSABLE', `Delegation ${record.delegationId} is ${record.status}${record.result.outcome === 'success' ? ' with a successful result' : ''}; close is only for a temporary failure, refusal, output-limit, or step-budget-exhausted result with no successful result. Nothing changed.`)
       }
-      const hadSuccess = (record.execution.history ?? []).some(entry => entry.outcome === 'success')
-      if (hadSuccess) {
-        throw new LiteError('NOT_CLOSABLE', `Delegation ${record.delegationId} already produced a successful result; its failure cannot be closed as if it had no successful result. Nothing changed.`)
-      }
+      // A success from an earlier execution whose result was superseded by the
+      // latest failure can no longer be accepted (accept only ever targets the
+      // latest result version), so it must not trap the failure forever. It is
+      // kept in execution.history and named on the closure; the failure itself
+      // is never rewritten as success and no board call is made.
+      const supersededSuccesses = (record.execution.history ?? [])
+        .filter(entry => entry.outcome === 'success')
+        .map(entry => entry.resultVersion)
+        .filter(version => Number.isInteger(version))
       const at = now()
       const settings = await readSettings()
       const leadSteps = await readLeadStepCounter(treeId)
@@ -6535,13 +6925,17 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         stopReason: closed.result.stopReason ?? null,
         diagnostic: closed.result.diagnostic ?? null,
         childSessionId: closed.childSessionId,
+        ...(supersededSuccesses.length === 0 ? {} : { supersededSuccessVersions: supersededSuccesses }),
       }
       closed.retention = {
         ...retentionBaseline(record, { at, minLeadSteps: retentionMinOf(settings), leadSteps }),
         closedAt: at,
       }
       closed.waitReason = null
-      const closedFinal = await reclaimOnReview(closed, { at, leadSteps, reason: 'closed-and-retention-elapsed' })
+      const closedReviewed = reclaimDecision(closed, leadSteps).reclaim === true
+        ? closed
+        : enterRetention(closed, { at })
+      const closedFinal = await reclaimOnReview(closedReviewed, { at, leadSteps, reason: 'closed-and-retention-elapsed' })
       try {
         await store.write(TABLES.delegations, key, closedFinal)
       } catch (error) {
@@ -6883,17 +7277,13 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         const next = structuredClone(record)
         if (!already) {
           next.taskBlocks = [...blocks, { taskId, at, reason, code, source: info.source ?? 'execution' }].slice(-TASK_BLOCKS_KEEP)
-          next.evidence = [
-            ...next.evidence,
-            {
-              id: `e-${next.evidence.length + 1}`,
-              kind: 'task-work-blocked',
-              at,
-              reason: 'task-work-blocked',
-              callerScope: 'subagent',
-              ref: taskId,
-            },
-          ]
+          appendEvidence(next, {
+            kind: 'task-work-blocked',
+            at,
+            reason: 'task-work-blocked',
+            callerScope: 'subagent',
+            ref: taskId,
+          })
         }
         next.updatedAt = at
         try {

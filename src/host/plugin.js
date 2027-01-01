@@ -35,10 +35,6 @@ export function liteServiceOf(ctx) {
 }
 
 /** T03 seam: the role enforcement state (continuation hooks, guard, sessions). */
-export function liteEnforcementOf(ctx) {
-  return readService(ctx, 'subagentLiteEnforcement')
-}
-
 function readService(ctx, serviceName) {
   if (ctx === undefined || ctx === null) return undefined
   if (typeof ctx.get === 'function') return ctx.get(serviceName)
@@ -463,6 +459,24 @@ function createHostPort(ctx, runtime = {}) {
 
   return {
     nativeFacts: nativeFactsOf,
+
+    /**
+     * Re-bind one live child to the role enforcement controller from its
+     * durable record (used after restart recovery adopts a live run). The
+     * record's captured grant/task state is the bound; an existing scope is
+     * reused, never duplicated.
+     */
+    async attachRoleSession(record) {
+      const enforcement = runtime.enforcement
+      if (enforcement === undefined || record === undefined || record === null) return 0
+      const agents = readService(ctx, 'agents')
+      try {
+        return await enforcement.reattach({ agents, records: [record] })
+      } catch (error) {
+        warn(ctx?.logger, 'subagent-lite: could not bind the adopted child to its role session', error)
+        return 0
+      }
+    },
 
     checkStart({ provider, needsAgentOptions }) {
       const tools = readService(ctx, 'tools')

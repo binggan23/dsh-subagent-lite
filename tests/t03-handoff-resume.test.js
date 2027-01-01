@@ -247,7 +247,7 @@ test('resume rejects an unknown delegation, no child session, and cross-tree tar
   await expectLiteError(host.callTool('AgentControl', { action: 'resume', delegation_id: receipt.delegation_id, message: 'x' }, rootB), 'CROSS_TREE_DENIED', /tree/i)
 
   // A delegation whose start was refused has no child session and is not resumable.
-  host.failNextStart(Object.assign(new Error('provider unavailable'), { name: 'SubagentError', code: 'HOST_UNAVAILABLE' }))
+  host.failNextStart(Object.assign(new Error('provider unavailable'), { name: 'SubagentError', code: 'NO_PROVIDER' }))
   const refused = await host.callTool('Agent', { ...AGENT_ARGS, name: 'refused' }, host.root)
   assert.equal(refused.status, 'failed')
   await expectLiteError(host.callTool('AgentControl', { action: 'resume', delegation_id: refused.delegation_id, message: 'x' }, host.root), 'NOT_RESUMABLE', /no child session/i)

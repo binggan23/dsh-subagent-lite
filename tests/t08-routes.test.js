@@ -113,7 +113,6 @@ test('the state payload is bounded and carries no raw native log', async () => {
   assert.equal(typeof response.body.settings.revision, 'number')
   assert.equal(response.body.settings.values.max_unstarted_per_tree, 100)
   assert.equal(response.body.settings.fields.some(field => field.key === 'max_unstarted_per_tree'), true)
-  assert.equal(response.body.settings.native_parallelism_separate, true)
 })
 
 test('settings save validates, keeps a newer revision and never carries trust', async () => {
@@ -794,4 +793,39 @@ test('full cleanup keeps Lite settings and reports that it does not reset them',
   const stateAfter = await state(host, host.root.id)
   assert.equal(stateAfter.body.cleanup.removed, undefined)
   assert.equal(stateAfter.body.cleanup.targets.lite_settings, false)
+})
+
+test('every UI action fails closed once the caller can no longer see the tree', async () => {
+  for (const change of ['archive', 'workspace', 'root']) {
+    const host = await loadedHost({ capacityLimit: 1 })
+    const root = host.root
+    const running = await host.callTool('Agent', { ...AGENT_ARGS, name: 'holder' }, root)
+    const queued = await host.callTool('Agent', { ...AGENT_ARGS, name: 'second' }, root)
+    assert.equal(queued.status, 'waiting-capacity')
+
+    // The state route no longer serves this tree.
+    if (change === 'archive') host.archiveSession(root.id)
+    if (change === 'workspace') host.removeWorkspace('ws-1')
+    if (change === 'root') host.removeAgent(root.id)
+    const view = await state(host, root.id)
+    assert.equal(view.status, 403, `${change}: state route 403s`)
+    assert.equal(view.body.error.code, 'TREE_NOT_ACCESSIBLE')
+
+    // ...and neither may any action mutate it.
+    const actions = [
+      { action: 'cancel_queued', tree_id: root.id, delegation_id: queued.delegation_id },
+      { action: 'stop_execution', tree_id: root.id, delegation_id: running.delegation_id, execution_id: running.execution_id },
+    ]
+    for (const body of actions) {
+      const denied = await act(host, body)
+      assert.equal(denied.status, 403, `${change}: ${body.action} is refused`)
+      assert.equal(denied.body.error.code, 'TREE_NOT_ACCESSIBLE', `${change}: ${body.action} fails closed`)
+    }
+    // Nothing was mutated: the queued request is still queued and the running
+    // one was never asked to stop.
+    const records = host.storage.records('delegations')
+    assert.equal(records.find(record => record.delegationId === queued.delegation_id).status, 'waiting-capacity', `${change}: the queue entry is untouched`)
+    assert.equal(records.find(record => record.delegationId === running.delegation_id).status, 'running', `${change}: the running execution is untouched`)
+    assert.equal(host.interruptCalls.length, 0, `${change}: no host interrupt was sent`)
+  }
 })

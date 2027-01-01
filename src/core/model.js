@@ -82,8 +82,6 @@ export const RECOVERY_STATES = Object.freeze(['pending-confirmation', 'needs-ver
 
 export const RECOVERY_REQUIRES = Object.freeze(['lead-confirmation', 'item-verification', 'none'])
 
-export const RECOVERY_GATED_STATES = Object.freeze(['pending-confirmation', 'needs-verification'])
-
 /** Host tools replaced by the managed creation entry while managed mode is active. */
 export const NATIVE_CREATE_TOOL_NAMES = Object.freeze(['subagent', 'subagent_fork'])
 

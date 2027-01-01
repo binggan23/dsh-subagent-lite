@@ -954,7 +954,9 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
   async function reattach({ agents, records } = {}) {
     const list = Array.isArray(records) ? records : []
     for (const record of list) {
-      const childId = record?.childSessionId
+      // An interrupted creation has no childSessionId yet: the reserved id is
+      // the id the host actually created the child under.
+      const childId = record?.childSessionId ?? record?.execution?.reservedChildId
       if (typeof childId !== 'string' || childId === '') continue
       managedChildren.set(childId, { record })
       if (record.task?.teamTaskId !== null && record.task?.teamTaskId !== undefined) {
@@ -969,7 +971,7 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
     }
     const live = []
     for (const record of list) {
-      const childId = record?.childSessionId
+      const childId = record?.childSessionId ?? record?.execution?.reservedChildId
       if (typeof childId !== 'string' || childId === '') continue
       const agent = agents?.get?.(childId)
       if (agent === undefined || agent === null) continue

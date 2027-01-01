@@ -3,14 +3,10 @@
  * by the delegation service and later reconciliation (T06/T07). No host access
  * and no timers: the service owns persistence and scheduling.
  */
-import { READY_QUEUE_STATUSES, STATUS, UNSTARTED_STATUSES } from './model.js'
+import { STATUS, UNSTARTED_STATUSES } from './model.js'
 
 export function isUnstartedStatus(status) {
   return UNSTARTED_STATUSES.includes(status)
-}
-
-export function isWaitingStatus(status) {
-  return READY_QUEUE_STATUSES.includes(status)
 }
 
 /** Ready-queue entries sorted by ready time; insertion order is the stable tie-break. */
