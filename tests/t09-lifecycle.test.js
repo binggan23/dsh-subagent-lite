@@ -402,6 +402,45 @@ test('a malformed stored record rejects the open without replacing the native en
   assert.match(payload.body.failure.code, /invalid|version/i)
 })
 
+test('after a rejected open the old work stays gated and is not dispatched when the store opens again', async () => {
+  const { apply } = await import('../index.js')
+  const { createFakeHost } = await import('./fake-host.js')
+  const source = createFakeHost({ capacityLimit: 1 })
+  await apply(source.ctx)
+  await source.callTool('Agent', { ...AGENT_ARGS, name: 'holder' }, source.root)
+  await source.callTool('Agent', { ...AGENT_ARGS, name: 'queued' }, source.root)
+  const rootId = source.root.id
+  const held = source.storage.records('delegations').map(record => [record.delegationId, record.status])
+  await source.crash()
+
+  // The medium also carries one record this build cannot validate.
+  const target = createFakeHost({ capacityLimit: 1 })
+  for (const record of source.storage.records('delegations')) {
+    target.storage.seed('delegations', `${rootId}__${record.delegationId}`, record)
+  }
+  for (const row of source.storage.records('trees')) target.storage.seed('trees', row.treeId, row)
+  target.storage.seed('delegations', `${rootId}__broken`, { delegationId: 'broken', treeId: rootId, schemaVersion: 999 })
+  await apply(target.ctx)
+  assert.equal(target.hasTool('Agent'), false, 'the first open fails on the bad record')
+  assert.equal(target.startCalls.length, 0, 'and nothing was dispatched')
+  // Re-enabling a degraded plugin goes through a real unload first.
+  await target.dispose()
+
+  // The operator repairs the bad record; the next enable must open, gate the
+  // pre-existing work behind Lead confirmation and still not dispatch it.
+  target.storage.clearSeed('delegations', `${rootId}__broken`)
+  await apply(target.ctx)
+  assert.equal(target.hasTool('Agent'), true, 'the repaired store opens')
+  assert.equal(target.startCalls.length, 0, 'opening the store never dispatches pre-existing work')
+  const queued = target.storage.records('delegations').find(record => record.delegationId === 'd-2')
+  const holder = target.storage.records('delegations').find(record => record.delegationId === 'd-1')
+  assert.equal(queued.recovery.state, 'pending-confirmation')
+  assert.equal(queued.recovery.category, 'unstarted')
+  assert.equal(holder.recovery.category, 'possibly-executed')
+  assert.equal(holder.recovery.state, 'needs-verification')
+  assert.deepEqual(target.storage.records('delegations').map(record => record.status).sort(), held.map(([, status]) => status).sort(), 'the records kept their pre-failure status')
+})
+
 // ---- 7. cleanup semantics ------------------------------------------------
 
 test('cleanup keeps its separate actions, blockers and native preservation semantics', async () => {
