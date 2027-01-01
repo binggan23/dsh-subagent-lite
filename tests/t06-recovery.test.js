@@ -220,7 +220,11 @@ test('a waiting handoff after a restart resumes normally with a Lead message', a
   const child = host.activations[0].child
   await host.callTool('AgentControl', { action: 'handoff', question: 'Which API?' }, child)
   host.settleChild(child.id, { output: [], stopReason: 'completed' })
-  await host.waitFor(() => recordOf(host, 'd-1').handoff.endedAt !== null)
+  await host.waitFor(() => {
+    const record = recordOf(host, 'd-1')
+    return record?.handoff?.endedAt !== null && record?.handoff?.endedAt !== undefined
+      && record?.execution?.endedAt !== null && record?.execution?.endedAt !== undefined
+  })
   await restart(host)
   const freshRoot = host.root
   const status = await host.callTool('AgentControl', { action: 'status', delegation_id: 'd-1' }, freshRoot)

@@ -105,7 +105,15 @@ export function createFakeHost(options = {}) {
   const listeners = new Map()
   const disposers = []
   const toolRegistry = new Map()
+  /** Tools registered through the plugin-owned `ctx.tools` service (not host-native). */
+  const pluginToolNames = new Set()
   const toolGuards = new Set()
+  /** Agent-scoped guards (role hard constraints) and their lifetimes. */
+  const agentGuards = new WeakMap()
+  /** Disposers owned by an Agent's own fiber (survive plugin unload). */
+  const agentScopeDisposers = new WeakMap()
+  /** Agent-scoped listeners are owned by the Agent, not by the plugin. */
+  const agentListeners = new WeakMap()
   const agentsById = new Map()
   const agentRoots = new Map()
   const childrenOf = new Map()
@@ -255,7 +263,7 @@ export function createFakeHost(options = {}) {
   const { storage, storageDomain } = storageState
 
   // ---- event bus ---------------------------------------------------------
-  function addListener(event, listener, scope) {
+  function addListener(event, listener, scope, { ownedByAgent = false } = {}) {
     let set = listeners.get(event)
     if (set === undefined) {
       set = new Set()
@@ -267,7 +275,18 @@ export function createFakeHost(options = {}) {
       set.delete(entry)
       if (set.size === 0) listeners.delete(event)
     }
-    disposers.push(dispose)
+    // An agent-scoped registration belongs to the Agent's fiber: plugin
+    // unload (host.dispose) does not remove it; agent disposal does.
+    if (ownedByAgent) {
+      let owned = agentListeners.get(scope)
+      if (owned === undefined) {
+        owned = new Set()
+        agentListeners.set(scope, owned)
+      }
+      owned.add(dispose)
+    } else {
+      disposers.push(dispose)
+    }
     return dispose
   }
 
@@ -292,28 +311,50 @@ export function createFakeHost(options = {}) {
     const scopeId = payload?.agent?.id ?? payload?.session?.id
     dispatch(event, [payload], scopeId)
     if (event === 'agent/disposed' && payload?.agent !== undefined) {
+      const agent = payload.agent
       for (const [name, set] of [...listeners.entries()]) {
         for (const entry of [...set]) {
-          if (entry.scope === payload.agent) {
+          if (entry.scope === agent) {
             set.delete(entry)
           }
         }
         if (set.size === 0) listeners.delete(name)
       }
+      // The Agent's own fiber disposes: agent-scoped restrictions, guards,
+      // effects and listeners go away with it.
+      for (const dispose of [...(agentScopeDisposers.get(agent) ?? [])]) {
+        try {
+          dispose()
+        } catch {
+          // best effort, like the real fiber
+        }
+      }
+      agentScopeDisposers.delete(agent)
+      agentListeners.delete(agent)
+      agent.restrictions.length = 0
+      agentGuards.delete(agent)
     }
   }
 
-  function effect(execute, _label) {
+  function runEffect(execute) {
     const result = execute()
     const owned = []
     if (typeof result === 'function') owned.push(result)
     else if (result !== undefined && result !== null && typeof result[Symbol.iterator] === 'function') {
       for (const item of result) if (typeof item === 'function') owned.push(item)
     }
-    disposers.push(...owned)
     return async () => {
       for (const dispose of owned.reverse()) await dispose()
     }
+  }
+
+  function effect(execute, _label) {
+    // A new registration means the plugin (or a reload of it) is loaded again:
+    // the host is no longer entirely unloaded.
+    disposed = false
+    const dispose = runEffect(execute)
+    disposers.push(dispose)
+    return dispose
   }
 
   // ---- agents ------------------------------------------------------------
@@ -343,12 +384,32 @@ export function createFakeHost(options = {}) {
       getAll() {
         return visibleToolNames(agent).map(name => toolRegistry.get(name))
       },
+      /** Agent-scoped monotonic guard: applies to this agent and its subtree. */
+      guard(guard) {
+        if (typeof guard !== 'function') throw new TypeError('fake-host: guard must be a function')
+        let set = agentGuards.get(agent)
+        if (set === undefined) {
+          set = new Set()
+          agentGuards.set(agent, set)
+        }
+        set.add(guard)
+        return () => set.delete(guard)
+      },
     }
     return {
       tools: scoped,
-      effect,
+      effect(execute, _label) {
+        const dispose = runEffect(execute)
+        let owned = agentScopeDisposers.get(agent)
+        if (owned === undefined) {
+          owned = new Set()
+          agentScopeDisposers.set(agent, owned)
+        }
+        owned.add(dispose)
+        return dispose
+      },
       on(event, listener, _options) {
-        return addListener(event, listener, agent)
+        return addListener(event, listener, agent, { ownedByAgent: true })
       },
       get: getService,
     }
@@ -461,7 +522,12 @@ export function createFakeHost(options = {}) {
   }
 
   function checkGuards(name, agent, args) {
-    for (const guard of toolGuards) {
+    const guards = [...toolGuards]
+    for (let node = agent; node !== undefined && node !== null; node = agentParents.get(node)) {
+      const scoped = agentGuards.get(node)
+      if (scoped !== undefined) guards.push(...scoped)
+    }
+    for (const guard of guards) {
       let denial
       try {
         denial = guard({ name, agent, arguments: args })
@@ -671,7 +737,9 @@ export function createFakeHost(options = {}) {
         throw new Error(`tool "${definition.name}" is already registered in this scope`)
       }
       toolRegistry.set(definition.name, definition)
+      pluginToolNames.add(definition.name)
       return () => {
+        pluginToolNames.delete(definition.name)
         if (toolRegistry.get(definition.name) === definition) toolRegistry.delete(definition.name)
       }
     },
@@ -1625,6 +1693,64 @@ export function createFakeHost(options = {}) {
     },
   }
 
+  // ---- system prompt (T09: managed-entry guidance consistency) -----------
+  const promptSections = new Map()
+  const promptContexts = new Map()
+  const sectionOrders = { HARNESS_IDENTITY: -1000, DEPLOYMENT_PERSONA_PREFIX: 0, BEHAVIOR_PROGRESS_UPDATES: 100, PLAN_POLICY: 500, TEAM_POLICY: 600, TOOL_SUBAGENT: 2800, DELIVERABLE_FILE_REFERENCES: 9000, HARNESS_SOURCE: 10000, DEPLOYMENT_PERSONA_SUFFIX: 10200 }
+  const contextOrders = { WORKING_DIRECTORY: 100, SANDBOX_POLICY: 110, APPROVAL_POLICY: 115, SUBAGENT_DELEGATION: 120, HARNESS_SOURCE: 200 }
+  const systemPrompt = {
+    section(section) {
+      if (section === null || typeof section !== 'object' || typeof section.name !== 'string') {
+        throw new TypeError('fake-host: systemPrompt.section requires a named section')
+      }
+      if (promptSections.has(section.name)) throw new Error(`fake-host: duplicate prompt section ${section.name}`)
+      promptSections.set(section.name, section)
+      return () => {
+        if (promptSections.get(section.name) === section) promptSections.delete(section.name)
+      }
+    },
+    context(context) {
+      if (context === null || typeof context !== 'object' || typeof context.name !== 'string') {
+        throw new TypeError('fake-host: systemPrompt.context requires a named context')
+      }
+      if (promptContexts.has(context.name)) throw new Error(`fake-host: duplicate prompt context ${context.name}`)
+      promptContexts.set(context.name, context)
+      return () => {
+        if (promptContexts.get(context.name) === context) promptContexts.delete(context.name)
+      }
+    },
+    getSectionOrder(name) {
+      if (sectionOrders[name] === undefined) throw new Error(`fake-host: unknown prompt section order ${name}`)
+      return sectionOrders[name]
+    },
+    getContextOrder(name) {
+      if (contextOrders[name] === undefined) throw new Error(`fake-host: unknown prompt context order ${name}`)
+      return contextOrders[name]
+    },
+    sections() {
+      return [...promptSections.values()]
+    },
+    contexts() {
+      return [...promptContexts.values()]
+    },
+  }
+
+  /** Assemble the section texts visible to one agent, in order (blank texts dropped). */
+  function assembleSystemPrompt(agent) {
+    const rendered = []
+    for (const section of [...promptSections.values()].sort((a, b) => (a.order ?? 0) - (b.order ?? 0))) {
+      let text
+      try {
+        text = typeof section.text === 'function' ? section.text({ agent }) : section.text
+      } catch (error) {
+        logs.push({ level: 'error', message: `prompt section ${section.name} failed`, error })
+        continue
+      }
+      if (typeof text === 'string' && text !== '') rendered.push({ name: section.name, order: section.order, text })
+    }
+    return rendered
+  }
+
   // ---- ctx ---------------------------------------------------------------
   const services = {
     ...(hasTools ? { tools } : {}),
@@ -1642,6 +1768,7 @@ export function createFakeHost(options = {}) {
     liteRoleFs,
     liteClock: clock,
     liteScheduler: scheduler,
+    systemPrompt,
     ...(options.optionalCapabilities === undefined ? {} : { liteOptionalCapabilities: { ...options.optionalCapabilities } }),
     liteSessionFacts: {
       sessionFacts(id) {
@@ -1663,6 +1790,8 @@ export function createFakeHost(options = {}) {
       },
     },
   }
+
+  const baseServiceNames = new Set(Object.keys(services))
 
   function getService(name) {
     return services[name]
@@ -1969,6 +2098,11 @@ export function createFakeHost(options = {}) {
     hasTool: name => toolRegistry.has(name),
     tool: name => toolRegistry.get(name),
     guardCount: () => toolGuards.size,
+    /** Guards scoped to one agent's own fiber (role hard constraints). */
+    agentGuardCount: agent => (agentGuards.get(agent)?.size ?? 0),
+    listenerCount: event => (listeners.get(event)?.size ?? 0),
+    listenerTotal: () => [...listeners.values()].reduce((sum, set) => sum + set.size, 0),
+    assembleSystemPrompt,
     rootOf: agent => rootOfAgent(agent),
     holdNextStart() {
       let release
@@ -2051,10 +2185,68 @@ export function createFakeHost(options = {}) {
       return host
     },
     async dispose() {
-      if (disposed) return
+      // A graceful plugin unload: every registration currently owned by loaded
+      // plugins is released, in reverse order, so plugin cleanup effects (the
+      // T09 shutdown pass) still run. Repeated unload/reload cycles (e.g.
+      // `restart()` followed by another unload) must each release what the
+      // latest apply registered.
       disposed = true
-      for (const dispose of disposers.splice(0).reverse()) await dispose()
+      // Mirror cordis `Fiber._unload`: disposers run concurrently, in reverse
+      // registration order (`DisposableList.clear()` reverses). Effects that
+      // must observe another disposer's completion have to await it
+      // explicitly — ordering alone is not a guarantee.
+      await Promise.all(disposers.splice(0).reverse().map(async (dispose) => {
+        await Promise.resolve()
+        await dispose()
+      }))
       manualTimers.clear()
+    },
+    /**
+     * Simulate process death rather than a graceful unload: the in-memory
+     * registrations of the running process are gone (no listener, timer, tool,
+     * guard or service survives), but no plugin cleanup effect runs — exactly
+     * what a crash or a killed process does. Durable storage and native host
+     * facts survive, and still-live native Agents keep their own scopes (the
+     * Agent's fiber is the host's, not the plugin's).
+     */
+    /**
+     * Simulate process death rather than a graceful unload: the in-memory
+     * registrations of the running process are gone (no listener, timer, tool,
+     * guard, route, prompt section or service survives), but no plugin cleanup
+     * effect runs — exactly what a crash or a killed process does. Durable
+     * storage and native host facts survive, and still-live native Agents keep
+     * their own scopes (the Agent's fiber belongs to the host, not the plugin).
+     */
+    async crash() {
+      disposed = true
+      // The dying process stops executing: in-flight Lite promise chains are
+      // silenced through the service's in-memory dispose (no durable shutdown
+      // pass runs — that belongs to a graceful unload only).
+      const dying = services.subagentLiteService
+      if (dying !== undefined && typeof dying.dispose === 'function') {
+        try {
+          dying.dispose()
+        } catch {
+          // The old instance is gone either way.
+        }
+      }
+      disposers.length = 0
+      for (const name of pluginToolNames) toolRegistry.delete(name)
+      pluginToolNames.clear()
+      toolGuards.clear()
+      for (const name of [...listeners.keys()]) listeners.delete(name)
+      fetchRoutes.clear()
+      promptSections.clear()
+      promptContexts.clear()
+      for (const name of Object.keys(services)) {
+        if (baseServiceNames.has(name)) continue
+        delete services[name]
+        delete ctx[name]
+      }
+      // The dying process drops its storage handle without its cleanup effect.
+      await storageDomain.closeAll()
+      manualTimers.clear()
+      return host
     },
     /** Snapshot of host-owned facts a test can compare before/after a call. */
     facts() {
@@ -2081,6 +2273,8 @@ function createFakeStorage(options) {
   const writes = []
   /** Domain name -> table map, surviving close()/open() like a durable backend. */
   const durableTables = new Map()
+  /** Records seeded directly into the medium; validated at the next open. */
+  const seededRecords = new Map()
   const failureRules = []
   const listFailureRules = []
   const openCalls = []
@@ -2138,6 +2332,33 @@ function createFakeStorage(options) {
     },
     tableMap(table) {
       return currentDomain?.tables.get(table)
+    },
+    /**
+     * Write a raw record straight into the durable medium, bypassing the
+     * plugin. Like a hand-edited/corrupt backend file, it is only validated
+     * when the domain is next opened (`invalid-record` rejects the open).
+     */
+    seed(table, key, value) {
+      if (!durableTables.has('subagent_lite')) durableTables.set('subagent_lite', new Map())
+      const tables = durableTables.get('subagent_lite')
+      if (!tables.has(table)) tables.set(table, new Map())
+      tables.get(table).set(key, structuredClone(value))
+      let keys = seededRecords.get(table)
+      if (keys === undefined) {
+        keys = new Set()
+        seededRecords.set(table, keys)
+      }
+      keys.add(key)
+      return storage
+    },
+    /** The durable medium's table even while the domain is closed/unopened. */
+    rawTable(table) {
+      return durableTables.get('subagent_lite')?.get(table)
+    },
+    clearSeed(table, key) {
+      durableTables.get('subagent_lite')?.get(table)?.delete(key)
+      seededRecords.get(table)?.delete(key)
+      return storage
     },
   }
   let currentDomain = null
@@ -2236,20 +2457,42 @@ function createFakeStorage(options) {
     for (const name of Object.keys(spec.tables ?? {})) {
       if (!tables.has(name)) tables.set(name, new Map())
     }
-    return {
+    const domain = {
       spec,
       name: spec.name,
       tables,
       closed: false,
       table(name) {
         if (!tables.has(name)) throw new Error(`fake-host: unknown table ${name}`)
-        if (!handles.has(name)) handles.set(name, makeTable(name, tables.get(name)))
+        if (!handles.has(name)) {
+          const table = makeTable(name, tables.get(name))
+          // Mirror the host: a closed domain rejects reads/writes with
+          // `DomainError('closed')` (`dsh-storage-domain/src/domain.ts`).
+          const guard = () => {
+            if (!domain.closed) return
+            const error = new Error(`domain '${spec.name}' is closed`)
+            error.name = 'DomainError'
+            error.code = 'closed'
+            throw error
+          }
+          handles.set(name, {
+            get: (key) => { guard(); return table.get(key) },
+            entries: () => { guard(); return table.entries() },
+            keys: () => { guard(); return table.keys() },
+            get size() { return table.size },
+            put: async (key, value) => { guard(); return table.put(key, value) },
+            delete: async (key) => { guard(); return table.delete(key) },
+            deleteMany: async (keys) => { guard(); return table.deleteMany(keys) },
+            update: async (key, fn) => { guard(); return table.update(key, fn) },
+          })
+        }
         return handles.get(name)
       },
       async close() {
         this.closed = true
       },
     }
+    return domain
   }
 
   const storageDomain = {
@@ -2262,6 +2505,32 @@ function createFakeStorage(options) {
       }
       if (currentDomain !== null && !currentDomain.closed) {
         throw new Error(`domain '${spec.name}' is already open`)
+      }
+      // Mirror the host domain facility: every stored record is validated
+      // against the declared value schema at open; the default policy rejects
+      // the whole open with `invalid-record` (domain error with its location).
+      const tables = durableTables.get(spec.name)
+      if (tables !== undefined) {
+        for (const [tableName, schema] of Object.entries(spec.tables ?? {})) {
+          const rows = tables.get(tableName)
+          if (rows === undefined) continue
+          const parse = schema?.valueSchema?.parse
+          if (typeof parse !== 'function') continue
+          for (const [key, value] of rows) {
+            const seededForTable = seededRecords.get(tableName)
+            if (seededForTable === undefined || !seededForTable.has(key)) continue
+            try {
+              parse(structuredClone(value))
+            } catch (cause) {
+              const error = new Error(`domain '${spec.name}' has an invalid record at ${tableName}/${key}: ${cause?.message ?? cause}`)
+              error.name = 'DomainError'
+              error.code = 'invalid-record'
+              error.detail = { table: tableName, key }
+              error.cause = cause
+              throw error
+            }
+          }
+        }
       }
       const domain = makeDomain(spec)
       currentDomain = domain

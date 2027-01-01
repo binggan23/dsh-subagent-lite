@@ -1,0 +1,201 @@
+# Compatibility and release checklist (T09)
+
+This document records what was **actually executed** for the DSH 0.4 compatibility
+gate, what is still unverified, and which combinations block a release. It never
+claims acceptance on `0.4.0-rc.2`: that version is the research environment, not a
+target.
+
+Design rationale: [compatibility contract](design/compatibility.md) ·
+[capability degradation ADR](adr/0010-capability-degradation.md) ·
+[persistence](design/persistence.md) · [lifecycle](design/lifecycle.md).
+
+## 1. Manifest range
+
+`package.json` declares `engines.dsh: ">=0.4.0 <0.5.0-0"`.
+
+- Space is the SemVer **AND** operator; `&` is not a valid range and is never used.
+- The range admits the whole 0.4 line (`0.4.0` through the last `0.4.x`) including
+  its own prereleases (the evaluator runs with `includePrerelease: true`), and
+  excludes every `0.5.0*` prerelease and `0.5.0` itself.
+- `0.4.0-rc.2` stays **below** the lower bound and is rejected by design.
+- The bundle requests **no version exemptions** and declares no
+  `peerDependencies["@deepseek-ai/dsh"]`; `engines.dsh` alone decides compatibility.
+
+## 2. Matrix verification (executed)
+
+`npm run verify:compat -- --dsh <DSH installation>` evaluates this bundle's own
+manifest with the **installed host's** evaluator
+(`evaluatePluginCompatibility` from `@deepseek-ai/dsh-app-boot`), the same function
+the loader uses to decide whether a bundle may load.
+
+Executed on the research environment:
+
+```
+node scripts/verify-compat.mjs --dsh /home/cookie/.nvm/versions/node/v24.19.0/lib/node_modules/@deepseek-ai/dsh
+```
+
+| candidate    | expected | actual | verdict |
+| ------------ | -------- | ------ | ------- |
+| 0.4.0-rc.2   | reject   | reject | OK      |
+| 0.4.0        | accept   | accept | OK      |
+| 0.4.1-rc.1   | accept   | accept | OK      |
+| 0.4.9        | accept   | accept | OK      |
+| 0.5.0-rc.1   | reject   | reject | OK      |
+| 0.5.0        | reject   | reject | OK      |
+
+`installed runtime 0.4.0-rc.2: reject` — the research environment correctly refuses
+this bundle, so no acceptance claim is possible on it.
+
+`tests/t09-compat.test.js` re-runs the same matrix in the automatic suite (it skips
+with an explicit reason when no installed DSH is found beside the running Node
+binary, and never adds a runtime dependency: it imports the host's own module).
+
+### What this proves and what it does not
+
+Proves: the range is a valid SemVer AND expression, the boundaries are where the
+design says they are, and the host's own loader evaluator produces those verdicts.
+
+Does **not** prove: that the plugin runs on any formal 0.4.x release. No formal
+0.4.x host was installed, so **every behavioural item below is unverified for
+formal 0.4.x** and is marked accordingly.
+
+### Unverified formal-0.4.x items
+
+| item | status |
+| ---- | ------ |
+| Plugin boots and registers tools on a formal `0.4.x` host | **unverified** (no formal release used) |
+| Host API surface unchanged between `0.4.0-rc.2` and formal `0.4.0`/`0.4.x` | **unverified**; verified only against `0.4.0-rc.2` sources |
+| Client slots (`main`, `settings.section`) present on a formal `0.4.x` web client | **unverified** |
+| Locale/theme/accessibility behaviour on a formal client | **unverified** |
+| Automatic upgrade path from this rc-based build to a formal-0.4.x build | **unverified** |
+| `storageDomain` domain-version behaviour on formal `0.4.x` | **unverified**; modelled as `invalid-record` on open |
+
+## 3. Release checklist (formal 0.4.x)
+
+Each row is a behaviour with its reproduction and the evidence that must exist
+before release. All rows are **unverified** until executed on a real formal
+`0.4.x` host inside a real client; the fake-host regression that covers the same
+contract is named where it exists.
+
+| # | scenario | repro | expected evidence | status |
+| - | -------- | ----- | ----------------- | ------ |
+| 1 | **Hot disable** while an execution runs | Start a delegation, disable the bundle without restarting the process | New delegations refused (`PLUGIN_STOPPING`); running execution gets a durable `stopping` record (`stop.requestedBy: "shutdown"`); capacity and task ownership retained; native `subagent`/`subagent_fork` visible again; UI routes gone; no Lite tool/guard left | **unverified** (fake host: `tests/t09-lifecycle.test.js`, `t02-enforcement.test.js`) |
+| 2 | **Restart required** (host asks to restart to finish disabling) | Disable, accept the host's restart prompt, restart | Pre-restart waiting/queued work is `frozen` with reason `plugin-stopped`, gated behind Lead confirmation; running work is `stopping`; nothing auto-dispatches; after re-enable the Lead must confirm | **unverified** (fake host: `t09-lifecycle`, `t06-recovery`) |
+| 3 | **Upgrade failure** (validation rejects the new version) | Corrupt or bump the stored domain version so the open fails, then enable | Open rejected; nothing overwritten/auto-started; native entry untouched; failure surfaced with its real code through `capabilities()` and the state route `failure` block | **unverified** (fake host: `t09-lifecycle` storage-open and malformed-record cases) |
+| 4 | **Uninstall** | Remove the bundle and restart the host | Lite data kept (disable/uninstall never deletes user data); no Lite tool/guard/route/prompt section/timer left; native entry and native collaboration intact | **unverified** (fake host: `t09-lifecycle` repeated-cycle and guidance-retirement cases) |
+| 5 | **Reopen native history with a role** | After unload, open an old child session from native history and continue it | A live managed child keeps its captured grant (mask + agent-scoped guard) for the rest of that execution; a **cold** resume cannot be intercepted (see blocker B1) | **unverified**; live case partially covered by fake host (`t09-lifecycle` "cannot exceed its grant after unload") |
+| 6 | **Cold resume after unload** | With Lite unloaded, resume a *disposed* managed child through native history or a native message | No wider tool/skill grant than the recorded role | **unverified and release-blocking** (B1) |
+| 7 | **Client slots / accessibility** | Load the panel and settings page in the real client, switch theme, narrow the window, run with a keyboard and a screen reader | Panel and settings entry appear; no DOM/CSS leakage outside the Lite root; focus order and return; 44px touch targets; contrast; zh/en switching | **unverified** (T08 covered the contract and the pure view model only) |
+| 8 | **Capability missing** | Boot with `subagents`, `tools`, `storageDomain` or `connection` absent, or with a non-continuable spawn provider | Managed mode off, no tool/guard registered, native entry untouched, a notice naming the missing capability | **unverified** (fake host: `t01-agent`, `t06-capability`) |
+| 9 | **Teams guidance consistency** | Ask the Lead to delegate with Agent Teams enabled | The Lead's prompt does not tell it to use hidden `subagent`/`subagent_fork`; it names `Agent`/`AgentControl` and `member_name`/`list_agents` for owners; `team_task_*`, `send_message`, `list_agents`, `wait_agent` keep working | **partially verified**: Lite's own section is covered (`t09-lifecycle`), the **native** Teams section still names the hidden tools (B2) |
+| 10 | **Managed mode does not rerun work unconstrained** | Interrupt the process during creation/send/claim/result write, then restart | Possibly-executed work is gated and item-verified; no re-dispatch, no resend, no reclaim; a real success after a stop still counts as success | **unverified** (fake host: `t06-faults`, `t06-recovery`) |
+| 11 | **Repeated enable/disable** | Toggle the bundle 5+ times and restart between cycles | Exactly one tool registration, one managed guard, one role guard, two routes, at most one Lite timer; live children adopted, never double-restricted | **unverified** (fake host: `t09-lifecycle`) |
+
+## 4. Release blockers
+
+### B1 — Cold resume after unload cannot be intercepted (release-blocking)
+
+**Claim.** Once Lite is unloaded, a *cold* resume (a disposed child session restored
+by the host) cannot be given the recorded role grant by this plugin.
+
+**Why.** Per the verified host model recorded in the native-runtime research
+([global delegation research §9](research/global-delegation.md)) and the installed
+host sources:
+
+- `agent.ctx.tools.restrict` / `agent.ctx.tools.guard` are effects on the **Agent's
+  own fiber**. They hold for a **live** Agent after the plugin unloads (this build
+  keeps them and re-adopts them on re-enable), but a disposed Agent's scope is gone.
+- The host restores a cold session from its **saved preset definition**, not from
+  any plugin registration. A preset ID is a soft constraint that a user or another
+  plugin can change, and the shipped `dsh-subagent` only reapplies a historical
+  `toolFilter` from its own descriptor.
+- The host exposes no "post-restore, pre-step" hook that an unloaded plugin could
+  use, and an unloaded plugin has no fiber to register one on. Re-registering on
+  `agent/created` requires the plugin to be **loaded**, which contradicts "unload".
+
+**Consequence.** With Lite unloaded, a cold resume of a previously managed child
+gets whatever the host and its preset allow — potentially wider than its role. The
+spec (§9, §11) says such a combination *blocks the release*.
+
+**What this build does instead (and does not hide):**
+
+- Live managed children keep a hard constraint after unload: the agent-scoped mask,
+  the agent-scoped monotonic guard and the budget listeners stay on the Agent's
+  fiber, and the guard reads only the captured session (never plugin routing), so
+  it keeps denying. Verified by tests.
+- A **native wake of a still-loaded** plugin reattaches the recorded bounds
+  (`reattach` / `managedChildren`), so a wake path that stays inside the loaded
+  plugin can never widen a grant.
+- Cold resume is therefore only safe while Lite is **loaded** (its `sendMessage`
+  path revalidates the role, trust, model, project and task before dispatch) or for
+  sessions whose role happens to equal the host default.
+
+**Evidence in the suite.** `tests/t09-lifecycle.test.js` pins the gap explicitly:
+"a cold resume of a disposed managed child while unloaded is NOT constrained
+(documented release blocker B1)" asserts that the revived child sees `write` and
+`subagent` again, and that re-enabling Lite re-binds the recorded grant and
+installs the agent-scoped hard constraint. The test exists so the limitation is
+visible in CI rather than discovered in a live host.
+
+**Release decision.** Do not ship a build that claims "role hard constraints survive
+uninstall" without either (a) a supported host mechanism for post-restore
+restriction, or (b) a documented product statement that managed roles end at
+unload for cold sessions. Recorded as a blocker for T10.
+
+### B2 — Native Teams guidance still names the hidden creation tools (informational)
+
+The shipped Agent Teams prompt section tells the Lead to use names returned by
+`subagent` / `subagent_fork` as task owners. Managed mode hides both tools.
+
+This build adds its own `systemPrompt.section` (`subagent-lite:managed-entry`) that
+states the replacement entry (`Agent` / `AgentControl`), tells the Lead to use
+`member_name` or `list_agents` for owners, confirms native collaboration keeps
+working, and **retires when the plugin is unloaded** (verified by test). The native
+section is not modified — rewriting another plugin's prompt text is out of bounds.
+
+Residual risk: the Lead sees both statements and must reconcile them. Not
+release-blocking (the corrective text is adjacent and explicit), but verify in the
+formal-0.4.x acceptance run that the Lead actually uses `Agent`.
+
+## 4b. Cleanup scope (T09 review of T08)
+
+The spec requires three separate user actions, explicit blockers, and preservation
+of native facts. Verified in `tests/t09-lifecycle.test.js` and the T08 route suite:
+
+- **Actions.** `ended` removes only reviewed/ended Lite delegation records and
+  prunes their stale queue entries; `trust` removes only the selected project's
+  Lite trust rows; `all` wipes Lite rows (delegations, trees, counters, trust) for
+  the scoped trees/project. Each needs its own explicit `confirmed: true`.
+- **Scope.** The UI passes the selected project's accessible Lead trees and that
+  project; inaccessible trees are never counted, named, blocked on or removed.
+  Settings are configuration and are kept. `cleanupPlan()`/`runCleanup()` with no
+  scope cover all Lite rows (host API only).
+- **Blockers.** `all` refuses while any unresolved work (including a
+  `plugin-stopped` freeze or a `stopping` unload request), an unknown delivery,
+  or a required security association exists. `ended` and `trust` stay available
+  independently; `ended` still refuses records with unknown delivery or a security
+  association. `storage-unavailable` blocks too.
+- **Preservation.** Cleanup never touches native sessions, boards, task history or
+  role Markdown files; `native_preserved: true` is reported on every result.
+
+## 5. Degradation rules actually implemented
+
+| missing | behaviour |
+| ------- | --------- |
+| `tools` / `subagents` / `storageDomain` / a continuable spawn provider | managed mode off; no tool, guard, timer or prompt section registered; native entry untouched; the missing capability is named in the notice and in the degraded state payload |
+| `connection` (UI) | Lite tools keep working, no UI API is exposed, no route registered |
+| `agentTeams` | task binding is refused with an explicit code; plain work still available |
+| monitoring evidence (Watchdog) | notices only; `auto_stop_allowed: false`; no auto-stop |
+| UI slots | the panel enhancement is disabled; the settings entry is independent |
+| storage open / version mismatch / malformed record | managed mode off; **existing data is not overwritten**, nothing auto-starts, the native entry stays; the real error code and detail are surfaced |
+
+## 6. Reproducing everything in this document
+
+```bash
+npm test                                                          # full suite
+node --check client.js                                            # client entry parses
+npm run verify:compat -- --dsh <path to @deepseek-ai/dsh>          # matrix
+```
+
+The compatibility script exits non-zero when any candidate verdict differs from the
+expected matrix, so it is usable as a release gate in CI.

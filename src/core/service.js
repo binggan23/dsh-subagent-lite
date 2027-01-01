@@ -167,6 +167,10 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
   const blockedWorkReports = new Set()
   let tickCancel = null
   let disposed = false
+  /** False once the plugin starts stopping: no new delegation or continuation is accepted. */
+  let accepting = true
+  /** Summary of the one shutdown pass, exposed through the user API while it runs. */
+  let shutdownState = null
   let settingsCache = null
   /** Watchdog progress state per execution token (tree|delegation|execution). */
   const progressStates = new Map()
@@ -1544,6 +1548,188 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     return boundText(lines.join('\n'), LIMITS.NOTIFICATION_MAX)
   }
 
+  /**
+   * T09 shutdown pass (plugin unload / disable). Runs BEFORE any Lite
+   * registration is removed:
+   *  1. stop accepting new work (synchronously, `accepting=false`);
+   *  2. freeze waiting/queued work durably with an explicit reason and keep
+   *     the recovery evidence so the next start gates it behind the Lead;
+   *  3. request a safe stop for controllable Lite executions (persist stopping,
+   *     keep ownership and capacity; an interrupt acknowledgement is never end
+   *     evidence and a shutdown stop never triggers T05 task returns);
+   *  4. leave third-party/unrelated native work alone (only records in Lite's
+   *     own store with a child session are touched);
+   *  5. persist a `plugin-stopped` evidence entry on in-flight `starting`
+   *     records without inventing an outcome (T06 recovery classifies them).
+   *
+   * The pass is deliberately **non-blocking**: it never waits for a tree lock
+   * held by an in-flight operation and never awaits a host `interrupt`. A
+   * plugin unload can happen while a host call is hung; waiting for that call
+   * would make disable/uninstall hang behind it (or deadlock the host). Each
+   * record is one key, so its write is atomic; if an operation that was
+   * already in flight supersedes a write, the record is still `starting` or
+   * `running` and the next start recovery-gates it — nothing is dispatched
+   * after `accepting=false`.
+   * @param {{reason?: string}} [options] - `disabled` for unload/disable, `upgrade` for an upgrade window.
+   * @returns {Promise<object>} bounded summary (also exposed as `shutdownState`).
+   */
+  async function shutdown({ reason = 'disabled' } = {}) {
+    if (shutdownState !== null) return shutdownState
+    const state = {
+      reason,
+      at: now(),
+      frozen: [],
+      stopped: [],
+      stopping: [],
+      starting: [],
+      skipped: [],
+      failed: [],
+    }
+    shutdownState = state
+    accepting = false
+    let all
+    try {
+      all = await store.list(TABLES.delegations)
+    } catch (error) {
+      state.failed.push({ code: 'STORAGE_READ_FAILED', detail: describeError(error) })
+      log('warn', 'subagent-lite: could not list delegations while stopping', error)
+      return state
+    }
+    for (const record of all) {
+      if (record === null || typeof record !== 'object') continue
+      if (typeof record.treeId !== 'string' || record.treeId === '') continue
+      if (typeof record.delegationId !== 'string' || record.delegationId === '') continue
+      try {
+        await shutdownRecord(record, state, reason)
+      } catch (error) {
+        state.failed.push({ treeId: record.treeId, delegationId: record.delegationId, code: 'SHUTDOWN_RECORD_FAILED', detail: describeError(error) })
+      }
+    }
+    if (state.stopped.length > 0 || state.frozen.length > 0 || state.starting.length > 0) {
+      log('info', `subagent-lite: stopping (${reason}): froze ${state.frozen.length} waiting request(s), requested a stop for ${state.stopped.length} running execution(s), left ${state.starting.length} starting intent(s) for restart recovery, kept ownership and capacity until end evidence.`)
+    }
+    return state
+  }
+
+  async function shutdownRecord(record, state, reason) {
+    const treeId = record.treeId
+    const key = delegationKey(treeId, record.delegationId)
+    const detail = `subagent-lite stopped (${reason}); accepted work keeps its ownership and is not handed to an unconstrained native path`
+    if (record.status === STATUS.RUNNING) {
+      if (record.childSessionId === null || record.childSessionId === undefined) {
+        state.skipped.push({ treeId, delegationId: record.delegationId, status: record.status, why: 'no-child-session' })
+        await persistShutdownEvidence(record, key, treeId, record.delegationId, reason, state)
+        return
+      }
+      let caller = callersByTree.get(treeId)
+      if (caller === undefined && typeof host.treeCaller === 'function') {
+        try {
+          caller = await host.treeCaller(treeId)
+        } catch {
+          caller = undefined
+        }
+      }
+      if (caller === undefined) {
+        // Not controllable from this process: keep the running record and let
+        // the next start gate it as possibly executed.
+        state.skipped.push({ treeId, delegationId: record.delegationId, status: record.status, why: 'no-live-caller' })
+        await persistShutdownEvidence(record, key, treeId, record.delegationId, reason, state)
+        return
+      }
+      await requestShutdownStop({ record, key, caller, reason, state })
+      return
+    }
+    if (record.status === STATUS.STOPPING) {
+      state.stopping.push({ treeId, delegationId: record.delegationId, executionId: record.execution.id })
+      return
+    }
+    if (record.status === STATUS.STARTING) {
+      state.starting.push({ treeId, delegationId: record.delegationId })
+      await persistShutdownEvidence(record, key, treeId, record.delegationId, reason, state)
+      return
+    }
+    if (record.status === STATUS.PENDING_VALIDATION || record.status === STATUS.ACCEPTED
+      || record.status === STATUS.WAITING_DEPENDENCY || record.status === STATUS.WAITING_CAPACITY) {
+      const frozen = await freezeRecord(record, {
+        reason: 'plugin-stopped',
+        detail: `${detail}; the request was never dispatched and requires the Lead's explicit confirmation after Lite is enabled again`,
+        code: 'PLUGIN_STOPPED',
+      }, key)
+      state.frozen.push({ treeId, delegationId: record.delegationId, status: frozen.status })
+      return
+    }
+    if (record.status === STATUS.FROZEN) {
+      state.skipped.push({ treeId, delegationId: record.delegationId, status: record.status, why: 'already-frozen' })
+      return
+    }
+    // waiting-lead (a handoff already ended its execution) and terminal
+    // records need no stop request; ownership/evidence is already durable.
+  }
+
+  async function persistShutdownEvidence(record, key, treeId, delegationId, reason, state) {
+    const at = now()
+    const transitioned = applyTransition(record, {
+      to: record.status,
+      at,
+      reason: `plugin-stopped-${reason}`,
+      callerScope: 'lite',
+      evidence: { kind: 'plugin-stopped', ref: reason },
+    }).record
+    transitioned.shutdown = { reason, at }
+    transitioned.updatedAt = at
+    try {
+      await store.write(TABLES.delegations, key, transitioned)
+    } catch (error) {
+      state.failed.push({ treeId, delegationId, code: 'STORAGE_WRITE_FAILED', detail: describeError(error) })
+    }
+  }
+
+  /**
+   * Persist a shutdown stop request and ask the host to interrupt the child.
+   * The durable `stopping` transition is written first; the interrupt itself
+   * is fire-and-forget because unload must not wait on the host, and a failed
+   * or lost request is NOT reverted (the old process may be gone by the time
+   * it fails): the stopping record plus the preserved ownership is the
+   * evidence T06 reconciles on the next start. A successful interrupt is never
+   * end evidence, and this shutdown stop keeps task ownership (no T05 return).
+   */
+  async function requestShutdownStop({ record, key, caller, reason, state }) {
+    const treeId = record.treeId
+    const executionId = record.execution.id
+    const at = now()
+    const stopping = applyTransition(record, {
+      to: STATUS.STOPPING,
+      at,
+      reason: 'stop-requested',
+      callerScope: 'lite',
+      evidence: { kind: 'stop-requested', ref: executionId },
+    }).record
+    stopping.stop = { executionId, requestedAt: at, requestedBy: 'shutdown' }
+    stopping.waitReason = { kind: 'stop-pending', since: at }
+    stopping.shutdown = { reason, at }
+    stopping.updatedAt = at
+    try {
+      await store.write(TABLES.delegations, key, stopping)
+    } catch (error) {
+      state.failed.push({ treeId, delegationId: record.delegationId, code: 'STORAGE_WRITE_FAILED', detail: describeError(error) })
+      return
+    }
+    state.stopped.push({ treeId, delegationId: record.delegationId, executionId })
+    Promise.resolve()
+      .then(() => host.interrupt(caller, record.childSessionId, executionId))
+      .catch(error => log('warn', `subagent-lite: the shutdown stop request for ${record.delegationId} was not acknowledged; the durable stopping record and its ownership stay for restart reconciliation`, error))
+  }
+
+  /** Persisted records that still reference a child session (for enforcement reattach). */  async function managedChildRecords() {
+    let all
+    try {
+      all = await store.list(TABLES.delegations)
+    } catch {
+      return []
+    }
+    return all.filter(record => typeof record?.childSessionId === 'string' && record.childSessionId !== '')
+  }
+
   function dispose() {
     disposed = true
     for (const timer of reminderTimers.values()) {
@@ -2264,7 +2450,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
   // ---- pump ---------------------------------------------------------------
 
   function schedulePump(treeId) {
-    if (disposed) return
+    if (disposed || !accepting) return
     Promise.resolve()
       .then(() => pump(treeId))
       .catch(error => log('error', `subagent-lite: pump for tree ${treeId} failed`, error))
@@ -2277,13 +2463,13 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
   }
 
   async function pump(treeId) {
-    if (disposed) return
+    if (disposed || !accepting) return
     if (typeof treeId !== 'string' || treeId === '') return
     return withTreeLock(treeId, () => pumpLocked(treeId, {}))
   }
 
   async function pumpAll() {
-    if (disposed) return
+    if (disposed || !accepting) return
     let all
     try {
       all = await store.list(TABLES.delegations)
@@ -2429,8 +2615,19 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
    * ACTIVATION_LIMIT_REACHED is the admission authority; nothing is reserved
    * by hand. Revalidation happens before every dispatch.
    */
+  /**
+   * T09: a plugin that is being disabled/unloaded takes no new work. Reads and
+   * end-evidence settlement still finish; creation, continuation and dispatch
+   * are refused with an explicit code and no side effect.
+   */
+  function assertAccepting(action) {
+    if (accepting) return
+    const reason = shutdownState?.reason ?? 'disabled'
+    throw new LiteError('PLUGIN_STOPPING', `subagent-lite is stopping (${reason}); ${action} was refused. No delegation was created, queued or resumed, and no existing ownership was changed. Waiting work stays frozen for the next start, which requires Lead confirmation.`)
+  }
+
   async function pumpLocked(treeId, context = {}) {
-    if (disposed) return
+    if (disposed || !accepting) return
     if (!startupReconciled) await reconcileStartup()
     // Fail closed: without a successful classification of pre-restart work no
     // dispatch (queued or direct) is allowed.
@@ -2667,6 +2864,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
 
   async function createDelegation(rawArgs, caller, signal) {
     assertLead(caller, 'create delegations')
+    assertAccepting('creating a delegation')
     const args = validateAgentArgs(rawArgs)
     if (!startupReconciled) await reconcileStartup()
     if (!startupReconciled) {
@@ -4359,6 +4557,9 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     if (input.action === 'roles') return listRoles(caller)
     if (input.action === 'status') return delegationStatus(caller, input.delegationId)
     if (input.action === 'result') return delegationResult(caller, input.delegationId)
+    // Read-only actions stay available while the plugin is stopping; anything
+    // that could create, resume, restore or stop work is refused.
+    assertAccepting(`${input.action} delegations`)
     if (input.action === 'handoff') return handoff(input, caller, exec)
     if (input.action === 'resume') return resume(input, caller)
     if (input.action === 'cancel') return cancel(input, caller)
@@ -7663,6 +7864,14 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     updateSettings,
     waitingStates,
     dispose,
+    shutdown,
+    managedChildRecords,
+    get shutdownState() {
+      return shutdownState
+    },
+    isAccepting() {
+      return accepting
+    },
     userCancelQueued,
     userStopExecution,
     uiTreeView,
