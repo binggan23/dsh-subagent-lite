@@ -126,6 +126,15 @@ const CONTROL_PARAMETERS = {
       type: 'string',
       description: 'resume: the Lead decision replying to a handoff question, or the new instruction for a cold resume of the same child session.',
     },
+    delegation_ids: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'resume: batch-confirm provably-unstarted requests after a restart. Only requests whose recovery category is "unstarted" (no dispatch evidence) are accepted; anything that may have executed is rejected and must be verified item by item with delegation_id and confirm:true. Each confirmed request is revalidated and re-enters the ready queue with a new ready time.',
+    },
+    confirm: {
+      type: 'boolean',
+      description: 'resume: the Lead confirms that an individual recovery record classified "possibly-executed" was checked against native evidence (member/session, run, task owner and revision). Required for that category; never resends or recreates automatically.',
+    },
   },
 }
 
@@ -181,6 +190,13 @@ const CONTROL_OUTPUT_SCHEMA = {
     task_blocks: { type: 'array', items: { type: 'object' } },
     task_claim: { type: 'object' },
     failure_kind: { type: 'string' },
+    delegation_ids: { type: 'array', items: { type: 'string' } },
+    confirmed: { type: 'array', items: { type: 'object' } },
+    recovery: { type: 'object' },
+    recovery_run_id: { type: 'string' },
+    recovery_category: { type: 'string' },
+    capabilities: { type: 'object' },
+    notices: { type: 'array', items: { type: 'object' } },
   },
 }
 

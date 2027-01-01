@@ -37,3 +37,20 @@ export function notificationText(note) {
     .map(block => block.text)
     .join('\n')
 }
+
+/**
+ * Simulate a process restart: unload the plugin (listeners, timers, tools are
+ * released) and apply it again over the same fake host, so the durable store
+ * and the native host facts survive while all in-memory Lite state is lost.
+ */
+export async function restart(host) {
+  await host.dispose()
+  const { apply } = await import('../index.js')
+  await apply(host.ctx)
+  return host
+}
+
+/** Let queued microtasks/promises drain so "nothing happened" assertions are real. */
+export async function settle(turns = 6) {
+  for (let index = 0; index < turns; index++) await new Promise(resolve => setImmediate(resolve))
+}
