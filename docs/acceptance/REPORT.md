@@ -22,8 +22,9 @@ loader).
 - Result: **30 pass, 0 fail, 6 unverified parts recorded with reasons.** Every
   unverified part is a live-host/live-client or formal-0.4.x behaviour; none is
   counted as a pass.
-- Full suite: **425 tests pass** (390 existing + 30 T10 scenarios + 1 T10
-  regression test + 4 evidence-contract tests in `tests/t10-evidence.test.js`);
+- Full suite at the final review-fix head: **446 tests pass** (the T10 suite
+  itself is 35 tests: 30 scenarios + 1 regression test + 4 evidence-contract
+  tests in `tests/t10-evidence.test.js`);
   `node --check client.js` passes; compatibility matrix re-run passes.
 
 Each evidence record carries: scenario id, host version/kind, client, tree,
@@ -193,7 +194,8 @@ host: none was installed, so every behavioural item is unverified for formal
 - **What passes (fake host, real plugin code, 0.4.0-rc.2 research
   environment):** all 19 end-to-end scenarios, the cross-module walkthrough,
   the failure branch, the cancellation/reassignment branch and all eight
-  failure-regression groups — 30/30 reachable pass conditions, 421 tests.
+  failure-regression groups — 30/30 reachable pass conditions (446 tests in the
+  full suite at the final review-fix head).
   Cost/runtime measurements and the manifest compatibility matrix pass. The
   plugin does not leak role bodies into the Lead context, its role list stays
   bounded at 100 roles, it makes no model call for discovery, arms no timer
@@ -212,7 +214,7 @@ host: none was installed, so every behavioural item is unverified for formal
 ## Reproduce
 
 ```bash
-npm test                                       # 425 tests (390 existing + 35 T10)
+npm test                                       # 446 tests at the final review-fix head
 node --check client.js                         # client entry parses
 npm run verify:compat -- --dsh <DSH installation>
 npm run acceptance                             # suite + evidence + compat + measurement checks
