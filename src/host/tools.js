@@ -195,6 +195,8 @@ const CONTROL_OUTPUT_SCHEMA = {
     recovery: { type: 'object' },
     recovery_run_id: { type: 'string' },
     recovery_category: { type: 'string' },
+    capabilities: { type: 'object' },
+    notices: { type: 'array', items: { type: 'object' } },
   },
 }
 

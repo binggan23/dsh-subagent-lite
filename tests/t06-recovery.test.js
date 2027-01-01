@@ -110,3 +110,85 @@ test('a confirmed unstarted request whose role or project no longer validates st
   assert.equal(record.frozen.reason, 'project-changed')
   assert.equal(record.recovery.state, 'pending-confirmation', 'a failed revalidation does not count as confirmation')
 })
+
+test('a frozen delegation still requires Lead confirmation after a restart and revalidates', async () => {
+  const host = await loadedHost({ capacityLimit: 1, manualTime: true })
+  const root = host.root
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'holder' }, root)
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'queued' }, root)
+  host.setProjectRoot('/fake/other-project')
+  host.clock.advance(5 * 60 * 1000)
+  await host.waitFor(() => recordOf(host, 'd-2').status === 'frozen')
+  assert.equal(recordOf(host, 'd-2').frozen.reason, 'project-changed')
+
+  await restart(host)
+  const freshRoot = host.root
+  const status = await host.callTool('AgentControl', { action: 'status', delegation_id: 'd-2' }, freshRoot)
+  assert.equal(status.delegation.status, 'frozen')
+  assert.equal(status.delegation.recovery.category, 'unstarted')
+  assert.equal(status.delegation.recovery.state, 'pending-confirmation')
+  assert.equal(host.facts().startCalls, 2, 'the restart does not start the frozen request')
+
+  // The condition still holds: confirmation is refused and it stays frozen.
+  await assert.rejects(
+    host.callTool('AgentControl', { action: 'resume', delegation_id: 'd-2' }, freshRoot),
+    (error) => {
+      assert.equal(error.code, 'PROJECT_CHANGED')
+      return true
+    },
+  )
+  assert.equal(recordOf(host, 'd-2').status, 'frozen', 'a failed revalidation stays frozen')
+  assert.equal(recordOf(host, 'd-2').recovery.state, 'pending-confirmation')
+
+  host.setProjectRoot('/fake/project')
+  const confirmed = await host.callTool('AgentControl', { action: 'resume', delegation_id: 'd-2' }, freshRoot)
+  assert.equal(confirmed.status, 'waiting-capacity', 'capacity is still held, so it queues with a new ready time')
+  assert.equal(recordOf(host, 'd-2').recovery.state, 'confirmed')
+})
+
+test('a cleared pending payload is reported and never reconstructed or dispatched', async () => {
+  const host = await loadedHost({ capacityLimit: 1 })
+  const root = host.root
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'holder' }, root)
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'queued' }, root)
+  await restart(host)
+  const freshRoot = host.root
+  // Simulate a lost pending payload copy (task text gone, no task id).
+  const map = host.storage.tableMap('delegations')
+  const key = `${freshRoot.id}__d-2`
+  const stored = structuredClone(map.get(key))
+  stored.task.text = null
+  map.set(key, stored)
+  const before = host.facts()
+
+  await assert.rejects(
+    host.callTool('AgentControl', { action: 'resume', delegation_ids: ['d-2'] }, freshRoot),
+    (error) => {
+      assert.equal(error.code, 'PAYLOAD_UNAVAILABLE')
+      assert.match(error.message, /not be reconstructed|not be guessed|cleared/i)
+      return true
+    },
+  )
+  assert.deepEqual(host.facts(), before, 'nothing was created or changed')
+  assert.equal(recordOf(host, 'd-2').status, 'waiting-capacity')
+  assert.equal(recordOf(host, 'd-2').recovery.state, 'pending-confirmation')
+})
+
+test('repeated restarts neither notify nor duplicate listeners and keep work gated', async () => {
+  const host = await loadedHost({ capacityLimit: 1, manualTime: true })
+  const root = host.root
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'holder' }, root)
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'queued' }, root)
+  const notificationsBefore = host.notifications.length
+  const toolsBefore = host.toolNames().sort()
+  for (let round = 0; round < 3; round++) {
+    await restart(host)
+    assert.equal(recordOf(host, 'd-2').recovery.state, 'pending-confirmation', `round ${round}: still gated`)
+  }
+  assert.equal(host.notifications.length, notificationsBefore, 'no recovery notice or duplicate result was sent')
+  assert.equal(host.scheduler.pendingCount(), 0, 'no timer is armed for gated work at startup')
+  assert.deepEqual(host.toolNames().sort(), toolsBefore, 'tool registrations are not duplicated')
+  assert.equal(host.guardCount(), 2, 'guards are not duplicated')
+  assert.equal(host.startCalls.length, 2, 'no restart dispatched pending work')
+  assert.equal(host.activations.length, 1, 'the holder is the only native child')
+})

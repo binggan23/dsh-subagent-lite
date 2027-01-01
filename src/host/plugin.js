@@ -827,6 +827,83 @@ function installManagedMode(ctx, logger) {
   }, 'subagent-lite:managed-mode')
 }
 
+
+/**
+ * Bounded host capability/notice snapshot. Critical capabilities gate managed
+ * mode entirely; optional capabilities only disable their enhancement and are
+ * surfaced as notices. `auto_stop_allowed` is false whenever monitoring signals
+ * are insufficient (T07 consumes this flag).
+ */
+function buildCapabilitySnapshot(ctx, runtime = {}) {
+  const tools = readService(ctx, 'tools')
+  const subagents = readService(ctx, 'subagents')
+  const storageDomain = readService(ctx, 'storageDomain')
+  const teams = readService(ctx, 'agentTeams')
+  const seam = readService(ctx, 'liteOptionalCapabilities')
+  const spawn = subagents !== undefined && subagents !== null && typeof subagents.getProvider === 'function'
+    ? subagents.getProvider(SPAWN_PROVIDER)
+    : undefined
+  const subagentsOk = subagents !== undefined && subagents !== null
+    && typeof subagents.startActivation === 'function'
+    && typeof subagents.getProvider === 'function'
+    && spawn?.continuable === true
+  const toolBoundaryOk = tools !== undefined && tools !== null
+    && typeof tools.register === 'function'
+    && typeof tools.guard === 'function'
+    && typeof tools.restrict === 'function'
+  const storageOk = runtime.storageOpened === true
+    && storageDomain !== undefined && storageDomain !== null && typeof storageDomain.open === 'function'
+  const teamsOk = teams !== undefined && teams !== null && typeof teams.getTask === 'function'
+  const uiOk = seam?.uiSlots !== false
+  const monitoringOk = seam?.monitoring !== false
+
+  const critical = [
+    { id: 'subagents', ok: subagentsOk, detail: subagentsOk ? 'subagent service with a continuable spawn provider is available' : 'the host subagents service or its continuable spawn provider is unavailable' },
+    { id: 'tool-boundary', ok: toolBoundaryOk, detail: toolBoundaryOk ? 'tool registration, restrictions and guards are available' : 'runtime tool restrictions/guards are unavailable' },
+    { id: 'storage', ok: storageOk, detail: storageOk ? 'Lite storage is open' : 'reliable Lite storage is not open' },
+  ]
+  const optional = [
+    { id: 'teams', ok: teamsOk, detail: teamsOk ? 'native Agent Teams is available' : 'native Agent Teams is unavailable; task-bound delegations are disabled' },
+    { id: 'ui-slots', ok: uiOk, detail: uiOk ? 'the panel/settings UI enhancement is enabled' : 'UI slots are unavailable; only the UI enhancement is disabled' },
+    { id: 'monitoring', ok: monitoringOk, detail: monitoringOk ? 'monitoring signals are available' : 'monitoring signals are insufficient; auto-stop must stay disabled' },
+  ]
+  const notices = []
+  if (!subagentsOk) notices.push({ code: 'CAPABILITY_SUBAGENTS_UNAVAILABLE', severity: 'error', capability: 'subagents', message: 'Managed delegation is off because the host subagent service or its continuable provider is unavailable; the native delegation entry is unchanged.' })
+  if (!toolBoundaryOk) notices.push({ code: 'CAPABILITY_TOOL_BOUNDARY_UNAVAILABLE', severity: 'error', capability: 'tool-boundary', message: 'Managed delegation is off because runtime tool restrictions/guards are unavailable; the native delegation entry is unchanged.' })
+  if (!storageOk) notices.push({ code: 'CAPABILITY_STORAGE_UNAVAILABLE', severity: 'error', capability: 'storage', message: 'Managed delegation is off because reliable Lite storage could not be opened; the native delegation entry is unchanged.' })
+  if (!teamsOk) notices.push({ code: 'TEAMS_UNAVAILABLE', severity: 'warning', capability: 'teams', message: 'Native Agent Teams is unavailable; task-bound delegations are disabled, ordinary delegations still work.' })
+  if (!uiOk) notices.push({ code: 'UI_SLOTS_UNAVAILABLE', severity: 'warning', capability: 'ui-slots', message: 'The host UI slots for the Lite panel/settings are missing; only that enhancement is disabled.' })
+  if (!monitoringOk) notices.push({ code: 'MONITORING_SIGNALS_INSUFFICIENT', severity: 'warning', capability: 'monitoring', message: 'Monitoring signals are insufficient; Watchdog auto-stop must stay disabled (autoStopAllowed=false).' })
+  const allCritical = critical.every(item => item.ok === true)
+  return {
+    checkedAt: Date.now(),
+    mode: allCritical ? 'managed' : 'degraded',
+    critical,
+    optional,
+    notices: notices.slice(0, 8),
+    autoStopAllowed: allCritical && monitoringOk,
+  }
+}
+
+/** Bounded, snake_case public view of a capability snapshot (host user API). */
+function capabilityPublicView(snapshot) {
+  if (snapshot === null || snapshot === undefined) return undefined
+  const item = entry => ({ id: entry.id, ok: entry.ok === true, detail: typeof entry.detail === 'string' ? entry.detail : '' })
+  return {
+    mode: snapshot.mode,
+    checked_at: snapshot.checkedAt ?? null,
+    critical: (snapshot.critical ?? []).slice(0, 8).map(item),
+    optional: (snapshot.optional ?? []).slice(0, 8).map(item),
+    auto_stop_allowed: snapshot.autoStopAllowed === true,
+    notices: (snapshot.notices ?? []).slice(0, 8).map(notice => ({
+      code: notice.code,
+      severity: notice.severity ?? 'warning',
+      ...(notice.capability === undefined ? {} : { capability: notice.capability }),
+      message: typeof notice.message === 'string' ? notice.message : '',
+    })),
+  }
+}
+
 /**
  * Apply the plugin: activate managed mode only when every critical capability
  * is present; otherwise register nothing so the native entry stays available.
@@ -855,8 +932,24 @@ export async function apply(ctx, config = {}) {
   if (storageDomain === undefined || typeof storageDomain.open !== 'function') {
     problems.push('host storageDomain service')
   }
+  const provideDegraded = (runtime = { storageOpened: false }) => {
+    const snapshot = buildCapabilitySnapshot(ctx, runtime)
+    const view = capabilityPublicView(snapshot)
+    const degraded = {
+      degraded: true,
+      capabilities: async () => view,
+      notices: async () => view.notices,
+    }
+    try {
+      ctx.effect(() => ctx.provide('subagentLite', degraded), 'subagent-lite:degraded-api')
+    } catch (error) {
+      warn(logger, 'subagent-lite: could not expose the degraded capability notice', error)
+    }
+    return snapshot
+  }
   if (problems.length > 0) {
     warn(logger, `subagent-lite: managed mode is off because the host lacks critical capabilities: ${problems.join(', ')}. The native delegation entry is unchanged.`)
+    provideDegraded()
     return
   }
 
@@ -865,6 +958,7 @@ export async function apply(ctx, config = {}) {
     storage = await openLiteStorage(storageDomain)
   } catch (error) {
     warn(logger, `subagent-lite: managed mode is off because reliable storage could not be opened: ${describeError(error)}. The native delegation entry is unchanged.`)
+    provideDegraded()
     return
   }
   // The plugin may have been unloaded while storage was opening.
@@ -880,7 +974,7 @@ export async function apply(ctx, config = {}) {
       ?? readService(ctx, 'roleFs')
       ?? createRoleFileSystem()
     const catalog = createRoleCatalog({ store: storage.port, rolesFs: roleFs, clock: { now: () => Date.now() } })
-    const runtime = {}
+    const runtime = { storageOpened: true }
     const hostPort = createHostPort(ctx, runtime)
     const projectRootOf = (caller, signal) => hostPort.projectRoot(caller, signal)
     let enforcement
@@ -923,6 +1017,7 @@ export async function apply(ctx, config = {}) {
     // Restart recovery: classify persisted work and gate it behind the Lead.
     // Nothing is auto-dispatched or auto-continued here.
     await service.reconcileOnStartup()
+    await service.setCapabilities(buildCapabilitySnapshot(ctx, runtime))
     runtime.onTaskAuthorizationLost = (info) => {
       Promise.resolve()
         .then(() => service.noteTaskAuthorizationLost(info))
@@ -963,6 +1058,19 @@ export async function apply(ctx, config = {}) {
         if (typeof offSession === 'function') offSession()
       }
     }, 'subagent-lite:native-evidence'))
+    registered.push(ctx.effect(() => {
+      const refresh = () => {
+        Promise.resolve()
+          .then(() => service.setCapabilities(buildCapabilitySnapshot(ctx, runtime)))
+          .catch(error => warn(logger, 'subagent-lite: could not refresh the capability snapshot', error))
+      }
+      const offRemoved = ctx.on('subagent/provider-removed', refresh, { global: true })
+      const offAdded = ctx.on('subagent/provider-added', refresh, { global: true })
+      return () => {
+        if (typeof offRemoved === 'function') offRemoved()
+        if (typeof offAdded === 'function') offAdded()
+      }
+    }, 'subagent-lite:capabilities'))
     registered.push(installManagedMode(ctx, logger))
     registered.push(ctx.effect(() => () => storage.close(), 'subagent-lite:storage'))
     registered.push(ctx.effect(() => () => service.dispose(), 'subagent-lite:timers'))
@@ -989,6 +1097,8 @@ export async function apply(ctx, config = {}) {
       },
       getSettings: async () => service.getSettings(),
       updateSettings: async (patch) => service.updateSettings(patch),
+      capabilities: async () => service.getCapabilities(),
+      notices: async () => service.getCapabilities()?.notices ?? [],
     }
     registered.push(ctx.effect(() => ctx.provide('subagentLite', userApi), 'subagent-lite:user-api'))
     registered.push(ctx.effect(() => ctx.provide('subagentLiteService', service), 'subagent-lite:service'))

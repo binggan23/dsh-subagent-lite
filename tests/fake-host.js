@@ -1486,6 +1486,7 @@ export function createFakeHost(options = {}) {
     liteRoleFs,
     liteClock: clock,
     liteScheduler: scheduler,
+    ...(options.optionalCapabilities === undefined ? {} : { liteOptionalCapabilities: { ...options.optionalCapabilities } }),
     liteSessionFacts: {
       sessionFacts(id) {
         const runs = runsByChild.get(id) ?? []
@@ -1826,7 +1827,17 @@ export function createFakeHost(options = {}) {
       throw new Error('fake-host: waitFor condition was not reached')
     },
     setProvider(next) {
+      const previous = provider
       provider = next
+      if (previous !== null && previous !== undefined
+        && (next === null || next === undefined || next.name !== previous.name)) {
+        emit('subagent/provider-removed', previous)
+      }
+      if (next !== null && next !== undefined
+        && (previous === null || previous === undefined || previous.name !== next.name)) {
+        emit('subagent/provider-added', next)
+      }
+      return host
     },
     async dispose() {
       if (disposed) return

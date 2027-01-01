@@ -103,6 +103,10 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
   }
   /** Set once the startup recovery classification over persisted work has run. */
   let startupReconciled = false
+  /** Latest bounded host capability/notice snapshot (set by the host adapter). */
+  let capabilitySnapshot = null
+  /** Trees already told about a capability loss (bounded one-shot dedupe). */
+  const capabilityLossNotified = new Set()
   const notified = new Set()
   /** Foreground waiters keyed by tree/delegation/execution. */
   const waiters = new Map()
@@ -876,6 +880,92 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     }
   }
 
+
+  // ---- capability / notice snapshot (T06) --------------------------------
+
+  function capabilityView(snapshot) {
+    if (snapshot === null || snapshot === undefined) return undefined
+    return {
+      mode: snapshot.mode,
+      checked_at: snapshot.checkedAt ?? null,
+      critical: (snapshot.critical ?? []).slice(0, 8).map(item => ({ id: item.id, ok: item.ok === true, detail: typeof item.detail === 'string' ? item.detail.slice(0, 240) : '' })),
+      optional: (snapshot.optional ?? []).slice(0, 8).map(item => ({ id: item.id, ok: item.ok === true, detail: typeof item.detail === 'string' ? item.detail.slice(0, 240) : '' })),
+      auto_stop_allowed: snapshot.autoStopAllowed === true,
+      notices: (snapshot.notices ?? []).slice(0, 8).map(notice => ({
+        code: notice.code,
+        severity: notice.severity ?? 'warning',
+        ...(notice.capability === undefined ? {} : { capability: notice.capability }),
+        message: typeof notice.message === 'string' ? notice.message.slice(0, 240) : '',
+      })),
+    }
+  }
+
+  async function handleCapabilityLoss(snapshot) {
+    if (disposed) return
+    const lost = (snapshot.critical ?? []).filter(item => item.ok !== true).map(item => item.id)
+    if (lost.length === 0) return
+    const notice = (snapshot.notices ?? []).find(item => item.capability !== undefined && lost.includes(item.capability))
+      ?? (snapshot.notices ?? [])[0]
+    const code = notice?.code ?? 'CAPABILITY_LOST'
+    const detail = typeof notice?.message === 'string' ? notice.message : 'a critical host capability is unavailable'
+    let all
+    try {
+      all = await store.list(TABLES.delegations)
+    } catch {
+      return
+    }
+    const treeIds = new Set(all.map(record => record.treeId))
+    for (const treeId of treeIds) {
+      await withTreeLock(treeId, async () => {
+        const records = await readDelegations(treeId)
+        for (const record of records) {
+          if (record.status !== STATUS.WAITING_CAPACITY && record.status !== STATUS.WAITING_DEPENDENCY) continue
+          if (record.recovery !== undefined && record.recovery !== null && record.recovery.state !== 'confirmed' && record.recovery.state !== 'restored') continue
+          if (record.status === STATUS.WAITING_CAPACITY || record.status === STATUS.WAITING_DEPENDENCY) {
+            await freezeRecord(record, {
+              reason: 'capability-lost',
+              detail: `accepted managed work was paused because ${detail}`,
+              code,
+            }, delegationKey(treeId, record.delegationId))
+          }
+        }
+        const token = `${treeId}|${lost.join(',')}`
+        if (capabilityLossNotified.has(token)) return
+        capabilityLossNotified.add(token)
+        let caller = callersByTree.get(treeId)
+        if (caller === undefined && typeof host.treeCaller === 'function') {
+          try {
+            caller = await host.treeCaller(treeId)
+          } catch {
+            caller = undefined
+          }
+        }
+        if (caller === undefined) return
+        const text = boundText(
+          `[subagent-lite] A critical host capability is no longer available (${lost.join(', ')}): ${detail} New delegations are rejected and accepted waiting work was frozen; already-accepted work is not handed to an unconstrained native path. Restore the capability and confirm each affected delegation with AgentControl resume.`,
+          LIMITS.NOTIFICATION_MAX,
+        )
+        try {
+          await host.notifyLead(caller, text)
+        } catch (error) {
+          log('warn', 'subagent-lite: could not deliver the capability-loss notice', error)
+        }
+      })
+    }
+  }
+
+  async function setCapabilities(snapshot) {
+    capabilitySnapshot = snapshot === null || snapshot === undefined ? null : structuredClone(snapshot)
+    if (capabilitySnapshot !== null && capabilitySnapshot.critical !== undefined && capabilitySnapshot.critical.some(item => item.ok !== true)) {
+      await handleCapabilityLoss(capabilitySnapshot)
+    }
+    return capabilityView(capabilitySnapshot)
+  }
+
+  function getCapabilities() {
+    return capabilityView(capabilitySnapshot)
+  }
+
   // ---- settings -----------------------------------------------------------
 
   function publicSettings(record) {
@@ -1404,6 +1494,9 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     }
     if (code === 'FORK_UNAVAILABLE') {
       return { reason: 'fork-unavailable', detail: describeError(error), code }
+    }
+    if (code === 'CAPABILITY_UNAVAILABLE' || code === 'MODEL_OVERRIDE_UNAVAILABLE') {
+      return { reason: 'capability-lost', detail: describeError(error), code }
     }
     return { reason: 'authorization-lost', detail: describeError(error), code }
   }
@@ -2126,10 +2219,11 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         continue
       }
       if (isRecoveryGated(record)) {
-        // Pre-restart work never dispatches before the Lead confirms it. The
-        // FIFO head is held (not skipped ahead of) and does not block forever:
-        // confirmed records are moved behind gated ones on confirmation.
-        break
+        // Pre-restart work never dispatches before the Lead confirms it. It is
+        // not dispatchable, so it leaves the FIFO without blocking new work;
+        // confirmation re-adds it with a fresh ready time.
+        await removeQueueEntry(treeId, head.delegationId)
+        continue
       }
       const isResume = record.childSessionId !== null && record.childSessionId !== undefined
       if (isResume && (record.resumeQueue ?? []).length === 0) {
@@ -5379,12 +5473,18 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         }
         throw new LiteError('DELEGATION_NOT_FOUND', `No delegation ${delegationId} exists in this agent tree. Use AgentControl {"action":"status"} to list this tree's delegations.`)
       }
-      return {
+      const view = {
         action: 'status',
         state: 'ok',
         delegation: statusView(record),
         message: `Delegation ${delegationId} is ${record.status}; next: ${nextActorOf(record.status)}.`,
       }
+      const capabilities = capabilityView(capabilitySnapshot)
+      if (capabilities !== undefined) {
+        view.capabilities = capabilities
+        view.notices = capabilities.notices
+      }
+      return view
     }
     let all
     try {
@@ -5395,7 +5495,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     const inTree = all.filter(record => record.treeId === treeId)
     inTree.sort((a, b) => delegationNumber(b.delegationId) - delegationNumber(a.delegationId))
     const shown = inTree.slice(0, LIMITS.STATUS_LIST_MAX)
-    return {
+    const listView = {
       action: 'status',
       state: 'ok',
       delegations: shown.map(statusView),
@@ -5405,6 +5505,12 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         ? 'No delegations exist in this agent tree yet.'
         : `${inTree.length} delegation(s) in this tree${inTree.length > shown.length ? `; showing the newest ${shown.length}` : ''}.`,
     }
+    const capabilities = capabilityView(capabilitySnapshot)
+    if (capabilities !== undefined) {
+      listView.capabilities = capabilities
+      listView.notices = capabilities.notices
+    }
+    return listView
   }
 
   async function delegationResult(caller, delegationId) {
@@ -5934,6 +6040,8 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     createDelegation,
     control,
     reconcileOnStartup: reconcileStartup,
+    setCapabilities,
+    getCapabilities,
     planContinuation,
     noteNativeStart,
     noteNativeEnd,
