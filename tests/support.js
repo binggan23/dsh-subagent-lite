@@ -31,6 +31,25 @@ export async function expectLiteError(action, code, pattern) {
   })
 }
 
+/**
+ * Lead notifications recorded by the fake host, split by producer. T07 adds
+ * Watchdog alerts and stop escalations, which are distinct from the wait
+ * reminders T04 asserts on.
+ */
+export function noticesMatching(host, pattern) {
+  return host.notifications.filter(note => pattern.test(notificationText(note)))
+}
+
+/** Wake queue reminders (capacity/dependency wait), excluding Watchdog notices. */
+export function reminders(host) {
+  return host.notifications.filter(note => /has been waiting for/i.test(notificationText(note)))
+}
+
+/** Watchdog alerts and stop escalations. */
+export function watchdogNotices(host) {
+  return host.notifications.filter(note => /Watchdog|Stop escalation/i.test(notificationText(note)))
+}
+
 export function notificationText(note) {
   return note.message.content
     .filter(block => block.type === 'text' && typeof block.text === 'string')

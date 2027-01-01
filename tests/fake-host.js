@@ -158,6 +158,8 @@ export function createFakeHost(options = {}) {
   }
   const signal = new AbortController().signal
   let callSeq = 0
+  let toolCallSeq = 0
+  let pauseSeq = 0
   let childSeq = 0
   let rootSeq = 0
   let pendingHold = null
@@ -518,6 +520,7 @@ export function createFakeHost(options = {}) {
     } catch (error) {
       throw new Error(`fake-host: tool "${name}" returned a value outside its output schema: ${error.message}`)
     }
+    if (agent !== undefined) dispatch('tools/result', [exec, { ok: true }], agent.id)
     return value
   }
 
@@ -578,6 +581,39 @@ export function createFakeHost(options = {}) {
     }
     emitSessionEvent(agent, 'step/end', { turn: agent.turn, step })
     return { entered: true, decision, step }
+  }
+
+  /** Emit one Lead model step (step/start + step/end) on the tree root session. */
+  function leadStep(agent = rootList[0]) {
+    if (agent === undefined || agent === null) throw new Error('fake-host: no root agent for a Lead step')
+    agent.turn = agent.turn ?? 1
+    const step = (agent.step ?? 0) + 1
+    agent.step = step
+    emitSessionEvent(agent, 'step/start', { turn: agent.turn, step })
+    emitSessionEvent(agent, 'step/end', { turn: agent.turn, step })
+    return step
+  }
+
+  /** Dispatch a child tool call without a result yet (a long-running tool). */
+  function startToolCall(agent, name, { callId = `tool-${agent.id}-${++toolCallSeq}`, step = agent.step ?? 1, turn = agent.turn ?? 1 } = {}) {
+    emitSessionEvent(agent, 'tool/call', { turn, step, callId, name, arguments: '{}' })
+    return { callId, name }
+  }
+
+  /** Deliver the result of a previously dispatched tool call. */
+  function finishToolCall(agent, callId, { name } = {}) {
+    emitSessionEvent(agent, 'tool/result', { turn: agent.turn ?? 1, step: agent.step ?? 1, message: { role: 'tool', callId, ...(name === undefined ? {} : { name }) } })
+  }
+
+  /** Emit a host `agent/paused` wait (approval or user answer) for an agent. */
+  function pauseAgent(agent, id = `pause-${++pauseSeq}`) {
+    emit('agent/paused', { agent, id })
+    return id
+  }
+
+  /** Emit the paired `agent/resumed` for a pause. */
+  function resumeAgent(agent, id) {
+    emit('agent/resumed', { agent, id, cancelled: false })
   }
 
   function settleChild(child, result) {
@@ -1714,6 +1750,11 @@ export function createFakeHost(options = {}) {
       interruptFailure = error instanceof Error ? error : hostError('SubagentError', 'HOST_ERROR', String(error))
     },
     callToolBypassingMask,
+    leadStep,
+    startToolCall,
+    finishToolCall,
+    pauseAgent,
+    resumeAgent,
     setRoleFile(source, fileName, text, { projectRoot: root = projectRoot } = {}) {
       const dir = roleDirOf(source, root)
       let files = roleFiles.get(dir)

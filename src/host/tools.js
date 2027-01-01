@@ -192,6 +192,12 @@ const CONTROL_OUTPUT_SCHEMA = {
     failure_kind: { type: 'string' },
     delegation_ids: { type: 'array', items: { type: 'string' } },
     confirmed: { type: 'array', items: { type: 'object' } },
+    retention: { type: 'object' },
+    watchdog: { type: 'object' },
+    stop_requested_by: { type: 'string' },
+    stop_escalated_at: { type: 'number' },
+    stop_escalated_execution_id: { type: 'string' },
+    reclaimed_total: { type: 'integer' },
     recovery: { type: 'object' },
     recovery_run_id: { type: 'string' },
     recovery_category: { type: 'string' },
@@ -242,6 +248,30 @@ function renderDelegationLine(item) {
   return parts.join('; ')
 }
 
+function renderRetentionLines(retention) {
+  if (retention === undefined || retention === null) return []
+  const lines = [`Retention: ${retention.state}`]
+  if (retention.remaining_lead_steps !== undefined && retention.remaining_lead_steps !== null) {
+    lines[0] += `; ${retention.remaining_lead_steps} more Lead step(s) of the minimum ${retention.min_lead_steps ?? 0} outstanding`
+  }
+  if (retention.reviewed === true) lines[0] += `; reviewed by ${retention.review_kind ?? 'lead'}`
+  else lines[0] += '; the Lead must accept or close it'
+  lines[0] += '.'
+  return lines
+}
+
+function renderWatchdogLines(watchdog, view) {
+  if (watchdog === undefined || watchdog === null) return []
+  const lines = []
+  if (watchdog.alert !== undefined) {
+    lines.push(`Watchdog alert: ${watchdog.alert.kind}${watchdog.alert.tool !== undefined ? ` (${watchdog.alert.tool})` : ''}; one alert per anomaly until real progress.`)
+  }
+  if (watchdog.wait !== undefined) lines.push(`Watchdog excluded wait: ${watchdog.wait}.`)
+  if (view?.stop_requested_by === 'watchdog') lines.push('The Watchdog requested this stop; it is not end evidence by itself.')
+  if (watchdog.stop_escalated_at !== undefined) lines.push(`Stop escalation reminder sent at ${watchdog.stop_escalated_at}; it is not end evidence.`)
+  return lines
+}
+
 function renderControlReceipt(_args, value) {
   const lines = []
   if (value.action === 'roles') {
@@ -265,8 +295,10 @@ function renderControlReceipt(_args, value) {
       for (const block of value.delegation.task_blocks ?? []) {
         lines.push(`Blocked old work on ${block.taskId}: ${block.reason}.`)
       }
+      lines.push(...renderRetentionLines(value.delegation.retention))
+      lines.push(...renderWatchdogLines(value.delegation.watchdog, value.delegation))
     } else {
-      lines.push(`${value.total ?? 0} delegation(s)${value.truncated === true ? `, showing ${value.delegations?.length ?? 0}` : ''}:`)
+      lines.push(`${value.total ?? 0} active delegation(s)${value.truncated === true ? `, showing ${value.delegations?.length ?? 0}` : ''}${value.reclaimed_total !== undefined ? `; ${value.reclaimed_total} logically reclaimed` : ''}:`)
       for (const item of value.delegations ?? []) lines.push(`- ${renderDelegationLine(item)}`)
     }
   } else if (value.action === 'result') {
@@ -290,6 +322,8 @@ function renderControlReceipt(_args, value) {
     for (const block of value.task_blocks ?? []) {
       lines.push(`Blocked old work on ${block.taskId}: ${block.reason}.`)
     }
+    lines.push(...renderRetentionLines(value.retention))
+    lines.push(...renderWatchdogLines(value.watchdog, value))
   } else if (value.action === 'handoff') {
     lines.push(`Handoff: ${value.state}; delegation ${value.delegation_id}, status ${value.status}, execution ${value.execution_id ?? 'unknown'}.`)
     if (value.question !== undefined) lines.push(`Question for the Lead:\n${value.question}`)
@@ -304,8 +338,10 @@ function renderControlReceipt(_args, value) {
     lines.push(`Stop: ${value.state}; delegation ${value.delegation_id} is ${value.status} for execution ${value.execution_id ?? 'unknown'}.`)
   } else if (value.action === 'accept') {
     lines.push(`Accept: ${value.state}; delegation ${value.delegation_id} is ${value.status}, result version ${value.accepted_version ?? value.result_version ?? 'unknown'}.`)
+    if (value.status === 'reclaimed') lines.push('The minimum retention had already elapsed, so the delegation is now logically reclaimed; its native session and history remain.')
   } else if (value.action === 'close') {
     lines.push(`Close: ${value.state}; delegation ${value.delegation_id} is ${value.status}, result version ${value.closed_version ?? value.result_version ?? 'unknown'}${value.stop_reason !== undefined ? `, failure ${value.stop_reason}` : ''}.`)
+    if (value.status === 'reclaimed') lines.push('The minimum retention had already elapsed, so the closed delegation is now logically reclaimed; its native session, failure and history remain.')
     if (value.diagnostic !== undefined) lines.push(`Failure diagnostic:\n${value.diagnostic}`)
   }
   lines.push(value.message)

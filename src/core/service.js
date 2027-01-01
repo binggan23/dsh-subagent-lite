@@ -9,6 +9,7 @@
 import { describeError, errorCodeOf, LiteError } from './errors.js'
 import {
   applyTransition,
+  createCounterRecord,
   createDelegationRecord,
   createSettingsRecord,
   createTreeRecord,
@@ -47,11 +48,35 @@ import {
   recoveredDeliveryState,
   recoveryView,
 } from './recovery.js'
+import {
+  addWait,
+  alertCovers,
+  autoStopDue,
+  emptyProgressState,
+  emptyWatchdogBlock,
+  endWait,
+  evaluateWatchdog,
+  markProgress,
+  markToolCall,
+  markToolResult,
+} from './watchdog.js'
+import {
+  reclaimDecision,
+  retentionSatisfied,
+  retentionView,
+} from './retention.js'
 
 const PUMP_TICK_MS = 5 * 60 * 1000
 const FORK_QUEUE_WARNING = 'This Fork inherits the Lead conversation history at its actual start; messages added while it waits in the queue may be included. The currently unfinished step and its tool batch are excluded; the role hard constraints are re-checked at start.'
 const MAX_UNSTARTED_CEILING = 1000
 const MAX_REMINDER_MS = 30 * 24 * 60 * 60 * 1000
+/** T07 bounds: retention steps, auto-stop rechecks and the persisted recheck list. */
+const MAX_RETENTION_STEPS = 100000
+const MAX_AUTO_STOP_CHECKS = 100
+/** Hard floors: auto-stop always waits at least 10 minutes and 2 checks. */
+const AUTO_STOP_MIN_WAIT_FLOOR_MS = 10 * 60 * 1000
+const AUTO_STOP_MIN_CHECKS = 2
+const WATCHDOG_RECHECKS_KEEP = 200
 
 /** Confirmed terminal failure kinds that trigger task return reconciliation. */
 const TERMINAL_FAILURE_KINDS = Object.freeze([
@@ -137,6 +162,16 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
   let tickCancel = null
   let disposed = false
   let settingsCache = null
+  /** Watchdog progress state per execution token (tree|delegation|execution). */
+  const progressStates = new Map()
+  /** Child session id -> execution token, so host session events reach a record. */
+  const progressByChild = new Map()
+  /** One Watchdog check timer; armed only while a Lite execution is active. */
+  let watchdogTimer = null
+  /** One-shot stop-confirmation escalation timers keyed tree|delegation|execution|requestedAt. */
+  const escalationTimers = new Map()
+  /** Trees with a Lead-step counter write in flight (serialized per tree). */
+  const leadStepChains = new Map()
   const startSignal = new AbortController().signal
   const timers = scheduler ?? { setTimeout: () => () => {} }
   const now = () => clock.now()
@@ -669,8 +704,14 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
             evidence: { kind: 'recovery-adopted-host-run', ref: activeRunId },
           }).record
         }
+        // T07: an adopted run is observed by the Watchdog from now on with a
+        // fresh baseline; earlier unobserved time never counts as a stall.
+        if (next.status === STATUS.RUNNING) {
+          next.watchdog = startWatchdogExecution(next, at, { baselineAt: at }).watchdog
+        }
         next.updatedAt = at
         await persist(next)
+        if (next.status === STATUS.RUNNING) armWatchdog()
         return {
           action: 'resume',
           state: next.status === STATUS.STOPPING ? 'stopping' : 'running',
@@ -988,6 +1029,33 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
 
   // ---- settings -----------------------------------------------------------
 
+  /** Settings written before T07 fall back to the current defaults. */
+  function watchdogValue(record, key) {
+    const value = record?.[key]
+    return Number.isInteger(value) ? value : DEFAULT_SETTINGS[key]
+  }
+
+  function retentionMinOf(record) {
+    const value = record?.retentionMinLeadSteps
+    return Number.isInteger(value) ? value : DEFAULT_SETTINGS.retentionMinLeadSteps
+  }
+
+  /** The effective settings with T07 defaults filled in. */
+  function effectiveSettings(record) {
+    return {
+      ...DEFAULT_SETTINGS,
+      ...record,
+      retentionMinLeadSteps: retentionMinOf(record),
+      watchdogCheckMs: watchdogValue(record, 'watchdogCheckMs'),
+      watchdogNoProgressMs: watchdogValue(record, 'watchdogNoProgressMs'),
+      watchdogSameToolMs: watchdogValue(record, 'watchdogSameToolMs'),
+      watchdogAutoStopMinWaitMs: watchdogValue(record, 'watchdogAutoStopMinWaitMs'),
+      watchdogAutoStopChecks: watchdogValue(record, 'watchdogAutoStopChecks'),
+      stopEscalationMs: watchdogValue(record, 'stopEscalationMs'),
+      watchdogAutoStopEnabled: record?.watchdogAutoStopEnabled === true,
+    }
+  }
+
   function publicSettings(record) {
     return {
       revision: record.revision ?? 0,
@@ -1004,6 +1072,23 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         capacity_wait_reminder_ms: DEFAULT_SETTINGS.capacityWaitReminderMs,
         dependency_wait_reminder_ms: DEFAULT_SETTINGS.dependencyWaitReminderMs,
       },
+      // T07: minimum Lead-step retention and Watchdog/auto-stop/escalation.
+      retention_min_lead_steps: retentionMinOf(record),
+      watchdog_check_ms: watchdogValue(record, 'watchdogCheckMs'),
+      watchdog_no_progress_ms: watchdogValue(record, 'watchdogNoProgressMs'),
+      watchdog_same_tool_ms: watchdogValue(record, 'watchdogSameToolMs'),
+      watchdog_auto_stop_enabled: record.watchdogAutoStopEnabled === true,
+      watchdog_auto_stop_min_wait_ms: watchdogValue(record, 'watchdogAutoStopMinWaitMs'),
+      watchdog_auto_stop_checks: watchdogValue(record, 'watchdogAutoStopChecks'),
+      stop_escalation_ms: watchdogValue(record, 'stopEscalationMs'),
+      retentionMinLeadSteps: retentionMinOf(record),
+      watchdogCheckMs: watchdogValue(record, 'watchdogCheckMs'),
+      watchdogNoProgressMs: watchdogValue(record, 'watchdogNoProgressMs'),
+      watchdogSameToolMs: watchdogValue(record, 'watchdogSameToolMs'),
+      watchdogAutoStopEnabled: record.watchdogAutoStopEnabled === true,
+      watchdogAutoStopMinWaitMs: watchdogValue(record, 'watchdogAutoStopMinWaitMs'),
+      watchdogAutoStopChecks: watchdogValue(record, 'watchdogAutoStopChecks'),
+      stopEscalationMs: watchdogValue(record, 'stopEscalationMs'),
     }
   }
 
@@ -1026,7 +1111,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       log('warn', 'subagent-lite: could not read Lite settings; using defaults', error)
       stored = undefined
     }
-    settingsCache = stored === undefined || stored === null ? defaultSettingsRecord() : { ...stored }
+    settingsCache = effectiveSettings(stored === undefined || stored === null ? defaultSettingsRecord() : stored)
     return settingsCache
   }
 
@@ -1043,6 +1128,14 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       'max_unstarted_per_tree', 'maxUnstartedPerTree',
       'capacity_wait_reminder_ms', 'capacityWaitReminderMs',
       'dependency_wait_reminder_ms', 'dependencyWaitReminderMs',
+      'retention_min_lead_steps', 'retentionMinLeadSteps',
+      'watchdog_check_ms', 'watchdogCheckMs',
+      'watchdog_no_progress_ms', 'watchdogNoProgressMs',
+      'watchdog_same_tool_ms', 'watchdogSameToolMs',
+      'watchdog_auto_stop_enabled', 'watchdogAutoStopEnabled',
+      'watchdog_auto_stop_min_wait_ms', 'watchdogAutoStopMinWaitMs',
+      'watchdog_auto_stop_checks', 'watchdogAutoStopChecks',
+      'stop_escalation_ms', 'stopEscalationMs',
     ])
     for (const key of Object.keys(patch)) {
       if (!allowed.has(key)) {
@@ -1069,6 +1162,47 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         fields[key] = value
       }
     }
+    // T07 retention: 0 is allowed and still requires accept/close.
+    const retentionMin = patch.retention_min_lead_steps ?? patch.retentionMinLeadSteps
+    if (retentionMin !== undefined) {
+      if (!Number.isInteger(retentionMin) || retentionMin < 0 || retentionMin > MAX_RETENTION_STEPS) {
+        throw new LiteError('INVALID_SETTINGS', `retention_min_lead_steps must be an integer between 0 and ${MAX_RETENTION_STEPS}.`)
+      }
+      fields.retentionMinLeadSteps = retentionMin
+    }
+    for (const [snake, camel, key] of [
+      ['watchdog_check_ms', 'watchdogCheckMs', 'watchdogCheckMs'],
+      ['watchdog_no_progress_ms', 'watchdogNoProgressMs', 'watchdogNoProgressMs'],
+      ['watchdog_same_tool_ms', 'watchdogSameToolMs', 'watchdogSameToolMs'],
+      ['watchdog_auto_stop_min_wait_ms', 'watchdogAutoStopMinWaitMs', 'watchdogAutoStopMinWaitMs'],
+      ['stop_escalation_ms', 'stopEscalationMs', 'stopEscalationMs'],
+    ]) {
+      const value = patch[snake] ?? patch[camel]
+      if (value === undefined) continue
+      if (!Number.isInteger(value) || value < 1) {
+        throw new LiteError('INVALID_SETTINGS', `${snake} must be a positive integer of milliseconds.`)
+      }
+      fields[key] = value
+    }
+    // Auto-stop safety minimums: at least 10 minutes after the alert and at
+    // least two further checks; the settings may only raise them.
+    if (fields.watchdogAutoStopMinWaitMs !== undefined && fields.watchdogAutoStopMinWaitMs < AUTO_STOP_MIN_WAIT_FLOOR_MS) {
+      throw new LiteError('INVALID_SETTINGS', `watchdog_auto_stop_min_wait_ms must be at least ${AUTO_STOP_MIN_WAIT_FLOOR_MS} (10 minutes after the first alert).`)
+    }
+    const autoStopChecks = patch.watchdog_auto_stop_checks ?? patch.watchdogAutoStopChecks
+    if (autoStopChecks !== undefined) {
+      if (!Number.isInteger(autoStopChecks) || autoStopChecks < AUTO_STOP_MIN_CHECKS || autoStopChecks > MAX_AUTO_STOP_CHECKS) {
+        throw new LiteError('INVALID_SETTINGS', `watchdog_auto_stop_checks must be an integer between ${AUTO_STOP_MIN_CHECKS} and ${MAX_AUTO_STOP_CHECKS}.`)
+      }
+      fields.watchdogAutoStopChecks = autoStopChecks
+    }
+    const autoStop = patch.watchdog_auto_stop_enabled ?? patch.watchdogAutoStopEnabled
+    if (autoStop !== undefined) {
+      if (typeof autoStop !== 'boolean') {
+        throw new LiteError('INVALID_SETTINGS', 'watchdog_auto_stop_enabled must be a boolean; auto-stop is off by default and only applies to verifiable Lite executions.')
+      }
+      fields.watchdogAutoStopEnabled = autoStop
+    }
     const current = await readSettings()
     if (patch.revision !== undefined && (!Number.isInteger(patch.revision) || patch.revision < 0)) {
       throw new LiteError('INVALID_SETTINGS', 'revision must be a non-negative integer when supplied.')
@@ -1081,6 +1215,14 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       maxUnstartedPerTree: fields.maxUnstartedPerTree ?? current.maxUnstartedPerTree,
       capacityWaitReminderMs: fields.capacityWaitReminderMs ?? current.capacityWaitReminderMs,
       dependencyWaitReminderMs: fields.dependencyWaitReminderMs ?? current.dependencyWaitReminderMs,
+      retentionMinLeadSteps: fields.retentionMinLeadSteps ?? retentionMinOf(current),
+      watchdogCheckMs: fields.watchdogCheckMs ?? watchdogValue(current, 'watchdogCheckMs'),
+      watchdogNoProgressMs: fields.watchdogNoProgressMs ?? watchdogValue(current, 'watchdogNoProgressMs'),
+      watchdogSameToolMs: fields.watchdogSameToolMs ?? watchdogValue(current, 'watchdogSameToolMs'),
+      watchdogAutoStopEnabled: fields.watchdogAutoStopEnabled ?? current.watchdogAutoStopEnabled === true,
+      watchdogAutoStopMinWaitMs: fields.watchdogAutoStopMinWaitMs ?? watchdogValue(current, 'watchdogAutoStopMinWaitMs'),
+      watchdogAutoStopChecks: fields.watchdogAutoStopChecks ?? watchdogValue(current, 'watchdogAutoStopChecks'),
+      stopEscalationMs: fields.stopEscalationMs ?? watchdogValue(current, 'stopEscalationMs'),
       revision: (current.revision ?? 0) + 1,
       updatedBy: 'user',
       at,
@@ -1092,6 +1234,9 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     }
     settingsCache = next
     await rescheduleWaitingReminders(next)
+    // A changed cadence re-arms the Watchdog: the next check is scheduled from
+    // now, so a shorter interval takes effect immediately.
+    await rescheduleWatchdog()
     // A config change is a pump trigger: reminder timers are re-armed with the
     // new threshold and queued requests may dispatch under a changed limit.
     schedulePumpAll()
@@ -1247,6 +1392,22 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       }
     }
     reminderTimers.clear()
+    if (watchdogTimer !== null) {
+      try {
+        watchdogTimer()
+      } catch {
+        // ignored
+      }
+      watchdogTimer = null
+    }
+    for (const timer of escalationTimers.values()) {
+      try {
+        timer.cancel?.()
+      } catch {
+        // ignored
+      }
+    }
+    escalationTimers.clear()
     if (tickCancel !== null) {
       try {
         tickCancel()
@@ -1694,6 +1855,8 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     running.waitReason = null
     running.frozen = null
     running.updatedAt = runningAt
+    // T07: start the Watchdog baseline for this execution (5-minute checks).
+    running.watchdog = startWatchdogExecution(running, runningAt).watchdog
     if (running.execution.nativeRunId === null) pendingRunBind.set(activation.childId, tokenOf(treeId, delegationId, executionId))
     else pendingRunBind.delete(activation.childId)
     try {
@@ -1702,6 +1865,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       log('warn', `subagent-lite: the subagent started but its running state could not be recorded for ${delegationId}`, error)
     }
     clearReminders(treeId, delegationId)
+    armWatchdog()
     watchActivation({ treeId, key, delegationId, executionId, fallback: running, activation, caller })
     return { kind: 'started', record: running }
   }
@@ -1917,6 +2081,8 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     running.waitReason = null
     running.frozen = null
     running.updatedAt = runningAt
+    // T07: a new execution gets a fresh Watchdog baseline and alert state.
+    running.watchdog = startWatchdogExecution(running, runningAt).watchdog
     if (running.execution.nativeRunId !== null) {
       boundRuns.delete(token)
       if (pendingRunBind.get(record.childSessionId) === token) pendingRunBind.delete(record.childSessionId)
@@ -1929,6 +2095,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       log('warn', `subagent-lite: the resumed execution started but its running state could not be recorded for ${delegationId}`, error)
     }
     clearReminders(treeId, delegationId)
+    armWatchdog()
     return { kind: 'started', record: running, receipt: resumeRunningReceipt(running, executionId) }
   }
 
@@ -3181,6 +3348,12 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
 
     const settledAt = now()
     const foreground = waiters.has(endToken)
+    // A Watchdog-requested stop that ends as an abnormal stop is a confirmed
+    // terminal failure (T05 task return); a Lead/user-requested stop is not.
+    const watchdogStop = base.stop !== null && base.stop !== undefined
+      && base.stop.executionId === base.execution.id
+      && base.stop.requestedBy === 'watchdog'
+    const failureKind = succeeded ? null : (watchdogStop ? 'watchdog-stop-confirmed' : terminalFailureKindOf(stopReason))
     const transitioned = applyTransition(base, {
       to: succeeded ? STATUS.PENDING_ACCEPTANCE : STATUS.FAILED,
       at: settledAt,
@@ -3216,7 +3389,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       version: next.result.version + 1,
       outcome: succeeded ? 'success' : 'failure',
       stopReason,
-      failureKind: succeeded ? null : terminalFailureKindOf(stopReason),
+      failureKind,
       summary: summary === '' ? null : summary,
       diagnostic: diagnostic === '' ? null : diagnostic,
       returnedAt: settledAt,
@@ -3224,7 +3397,19 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       notifiedAt: foreground ? settledAt : null,
       evidenceId: transitioned.evidenceId,
     }
-    next.retention = { ...next.retention, resultReturnedAt: settledAt }
+    // T07: capture the retention baseline and the threshold effective when
+    // THIS result was returned, so a later settings change is not retroactive.
+    const settingsForRetention = await readSettings()
+    const leadSteps = await readLeadStepCounter(base.treeId)
+    next.retention = {
+      resultReturnedAt: settledAt,
+      baseLeadStep: leadSteps,
+      minLeadSteps: retentionMinOf(settingsForRetention),
+      acceptedAt: null,
+      closedAt: null,
+      reclaimedAt: null,
+    }
+    next.watchdog = emptyWatchdogBlock()
     next.task = { ...next.task, text: null }
     if (next.recovery !== undefined && next.recovery !== null
       && !['confirmed', 'restored', 'not-required'].includes(next.recovery.state)) {
@@ -3284,7 +3469,6 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       }
     }
     if (!succeeded) {
-      const failureKind = terminalFailureKindOf(stopReason)
       if (failureKind !== null && settled.childSessionId !== null && settled.childSessionId !== undefined) {
         const failedRunId = settled.execution.nativeRunId
           ?? endInfo?.runId
@@ -3314,6 +3498,22 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         }
       }
     }
+    // The execution ended: its progress state and pending stop timers are done.
+    progressStates.delete(endToken)
+    if (settled.childSessionId !== null && settled.childSessionId !== undefined) {
+      if (progressByChild.get(settled.childSessionId) === endToken) progressByChild.delete(settled.childSessionId)
+    }
+    for (const [token, timer] of [...escalationTimers.entries()]) {
+      if (!token.startsWith(`${treeId}|${delegationId}|`)) continue
+      escalationTimers.delete(token)
+      try {
+        timer.cancel?.()
+      } catch {
+        // A cancelled timer may already have fired.
+      }
+    }
+    await maybeReclaim(treeId, await readLeadStepCounter(treeId), { locked: true })
+    refreshWatchdogSoon()
     if (foreground) {
       const waiter = waiters.get(endToken)
       if (waiter !== undefined && waiter.resolved !== true) {
@@ -3385,6 +3585,10 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     } catch (error) {
       log('warn', `subagent-lite: could not record the handoff execution end for ${base.delegationId}`, error)
     }
+    const handoffToken = tokenOf(base.treeId, base.delegationId, base.execution.id)
+    progressStates.delete(handoffToken)
+    if (base.childSessionId !== null && progressByChild.get(base.childSessionId) === handoffToken) progressByChild.delete(base.childSessionId)
+    refreshWatchdogSoon()
     return next
   }
 
@@ -4713,7 +4917,818 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       }
       return { state: 'interrupt-failed', record: reverted, error }
     }
+    // A successful interrupt is not end evidence. If no end evidence arrives
+    // within the escalation delay, the Lead gets exactly one reminder.
+    await armStopEscalation(stopping)
+    armWatchdog()
     return { state: 'stopping', record: stopping }
+  }
+
+
+
+  // ---- Lead step counter and retention (T07) -----------------------------
+
+  function counterChainsFor(treeId) {
+    let chain = leadStepChains.get(treeId)
+    if (chain === undefined) {
+      chain = { value: null, pending: Promise.resolve() }
+      leadStepChains.set(treeId, chain)
+    }
+    return chain
+  }
+
+  /** Read the durable Lead step counter of one tree. */
+  async function readLeadStepCounter(treeId) {
+    const chain = counterChainsFor(treeId)
+    if (chain.value !== null) return chain.value
+    let record
+    try {
+      record = await store.read(TABLES.counters, treeId)
+    } catch {
+      record = undefined
+    }
+    if (record !== undefined && record !== null && Number.isInteger(record.leadSteps)) {
+      chain.value = record.leadSteps
+      return chain.value
+    }
+    // A tree restored by an older build has no counter yet: the retention
+    // baselines it persisted are the best available starting point, and they
+    // never make an elapsed retention look unearned.
+    let baseline = 0
+    try {
+      const all = await store.list(TABLES.delegations)
+      for (const item of all) {
+        if (item.treeId !== treeId) continue
+        const base = item.retention?.baseLeadStep
+        if (Number.isInteger(base)) baseline = Math.max(baseline, base)
+      }
+    } catch {
+      baseline = 0
+    }
+    chain.value = baseline
+    return chain.value
+  }
+
+  /** Count one completed Lead model step; retention is measured in these steps. */
+  function noteLeadStep(session) {
+    if (disposed) return
+    const sessionId = session?.id ?? session?.header?.id
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    const treeId = treeIdOfSession(sessionId) ?? sessionId
+    const chain = counterChainsFor(treeId)
+    const run = async () => {
+      // Count Lead steps only for trees Lite actually manages; an unrelated
+      // root session never creates a Lite counter.
+      const known = treeIdOfSession(treeId) !== undefined || (await store.read(TABLES.trees, treeId)) !== undefined
+      if (!known) return
+      const current = await readLeadStepCounter(treeId)
+      const next = current + 1
+      chain.value = next
+      try {
+        await store.write(TABLES.counters, treeId, createCounterRecord({ treeId, leadSteps: next, at: now() }))
+      } catch (error) {
+        // The counter is a derived cache; keep the in-memory value so this
+        // process stays monotonic and reconcile on the next step.
+        log('warn', `subagent-lite: could not persist the Lead step counter for tree ${treeId}`, error)
+        return
+      }
+      await maybeReclaim(treeId, next)
+    }
+    chain.pending = chain.pending.then(run, run)
+  }
+
+  /**
+   * Effective retention for a record. A result returned by this build already
+   * carries the threshold and Lead-step baseline captured at return time; a
+   * legacy record (pre-T07) gets the current threshold from now on, never a
+   * retroactive shorter period.
+   */
+  function retentionBaseline(record, { at, minLeadSteps, leadSteps }) {
+    const current = record.retention ?? {}
+    const hasBaseline = current.resultReturnedAt !== null && current.resultReturnedAt !== undefined
+    const hasThreshold = Number.isInteger(current.minLeadSteps) && Number.isInteger(current.baseLeadStep)
+    if (hasBaseline && hasThreshold) {
+      return {
+        resultReturnedAt: current.resultReturnedAt,
+        baseLeadStep: current.baseLeadStep,
+        minLeadSteps: current.minLeadSteps,
+        acceptedAt: current.acceptedAt ?? null,
+        closedAt: current.closedAt ?? null,
+        reclaimedAt: current.reclaimedAt ?? null,
+      }
+    }
+    return {
+      resultReturnedAt: hasBaseline ? current.resultReturnedAt : (record.result?.returnedAt ?? at),
+      baseLeadStep: leadSteps,
+      minLeadSteps,
+      acceptedAt: current.acceptedAt ?? null,
+      closedAt: current.closedAt ?? null,
+      reclaimedAt: null,
+    }
+  }
+
+  /** Transition a reviewed temporary record to `reclaimed` when retention elapsed. */
+  async function reclaimOnReview(record, { at, leadSteps, reason }) {
+    if (reclaimDecision(record, leadSteps).reclaim !== true) return record
+    const transitioned = applyTransition(record, {
+      to: STATUS.RECLAIMED,
+      at,
+      reason,
+      callerScope: 'lite',
+      evidence: { kind: 'reclaimed', ref: `step-${leadSteps}` },
+    }).record
+    return {
+      ...transitioned,
+      waitReason: null,
+      frozen: null,
+      retention: { ...transitioned.retention, reclaimedAt: at },
+      updatedAt: at,
+    }
+  }
+
+  /**
+   * Logically reclaim temporary delegations whose latest result was reviewed
+   * AND whose minimum Lead-step retention elapsed. Reclaim only leaves the
+   * active view: the native child session, history and failure evidence stay.
+   */
+  async function maybeReclaim(treeId, leadSteps, { locked = false } = {}) {
+    let all
+    try {
+      all = await store.list(TABLES.delegations)
+    } catch {
+      return []
+    }
+    const reclaimed = []
+    for (const record of all) {
+      if (record.treeId !== treeId) continue
+      if (record.lifetime !== 'temporary') continue
+      const decision = reclaimDecision(record, leadSteps)
+      if (decision.reclaim !== true) continue
+      const at = now()
+      const key = delegationKey(treeId, record.delegationId)
+      const run = async () => {
+        let current
+        try {
+          current = await store.read(TABLES.delegations, key)
+        } catch {
+          return null
+        }
+        if (current === undefined || current === null) return null
+        if (reclaimDecision(current, leadSteps).reclaim !== true) return null
+        const transitioned = applyTransition(current, {
+          to: STATUS.RECLAIMED,
+          at,
+          reason: 'retention-elapsed-after-review',
+          callerScope: 'lite',
+          evidence: { kind: 'reclaimed', ref: `step-${leadSteps}` },
+        }).record
+        const next = {
+          ...transitioned,
+          waitReason: null,
+          frozen: null,
+          retention: { ...transitioned.retention, reclaimedAt: at },
+          updatedAt: at,
+        }
+        try {
+          await store.write(TABLES.delegations, key, next)
+        } catch (error) {
+          log('warn', `subagent-lite: could not reclaim ${current.delegationId}`, error)
+          return null
+        }
+        return next
+      }
+      const result = locked ? await run() : await withTreeLock(treeId, run)
+      if (result !== null && result !== undefined) reclaimed.push(result)
+    }
+    return reclaimed
+  }
+
+  // ---- Watchdog (T07) -----------------------------------------------------
+
+  /** Active Lite executions the Watchdog may observe (recovery-gated work is skipped). */
+  async function activeWatchdogRecords() {
+    let all
+    try {
+      all = await store.list(TABLES.delegations)
+    } catch {
+      return []
+    }
+    return all.filter(record => (record.status === STATUS.RUNNING || record.status === STATUS.STARTING
+      || record.status === STATUS.STOPPING)
+      && !isRecoveryGated(record)
+      && record.execution.id !== null && record.execution.id !== undefined
+      && record.childSessionId !== null && record.childSessionId !== undefined)
+  }
+
+  /** Progress state for one record, recreated when the execution changed. */
+  function progressStateOf(record) {
+    const token = tokenOf(record.treeId, record.delegationId, record.execution.id)
+    let state = progressStates.get(token)
+    if (state === undefined) {
+      const watchdog = record.watchdog ?? emptyWatchdogBlock()
+      state = emptyProgressState()
+      state.executionId = record.execution.id
+      state.progressAt = watchdog.progressAt ?? record.execution.startedAt ?? record.updatedAt
+      progressStates.set(token, state)
+      progressByChild.set(record.childSessionId, token)
+    }
+    return { token, state }
+  }
+
+  /** Prepare persisted watchdog state when an execution starts, resumes or is adopted. */
+  function startWatchdogExecution(record, at, { baselineAt } = {}) {
+    const next = structuredClone(record)
+    const progressAt = Number.isFinite(baselineAt) ? baselineAt : (record.execution.startedAt ?? at)
+    next.watchdog = {
+      ...emptyWatchdogBlock(),
+      executionId: record.execution.id,
+      progressAt,
+    }
+    const token = tokenOf(record.treeId, record.delegationId, record.execution.id)
+    progressStates.delete(token)
+    const state = emptyProgressState()
+    state.executionId = record.execution.id
+    state.progressAt = progressAt
+    progressStates.set(token, state)
+    if (record.childSessionId !== null && record.childSessionId !== undefined) progressByChild.set(record.childSessionId, token)
+    return next
+  }
+
+  /** Record a visible progress signal for an execution (in memory + debounced persist). */
+  function noteProgress({ childSessionId, executionToken, kind }) {
+    let token = executionToken
+    if (token === undefined || token === null) token = progressByChild.get(childSessionId)
+    if (token === undefined || token === null) return false
+    const state = progressStates.get(token)
+    if (state === undefined) return false
+    markProgress(state, now())
+    Promise.resolve()
+      .then(() => persistWatchdogProgress(token, state.progressAt, kind))
+      .catch(error => log('warn', 'subagent-lite: could not record the Watchdog progress baseline', error))
+    return true
+  }
+
+  async function persistWatchdogProgress(token, progressAt, kind) {
+    const parts = String(token).split('|')
+    if (parts.length < 3) return
+    const [treeId, delegationId, executionId] = parts
+    await withTreeLock(treeId, async () => {
+      const key = delegationKey(treeId, delegationId)
+      let record
+      try {
+        record = await store.read(TABLES.delegations, key)
+      } catch {
+        return
+      }
+      if (record === undefined || record === null) return
+      if (record.execution.id !== executionId) return
+      const watchdog = record.watchdog ?? emptyWatchdogBlock()
+      if (watchdog.alert === null || watchdog.alert === undefined) {
+        // No alert to clear: the next Watchdog tick persists the progress
+        // baseline, so a busy execution does not write on every tool result.
+        return
+      }
+      // Real progress after an alert clears the anomaly (a later stall alerts again).
+      const next = structuredClone(record)
+      next.watchdog = {
+        ...emptyWatchdogBlock(),
+        executionId,
+        progressAt,
+      }
+      if (kind !== undefined) {
+        next.evidence = [...next.evidence, {
+          id: `e-${next.evidence.length + 1}`,
+          kind: 'watchdog-progress',
+          at: progressAt,
+          reason: 'watchdog-progress',
+          callerScope: 'lite',
+          ref: kind,
+        }]
+      }
+      next.updatedAt = progressAt
+      await storeAgree(key, next)
+    })
+  }
+
+  async function storeAgree(key, record) {
+    try {
+      await store.write(TABLES.delegations, key, record)
+    } catch (error) {
+      log('warn', 'subagent-lite: could not record the Watchdog state', error)
+    }
+  }
+
+  /** Host session events: child assistant/tool/step signals feed progress tracking. */
+  function noteChildSessionEvent(session, event) {
+    if (event === null || event === undefined || typeof event !== 'object') return
+    const sessionId = session?.id ?? session?.header?.id
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    const token = progressByChild.get(sessionId)
+    const treeId = token === undefined ? treeIdOfSession(sessionId) : undefined
+    const state = token === undefined ? undefined : progressStates.get(token)
+    if (token === undefined && treeId === undefined) return
+    const at = now()
+    switch (event.type) {
+      case 'assistant/message':
+      case 'assistant/attempt':
+      case 'step/end':
+      case 'turn/end':
+        if (!noteProgress({ childSessionId: sessionId, executionToken: token, kind: event.type })) {
+          noteLeadStepFallback(session, event)
+        }
+        return
+      case 'tool/call': {
+        const name = typeof event.data?.name === 'string' ? event.data.name : (typeof event.data?.toolName === 'string' ? event.data.toolName : 'tool')
+        const callId = typeof event.data?.callId === 'string' ? event.data.callId : `${name}-${event.seq ?? 0}`
+        if (state !== undefined) {
+          markToolCall(state, { callId, name, at })
+          armWatchdog()
+        }
+        return
+      }
+      case 'tool/result': {
+        const callId = typeof event.data?.message?.callId === 'string'
+          ? event.data.message.callId
+          : (typeof event.data?.callId === 'string' ? event.data.callId : null)
+        if (state !== undefined && callId !== null) {
+          markToolResult(state, { callId, at })
+          Promise.resolve()
+            .then(() => persistWatchdogProgress(token, state.progressAt, 'tool/result'))
+            .catch(error => log('warn', 'subagent-lite: could not record the Watchdog tool progress', error))
+          armWatchdog()
+        }
+        return
+      }
+      default:
+        return
+    }
+  }
+
+  function treeIdOfSession(sessionId) {
+    for (const [treeId, caller] of callersByTree) {
+      if (caller?.root?.id === sessionId || caller?.root?.session?.id === sessionId || treeId === sessionId) return treeId
+    }
+    return undefined
+  }
+
+  /** A host tool result for an agent is visible progress (defence in depth). */
+  function noteToolResultProgress(agentId) {
+    if (typeof agentId !== 'string' || agentId === '') return
+    const token = progressByChild.get(agentId)
+    if (token === undefined) return
+    const state = progressStates.get(token)
+    if (state === undefined) return
+    markProgress(state, now())
+    Promise.resolve()
+      .then(() => persistWatchdogProgress(token, state.progressAt, 'tool/result'))
+      .catch(error => log('warn', 'subagent-lite: could not record the Watchdog tool progress', error))
+  }
+
+  /** A wait started on a live agent (approval or user answer): excluded from anomalies. */
+  function noteAgentPaused({ agent, id } = {}) {
+    if (agent === undefined || agent === null || typeof agent.id !== 'string') return
+    const token = progressByChild.get(agent.id)
+    const state = token === undefined ? undefined : progressStates.get(token)
+    const waitId = typeof id === 'string' && id !== '' ? id : `pause-${agent.id}`
+    if (state !== undefined) {
+      addWait(state, { id: waitId, kind: 'approval-or-user', at: now() })
+      armWatchdog()
+    }
+    Promise.resolve()
+      .then(() => persistWatchdogWait(agent.id, 'approval-or-user', true))
+      .catch(error => log('warn', 'subagent-lite: could not record the Watchdog wait', error))
+  }
+
+  function noteAgentResumed({ agent, id } = {}) {
+    if (agent === undefined || agent === null || typeof agent.id !== 'string') return
+    const token = progressByChild.get(agent.id)
+    const state = token === undefined ? undefined : progressStates.get(token)
+    const waitId = typeof id === 'string' && id !== '' ? id : `pause-${agent.id}`
+    if (state !== undefined) {
+      const at = now()
+      endWait(state, waitId, at)
+      Promise.resolve()
+        .then(() => persistWatchdogProgress(token, state.progressAt, 'wait-ended'))
+        .catch(error => log('warn', 'subagent-lite: could not record the Watchdog wait end', error))
+      armWatchdog()
+    }
+    Promise.resolve()
+      .then(() => persistWatchdogWait(agent.id, null, false))
+      .catch(error => log('warn', 'subagent-lite: could not record the Watchdog wait end', error))
+  }
+
+  async function persistWatchdogWait(childSessionId, waitKind, active) {
+    const token = progressByChild.get(childSessionId)
+    if (token === undefined) return
+    const [treeId, delegationId, executionId] = String(token).split('|')
+    await withTreeLock(treeId, async () => {
+      const key = delegationKey(treeId, delegationId)
+      let record
+      try {
+        record = await store.read(TABLES.delegations, key)
+      } catch {
+        return
+      }
+      if (record === undefined || record === null) return
+      if (record.execution.id !== executionId) return
+      const watchdog = record.watchdog ?? emptyWatchdogBlock()
+      if ((watchdog.waitKind ?? null) === (active ? waitKind : null)) return
+      const at = now()
+      const next = structuredClone(record)
+      next.watchdog = {
+        ...watchdog,
+        executionId,
+        waitKind: active ? waitKind : null,
+        ...(active || watchdog.progressAt !== null ? {} : { progressAt: at }),
+      }
+      if (!active) next.watchdog.progressAt = at
+      next.updatedAt = at
+      await storeAgree(key, next)
+    })
+  }
+
+  /**
+   * Arm exactly one Watchdog check timer at an absolute due time. The timer is
+   * re-armed synchronously from its own callback on a fixed cadence, so a
+   * deterministic (manual) clock sees every 5-minute check; the check disarms
+   * it when no Lite execution is active any more.
+   */
+  function armWatchdogAt(dueAt) {
+    if (disposed || watchdogTimer !== null) return
+    const delay = Math.max(0, dueAt - now())
+    watchdogTimer = schedule(() => {
+      watchdogTimer = null
+      const settings = effectiveSettings(settingsCache ?? defaultSettingsRecord())
+      // Stay on the fixed grid. A late timer (a process pause or a deterministic
+      // test clock that jumped) still evaluates the check point it represents,
+      // never the jump target, so every 5-minute check is observed.
+      armWatchdogAt(dueAt + settings.watchdogCheckMs)
+      const checkAt = Math.min(now(), dueAt)
+      Promise.resolve()
+        .then(() => runWatchdogCheck(checkAt))
+        .catch(error => log('error', 'subagent-lite: Watchdog check failed', error))
+    }, delay)
+  }
+
+  /** Arm the next check `delayMs` from now (default: the configured cadence). */
+  function armWatchdog(delayMs) {
+    if (disposed || watchdogTimer !== null) return
+    const settings = effectiveSettings(settingsCache ?? defaultSettingsRecord())
+    const wait = Number.isInteger(delayMs) && delayMs > 0 ? delayMs : settings.watchdogCheckMs
+    armWatchdogAt(now() + wait)
+  }
+
+  async function rescheduleWatchdog() {
+    if (disposed) return
+    if (watchdogTimer !== null) {
+      try {
+        watchdogTimer()
+      } catch {
+        // A fired timer may already be gone.
+      }
+      watchdogTimer = null
+    }
+    if ((await anyActiveExecution())) armWatchdog()
+  }
+
+  async function anyActiveExecution() {
+    return (await activeWatchdogRecords()).length > 0
+  }
+
+  /** Disarm the Watchdog soon after the last execution ended. */
+  function refreshWatchdogSoon() {
+    Promise.resolve()
+      .then(async () => {
+        if (disposed) return
+        if (watchdogTimer !== null && !(await anyActiveExecution())) maybeDisarmWatchdog(0)
+      })
+      .catch(error => log('warn', 'subagent-lite: could not refresh the Watchdog timer', error))
+  }
+
+  /** Stop arming the Watchdog when nothing is active (timers stay clean). */
+  function maybeDisarmWatchdog(activeCount) {
+    if (activeCount > 0) return
+    if (watchdogTimer !== null) {
+      try {
+        watchdogTimer()
+      } catch {
+        // ignored
+      }
+      watchdogTimer = null
+    }
+  }
+
+  /** One Watchdog pass: alert once per anomaly, then gate auto-stop. */
+  async function runWatchdogCheck(at = now()) {
+    if (disposed) return
+    const settings = await readSettings()
+    const records = await activeWatchdogRecords()
+    if (records.length === 0) {
+      maybeDisarmWatchdog(0)
+      return
+    }
+    const capabilities = capabilityView(capabilitySnapshot)
+    // Only an explicit `auto_stop_allowed: true` from the capability snapshot
+    // allows automatic stops; unknown or degraded monitoring never does.
+    const autoStopAllowed = capabilities !== undefined && capabilities.auto_stop_allowed === true
+    for (const record of records) {
+      if (record.status === STATUS.STOPPING) continue
+      try {
+        await checkOneExecution(record, settings, autoStopAllowed, at)
+      } catch (error) {
+        log('warn', `subagent-lite: Watchdog check for ${record.delegationId} failed`, error)
+      }
+    }
+    await checkStopEscalations(settings)
+    armWatchdog(settings.watchdogCheckMs)
+  }
+
+  async function checkOneExecution(observed, settings, autoStopAllowed, checkAt) {
+    if (disposed) return
+    const treeId = observed.treeId
+    const key = delegationKey(treeId, observed.delegationId)
+    await withTreeLock(treeId, async () => {
+      let record
+      try {
+        record = await store.read(TABLES.delegations, key)
+      } catch {
+        return
+      }
+      if (record === undefined || record === null) return
+      if (record.execution.id !== observed.execution.id) return
+      if (isRecoveryGated(record)) return
+      const { state } = progressStateOf(record)
+      const at = Number.isFinite(checkAt) ? checkAt : now()
+      const watchdog = record.watchdog ?? emptyWatchdogBlock()
+      if (state.progressAt === null) state.progressAt = watchdog.progressAt ?? record.execution.startedAt ?? at
+      const verdict = evaluateWatchdog({ state, settings, at })
+      const next = structuredClone(record)
+      let changed = false
+      if ((next.watchdog ?? null) === null) {
+        next.watchdog = emptyWatchdogBlock()
+        changed = true
+      }
+      if (next.watchdog.progressAt !== state.progressAt) {
+        next.watchdog.progressAt = state.progressAt
+        changed = true
+      }
+      if (verdict.waitKind !== null) {
+        if (next.watchdog.waitKind !== verdict.waitKind) {
+          next.watchdog.waitKind = verdict.waitKind
+          changed = true
+        }
+        if (next.watchdog.alert !== null && next.watchdog.alert !== undefined) {
+          next.watchdog.alert = null
+          next.watchdog.rechecks = 0
+          changed = true
+        }
+        if (changed) {
+          next.updatedAt = at
+          await storeAgree(key, next)
+        }
+        return
+      }
+      if (next.watchdog.waitKind !== null) {
+        next.watchdog.waitKind = null
+        changed = true
+      }
+      if (verdict.anomaly === null) {
+        if (changed) {
+          next.updatedAt = at
+          await storeAgree(key, next)
+        }
+        return
+      }
+      const anomaly = verdict.anomaly
+      const alreadyAlerted = alertCovers(next.watchdog, record.execution.id, anomaly)
+      if (alreadyAlerted) {
+        // Auto-stop recheck: count the checks after the alert while the same
+        // execution is still stalled; never re-alert.
+        // A later check counts only once the next cadence has passed: the
+        // check that raised the alert is not one of the required rechecks.
+        if (settings.watchdogAutoStopEnabled !== false && at - next.watchdog.alert.at >= settings.watchdogCheckMs) {
+          const rechecks = (next.watchdog.rechecks ?? 0) + 1
+          if (rechecks !== next.watchdog.rechecks) {
+            next.watchdog.rechecks = rechecks
+            changed = true
+          }
+        }
+        if (changed) {
+          next.updatedAt = at
+          await storeAgree(key, next)
+        }
+        await maybeAutoStop({ record: next, settings, autoStopAllowed, anomaly })
+        return
+      }
+      next.watchdog = {
+        ...next.watchdog,
+        executionId: record.execution.id,
+        progressAt: state.progressAt,
+        alert: { kind: anomaly.kind, at, since: anomaly.since, ...(anomaly.tool === undefined ? {} : { tool: anomaly.tool }) },
+        rechecks: 0,
+      }
+      next.updatedAt = at
+      next.evidence = [...next.evidence, {
+        id: `e-${next.evidence.length + 1}`,
+        kind: 'watchdog-alert',
+        at,
+        reason: anomaly.kind === 'same-tool' ? 'watchdog-same-tool' : 'watchdog-no-progress',
+        callerScope: 'lite',
+        ref: anomaly.tool ?? String(anomaly.elapsedMs),
+      }]
+      await storeAgree(key, next)
+      const caller = await callerOfTree(treeId)
+      if (caller !== undefined) {
+        try {
+          await host.notifyLead(caller, buildWatchdogNotice(next, anomaly, settings, autoStopAllowed))
+        } catch (error) {
+          log('warn', `subagent-lite: could not deliver the Watchdog alert for ${record.delegationId}`, error)
+        }
+      }
+    })
+  }
+
+  async function callerOfTree(treeId) {
+    let caller = callersByTree.get(treeId)
+    if (caller !== undefined) return caller
+    try {
+      caller = typeof host.treeCaller === 'function' ? await host.treeCaller(treeId) : undefined
+    } catch {
+      caller = undefined
+    }
+    if (caller !== undefined && caller !== null) callersByTree.set(treeId, caller)
+    return caller
+  }
+
+  function buildWatchdogNotice(record, anomaly, settings, autoStopAllowed) {
+    const minutes = Math.max(1, Math.round(anomaly.elapsedMs / 60000))
+    const lines = []
+    if (anomaly.kind === 'same-tool') {
+      lines.push(`[subagent-lite] Watchdog: delegation ${record.delegationId} has had the same tool (${anomaly.tool ?? 'unknown'}) dispatched for about ${minutes} minute(s) with no visible progress.`)
+    } else {
+      lines.push(`[subagent-lite] Watchdog: delegation ${record.delegationId} has shown no visible progress for about ${minutes} minute(s).`)
+    }
+    lines.push(`Execution ${record.execution.id ?? 'unknown'}; member ${record.member.name ?? 'unknown'}; child session ${record.childSessionId ?? 'unknown'}; status ${record.status}.`)
+    lines.push('Recognized waits (approval, user answer, teammate wait) are excluded, so a normal wait is never reported as stalled.')
+    if (settings.watchdogAutoStopEnabled !== true) {
+      lines.push('Nothing was stopped: auto-stop is off (it is off by default). Next: inspect the member with send_message or AgentControl result; stop it explicitly with AgentControl stop if it is stuck.')
+    } else if (autoStopAllowed !== true) {
+      lines.push('Nothing was stopped: the host monitoring signals are insufficient for this execution, so Watchdog never auto-stops it. Next: inspect it and stop it explicitly if needed.')
+    } else {
+      lines.push(`Auto-stop is enabled: if this execution is still stalled after at least ${Math.round(settings.watchdogAutoStopMinWaitMs / 60000)} more minute(s) and ${settings.watchdogAutoStopChecks} further check(s), Watchdog requests a stop. Any progress, a new execution, or insufficient evidence cancels that.`)
+    }
+    return boundText(lines.join('\n'), LIMITS.NOTIFICATION_MAX)
+  }
+
+  /** Request a stop only when the auto-stop gate is fully satisfied. */
+  async function maybeAutoStop({ record, settings, autoStopAllowed, anomaly }) {
+    if (settings.watchdogAutoStopEnabled !== true) return
+    if (autoStopAllowed !== true) return
+    const at = now()
+    if (!autoStopDue({ watchdog: record.watchdog, executionId: record.execution.id, at, settings })) return
+    if (anomaly === null || anomaly === undefined) return
+    const treeId = record.treeId
+    const key = delegationKey(treeId, record.delegationId)
+    const caller = await callerOfTree(treeId)
+    if (caller === undefined) return
+    // Called while holding the tree lock: re-read, re-verify the exact
+    // execution, then request the stop through the normal stop path.
+    let current
+    try {
+      current = await store.read(TABLES.delegations, key)
+    } catch {
+      return
+    }
+    if (current === undefined || current === null) return
+    // Evidence must still prove this exact execution is the stalled one.
+    if (current.execution.id !== record.execution.id) return
+    if (current.status !== STATUS.RUNNING) return
+    if (isRecoveryGated(current)) return
+    const watchdog = current.watchdog ?? emptyWatchdogBlock()
+    if (!autoStopDue({ watchdog, executionId: current.execution.id, at, settings })) return
+    const withRequest = structuredClone(current)
+    withRequest.evidence = [...(current.evidence ?? []), {
+      id: `e-${(current.evidence ?? []).length + 1}`,
+      kind: 'watchdog-auto-stop',
+      at,
+      reason: 'watchdog-auto-stop',
+      callerScope: 'lite',
+      ref: anomaly.kind,
+    }]
+    withRequest.watchdog = { ...watchdog, stopRequest: { at } }
+    withRequest.updatedAt = at
+    try {
+      await store.write(TABLES.delegations, key, withRequest)
+    } catch (error) {
+      log('warn', `subagent-lite: could not record the Watchdog auto-stop for ${current.delegationId}`, error)
+      return
+    }
+    // A Watchdog-requested stop is marked durably on stop.requestedBy; when end
+    // evidence arrives as an abnormal stop it goes through the T05 task-return
+    // seam (see settleExecution).
+    await stopExecutionLocked({
+      record: withRequest,
+      key,
+      caller,
+      executionId: current.execution.id,
+      by: 'watchdog',
+    })
+  }
+
+
+  // ---- Stop-confirmation escalation (T07) ---------------------------------
+
+  /** Arm the single 5-minute escalation reminder for one stop request. */
+  async function armStopEscalation(record) {
+    if (disposed) return
+    const stop = record.stop
+    if (stop === null || stop === undefined) return
+    const settings = await readSettings()
+    const token = `${record.treeId}|${record.delegationId}|${record.execution.id}|${stop.requestedAt}`
+    if (escalationTimers.has(token)) return
+    const dueAt = stop.requestedAt + settings.stopEscalationMs
+    const cancel = schedule(() => {
+      escalationTimers.delete(token)
+      Promise.resolve()
+        .then(() => fireStopEscalation(record.treeId, record.delegationId, record.execution.id, stop.requestedAt))
+        .catch(error => log('warn', `subagent-lite: stop escalation for ${record.delegationId} failed`, error))
+    }, Math.max(0, dueAt - now()))
+    escalationTimers.set(token, { cancel, dueAt })
+  }
+
+  async function fireStopEscalation(treeId, delegationId, executionId, requestedAt) {
+    if (disposed) return
+    const key = delegationKey(treeId, delegationId)
+    await withTreeLock(treeId, async () => {
+      let record
+      try {
+        record = await store.read(TABLES.delegations, key)
+      } catch {
+        return
+      }
+      if (record === undefined || record === null) return
+      if (record.status !== STATUS.STOPPING) return
+      if (record.execution.id !== executionId) return
+      const stop = record.stop
+      if (stop === null || stop === undefined || stop.executionId !== executionId || stop.requestedAt !== requestedAt) return
+      if (isRecoveryGated(record)) return
+      const watchdog = record.watchdog ?? emptyWatchdogBlock()
+      if (watchdog.escalation !== null && watchdog.escalation !== undefined
+        && watchdog.escalation.executionId === executionId) return
+      const at = now()
+      const next = structuredClone(record)
+      next.watchdog = { ...watchdog, executionId, escalation: { at, executionId } }
+      next.updatedAt = at
+      next.evidence = [...next.evidence, {
+        id: `e-${next.evidence.length + 1}`,
+        kind: 'stop-escalation',
+        at,
+        reason: 'stop-confirmation-escalated',
+        callerScope: 'lite',
+        ref: executionId,
+      }]
+      try {
+        await store.write(TABLES.delegations, key, next)
+      } catch (error) {
+        log('warn', `subagent-lite: could not record the stop escalation for ${delegationId}`, error)
+        return
+      }
+      const caller = await callerOfTree(treeId)
+      if (caller === undefined) return
+      const minutes = Math.max(1, Math.round((at - requestedAt) / 60000))
+      const text = boundText([
+        `[subagent-lite] Stop escalation: delegation ${delegationId} is still stopping ${minutes} minute(s) after the stop request (execution ${executionId}, member ${record.member.name ?? 'unknown'}).`,
+        'This reminder is not end evidence: capacity and task ownership stay with this execution, no task was returned, and no new execution was dispatched.',
+        `Next: check the host member/session and confirm whether execution ${executionId} ended; end evidence settles it by the real outcome (a real success still counts as success).`,
+      ].join('\n'), LIMITS.NOTIFICATION_MAX)
+      try {
+        await host.notifyLead(caller, text)
+      } catch (error) {
+        log('warn', `subagent-lite: could not deliver the stop escalation for ${delegationId}`, error)
+      }
+    })
+  }
+
+  /** Backstop used by the Watchdog tick if a stop timer was lost. */
+  async function checkStopEscalations(settings) {
+    let all
+    try {
+      all = await store.list(TABLES.delegations)
+    } catch {
+      return
+    }
+    for (const record of all) {
+      if (record.status !== STATUS.STOPPING) continue
+      if (isRecoveryGated(record)) continue
+      const stop = record.stop
+      if (stop === null || stop === undefined) continue
+      if (stop.escalationSentAt !== undefined && stop.escalationSentAt !== null) continue
+      const watchdog = record.watchdog ?? emptyWatchdogBlock()
+      if (watchdog.escalation !== null && watchdog.escalation !== undefined
+        && watchdog.escalation.executionId === record.execution.id) continue
+      if (now() - stop.requestedAt < settings.stopEscalationMs) continue
+      await fireStopEscalation(record.treeId, record.delegationId, record.execution.id, stop.requestedAt)
+    }
   }
 
   async function stop(input, caller) {
@@ -4772,7 +5787,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       const key = delegationKey(treeId, record.delegationId)
       if (record.acceptance !== null && record.acceptance !== undefined
         && record.acceptance.resultVersion === input.resultVersion
-        && (record.status === STATUS.ACCEPTED_RESULT || record.status === STATUS.IN_RETENTION)) {
+        && (record.status === STATUS.ACCEPTED_RESULT || record.status === STATUS.IN_RETENTION || record.status === STATUS.RECLAIMED)) {
         return acceptReceipt(record, 'accepted', `Result version ${requestedVersionOr(input, record)} of delegation ${record.delegationId} was already accepted; nothing changed and the acceptance time is unchanged.`)
       }
       if (record.result.version !== input.resultVersion) {
@@ -4785,6 +5800,8 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         throw new LiteError('ACTIVE_EXECUTION', `Delegation ${record.delegationId} is ${record.status}; its result cannot be accepted while another execution is active. Nothing changed.`)
       }
       const at = now()
+      const settings = await readSettings()
+      const leadSteps = await readLeadStepCounter(treeId)
       const accepted = applyTransition(record, {
         to: STATUS.ACCEPTED_RESULT,
         at,
@@ -4793,13 +5810,22 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         evidence: { kind: 'acceptance', ref: String(input.resultVersion) },
       }).record
       accepted.acceptance = { resultVersion: input.resultVersion, acceptedAt: at, acceptedBy: 'lead' }
-      accepted.retention = { ...accepted.retention, baseLeadStep: accepted.retention.baseLeadStep ?? null, acceptedAt: at }
+      accepted.retention = {
+        ...retentionBaseline(record, { at, minLeadSteps: retentionMinOf(settings), leadSteps }),
+        acceptedAt: at,
+      }
+      // Both conditions now hold? Then this temporary delegation is logically
+      // reclaimed immediately; otherwise it stays visible in retention.
+      const acceptedFinal = await reclaimOnReview(accepted, { at, leadSteps, reason: 'accepted-and-retention-elapsed' })
       try {
-        await store.write(TABLES.delegations, key, accepted)
+        await store.write(TABLES.delegations, key, acceptedFinal)
       } catch (error) {
         throw new LiteError('STORAGE_WRITE_FAILED', `Could not record the acceptance of delegation ${record.delegationId} (${describeError(error)}); nothing changed.`, { cause: error })
       }
-      return acceptReceipt(accepted, 'accepted', `Delegation ${record.delegationId} result version ${input.resultVersion} accepted. Acceptance is recorded; the native teams board was not changed.`)
+      if (acceptedFinal.status === STATUS.RECLAIMED) {
+        return acceptReceipt(acceptedFinal, 'accepted', `Delegation ${record.delegationId} result version ${input.resultVersion} accepted. Its minimum retention had already elapsed, so it is now logically reclaimed: it leaves the active view while the native session, history and failure evidence remain.`)
+      }
+      return acceptReceipt(acceptedFinal, 'accepted', `Delegation ${record.delegationId} result version ${input.resultVersion} accepted. Acceptance is recorded; the native teams board was not changed. The delegation stays in its minimum retention until the Lead-step threshold elapses.`)
     })
   }
 
@@ -4860,6 +5886,8 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         throw new LiteError('NOT_CLOSABLE', `Delegation ${record.delegationId} already produced a successful result; its failure cannot be closed as if it had no successful result. Nothing changed.`)
       }
       const at = now()
+      const settings = await readSettings()
+      const leadSteps = await readLeadStepCounter(treeId)
       const closed = applyTransition(record, {
         to: STATUS.CLOSED,
         at,
@@ -4875,14 +5903,21 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         diagnostic: closed.result.diagnostic ?? null,
         childSessionId: closed.childSessionId,
       }
-      closed.retention = { ...closed.retention, closedAt: at }
+      closed.retention = {
+        ...retentionBaseline(record, { at, minLeadSteps: retentionMinOf(settings), leadSteps }),
+        closedAt: at,
+      }
       closed.waitReason = null
+      const closedFinal = await reclaimOnReview(closed, { at, leadSteps, reason: 'closed-and-retention-elapsed' })
       try {
-        await store.write(TABLES.delegations, key, closed)
+        await store.write(TABLES.delegations, key, closedFinal)
       } catch (error) {
         throw new LiteError('STORAGE_WRITE_FAILED', `Could not record the closure of delegation ${record.delegationId} (${describeError(error)}); nothing changed.`, { cause: error })
       }
-      return closeReceipt(closed, 'closed', `Delegation ${record.delegationId} closed for result version ${requestedVersion}. The real failure (${closed.result.stopReason ?? 'unknown'}) and diagnostic are preserved, the native failed session ${closed.childSessionId ?? 'none'} remains openable, and close itself did not complete or return any teams task.`)
+      if (closedFinal.status === STATUS.RECLAIMED) {
+        return closeReceipt(closedFinal, 'closed', `Delegation ${record.delegationId} closed for result version ${requestedVersion}. The real failure (${closedFinal.result.stopReason ?? 'unknown'}) and diagnostic are preserved; its minimum retention had already elapsed, so it is now logically reclaimed and leaves the active view (the native failed session ${closedFinal.childSessionId ?? 'none'} remains openable). Close did not complete or return any teams task.`)
+      }
+      return closeReceipt(closedFinal, 'closed', `Delegation ${record.delegationId} closed for result version ${requestedVersion}. The real failure (${closedFinal.result.stopReason ?? 'unknown'}) and diagnostic are preserved, the native failed session ${closedFinal.childSessionId ?? 'none'} remains openable, and close itself did not complete or return any teams task. The delegation stays in its minimum retention until the Lead-step threshold elapses.`)
     })
   }
 
@@ -5134,20 +6169,45 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
    */
   function noteSessionEvent(session, event) {
     if (event === null || event === undefined || typeof event !== 'object') return
-    if (event.type !== 'team/task' && event.type !== 'team/mode') return
-    let treeId = session?.id ?? session?.header?.id
-    if (typeof treeId !== 'string' || treeId === '') return
-    if (!callersByTree.has(treeId)) {
-      // The event's session id is the board root's session; map it to the
-      // tree id (root agent id) when they differ on the host.
-      for (const [key, caller] of callersByTree) {
-        if (caller?.root?.id === treeId || caller?.root?.session?.id === treeId) {
-          treeId = key
-          break
+    if (event.type === 'team/task' || event.type === 'team/mode') {
+      let treeId = session?.id ?? session?.header?.id
+      if (typeof treeId !== 'string' || treeId === '') return
+      if (!callersByTree.has(treeId)) {
+        // The event's session id is the board root's session; map it to the
+        // tree id (root agent id) when they differ on the host.
+        for (const [key, caller] of callersByTree) {
+          if (caller?.root?.id === treeId || caller?.root?.session?.id === treeId) {
+            treeId = key
+            break
+          }
         }
       }
+      schedulePump(treeId)
+      return
     }
-    schedulePump(treeId)
+    // T07 progress signals: Lead steps feed retention; child session events
+    // feed the Watchdog (assistant messages, tool dispatch/result, steps).
+    const sessionId = session?.id ?? session?.header?.id
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    if (event.type === 'step/end' && isLeadSession(session)) {
+      noteLeadStep(session)
+      return
+    }
+    noteChildSessionEvent(session, event)
+  }
+
+  /** A tree root (Lead) session, not a subagent session. */
+  function isLeadSession(session) {
+    const header = session?.header
+    if (header === null || header === undefined || typeof header !== 'object') return false
+    if (header.origin === 'subagent') return false
+    if (header.parentSession !== undefined && header.parentSession !== null) return false
+    return true
+  }
+
+  /** Fallback path for step/end on a root session (Lead step counting). */
+  function noteLeadStepFallback(session, event) {
+    if (event?.type === 'step/end' && isLeadSession(session)) noteLeadStep(session)
   }
 
   /**
@@ -5504,7 +6564,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       const view = {
         action: 'status',
         state: 'ok',
-        delegation: statusView(record),
+        delegation: statusView(record, await readLeadStepCounter(treeId)),
         message: `Delegation ${delegationId} is ${record.status}; next: ${nextActorOf(record.status)}.`,
       }
       const capabilities = capabilityView(capabilitySnapshot)
@@ -5520,18 +6580,27 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     } catch (error) {
       throw new LiteError('STORAGE_READ_FAILED', `Could not read delegation status (${describeError(error)}).`)
     }
-    const inTree = all.filter(record => record.treeId === treeId)
+    const treeRecords = all.filter(record => record.treeId === treeId)
+    // T07: a logically reclaimed delegation leaves the active view; its native
+    // child session/history and failure evidence remain readable with status or
+    // result addressed by delegation_id.
+    const inTree = treeRecords.filter(record => record.status !== STATUS.RECLAIMED)
+    const reclaimedCount = treeRecords.length - inTree.length
     inTree.sort((a, b) => delegationNumber(b.delegationId) - delegationNumber(a.delegationId))
+    const leadSteps = await readLeadStepCounter(treeId)
     const shown = inTree.slice(0, LIMITS.STATUS_LIST_MAX)
     const listView = {
       action: 'status',
       state: 'ok',
-      delegations: shown.map(statusView),
+      delegations: shown.map(record => statusView(record, leadSteps)),
       total: inTree.length,
       truncated: inTree.length > shown.length,
+      ...(reclaimedCount > 0 ? { reclaimed_total: reclaimedCount } : {}),
       message: inTree.length === 0
-        ? 'No delegations exist in this agent tree yet.'
-        : `${inTree.length} delegation(s) in this tree${inTree.length > shown.length ? `; showing the newest ${shown.length}` : ''}.`,
+        ? (reclaimedCount > 0
+          ? `No active delegations remain; ${reclaimedCount} logically reclaimed delegation(s) keep their native sessions and history (query one by delegation_id).`
+          : 'No delegations exist in this agent tree yet.')
+        : `${inTree.length} active delegation(s) in this tree${inTree.length > shown.length ? `; showing the newest ${shown.length}` : ''}${reclaimedCount > 0 ? `; ${reclaimedCount} reclaimed delegation(s) are outside the active view` : ''}.`,
     }
     const capabilities = capabilityView(capabilitySnapshot)
     if (capabilities !== undefined) {
@@ -5564,7 +6633,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         message: `No delegation ${delegationId} exists in this agent tree, so no result is available.`,
       }
     }
-    return resultView(record)
+    return resultView(record, await readLeadStepCounter(treeId))
   }
 
   // ---- Views --------------------------------------------------------------
@@ -5616,7 +6685,33 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     return fields
   }
 
-  function statusView(record) {
+  /** Bounded Watchdog/retention state for Lead views and T08. */
+  function watchdogView(watchdog) {
+    if (watchdog === null || watchdog === undefined) return undefined
+    const view = {}
+    if (watchdog.executionId !== null && watchdog.executionId !== undefined) view.execution_id = watchdog.executionId
+    if (watchdog.progressAt !== null && watchdog.progressAt !== undefined) view.last_progress_at = watchdog.progressAt
+    if (watchdog.waitKind !== null && watchdog.waitKind !== undefined) view.wait = watchdog.waitKind
+    if (watchdog.alert !== null && watchdog.alert !== undefined) {
+      view.alert = {
+        kind: watchdog.alert.kind,
+        at: watchdog.alert.at,
+        since: watchdog.alert.since,
+        ...(watchdog.alert.tool === undefined || watchdog.alert.tool === null ? {} : { tool: watchdog.alert.tool }),
+      }
+    }
+    if (Number.isInteger(watchdog.rechecks) && watchdog.rechecks > 0) view.rechecks = watchdog.rechecks
+    if (watchdog.stopRequest !== null && watchdog.stopRequest !== undefined) {
+      view.auto_stop_requested_at = watchdog.stopRequest.at
+    }
+    if (watchdog.escalation !== null && watchdog.escalation !== undefined) {
+      view.stop_escalated_at = watchdog.escalation.at
+      view.stop_escalated_execution_id = watchdog.escalation.executionId
+    }
+    return Object.keys(view).length === 0 ? undefined : view
+  }
+
+  function statusView(record, leadSteps) {
     const view = {
       delegation_id: record.delegationId,
       role: record.role.name,
@@ -5670,15 +6765,27 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     if (taskBlocksView(record).length > 0) view.task_blocks = taskBlocksView(record)
     if (record.taskClaim !== undefined && record.taskClaim !== null) view.task_claim = taskClaimView(record)
     if (record.recovery !== undefined && record.recovery !== null) view.recovery = recoveryView(record.recovery)
+    const retention = retentionView(record, leadSteps)
+    if (retention !== undefined) view.retention = retention
+    const watchdog = watchdogView(record.watchdog)
+    if (watchdog !== undefined) view.watchdog = watchdog
+    if (record.stop !== null && record.stop !== undefined) {
+      if (record.stop.requestedBy === 'watchdog') view.stop_requested_by = 'watchdog'
+      if (record.watchdog?.escalation !== null && record.watchdog?.escalation !== undefined) {
+        view.stop_escalated_at = record.watchdog.escalation.at
+      }
+    }
     return view
   }
 
-  function resultView(record) {
+  function resultView(record, leadSteps) {
+    const retention = retentionView(record, leadSteps)
     const base = {
       action: 'result',
       delegation_id: record.delegationId,
       status: record.status,
       ...(record.recovery !== undefined && record.recovery !== null ? { recovery: recoveryView(record.recovery) } : {}),
+      ...(retention === undefined ? {} : { retention }),
     }
     const actor = nextActorOf(record.status)
     if (record.status === STATUS.NEEDS_VERIFICATION) {
@@ -6079,6 +7186,9 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     noteNativeStart,
     noteNativeEnd,
     noteSessionEvent,
+    noteToolResultProgress,
+    noteAgentPaused,
+    noteAgentResumed,
     noteTaskAuthorizationLost,
     triggerTerminalFailure,
     drainResumes,

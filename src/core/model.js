@@ -24,9 +24,10 @@ export const SCHEMA_VERSION = 1
  */
 export const DOMAIN_NAME = 'subagent_lite'
 // Version 2 adds the `trust` table (role trust approvals); version 3 adds the
-// `settings` table (Lite-owned queue/reminder limits). The record schemas
-// themselves remain `schemaVersion: 1`, which every record carries.
-export const DOMAIN_VERSION = 3
+// `settings` table (Lite-owned queue/reminder limits); version 4 adds the
+// `counters` table (per-tree Lead step counters for T07 retention). The record
+// schemas themselves remain `schemaVersion: 1`, which every record carries.
+export const DOMAIN_VERSION = 4
 export const LAYOUT = 'per-record'
 
 export const TABLES = Object.freeze({
@@ -34,6 +35,7 @@ export const TABLES = Object.freeze({
   trees: 'trees',
   trust: 'trust',
   settings: 'settings',
+  counters: 'counters',
 })
 
 /** Delegation status ids (English in code; Chinese labels live only in the UI). */
@@ -111,11 +113,24 @@ export const UNSTARTED_STATUSES = Object.freeze([
 /** Statuses that hold a place in the per-tree ready queue. */
 export const READY_QUEUE_STATUSES = Object.freeze([STATUS.WAITING_CAPACITY])
 
-/** Lite-owned default queue/reminder settings (persisted in the settings table). */
+/** Lite-owned default queue/reminder/watchdog/retention settings (persisted in the settings table). */
 export const DEFAULT_SETTINGS = Object.freeze({
   maxUnstartedPerTree: 100,
   capacityWaitReminderMs: 30 * 60 * 1000,
   dependencyWaitReminderMs: 120 * 60 * 1000,
+  // T07: minimum retention measured in Lead model steps after the latest result.
+  retentionMinLeadSteps: 50,
+  // T07: Watchdog cadence and thresholds (alternatives, never additive).
+  watchdogCheckMs: 5 * 60 * 1000,
+  watchdogNoProgressMs: 20 * 60 * 1000,
+  watchdogSameToolMs: 45 * 60 * 1000,
+  // T07: auto-stop is off by default; when enabled it needs an alert, the
+  // minimum wait, and the minimum number of later rechecks.
+  watchdogAutoStopEnabled: false,
+  watchdogAutoStopMinWaitMs: 10 * 60 * 1000,
+  watchdogAutoStopChecks: 2,
+  // T07: one stop-confirmation escalation reminder after this delay.
+  stopEscalationMs: 5 * 60 * 1000,
 })
 
 /** Settings singleton key inside the settings table. */
@@ -136,8 +151,8 @@ const GUIDANCE = Object.freeze({
   [STATUS.NEEDS_VERIFICATION]: ['lead', 'A write or host action has an unknown outcome. Verify with the host before retrying; do not resubmit blindly.'],
   [STATUS.CLOSED]: ['none', 'The delegation is closed; the native session and history remain.'],
   [STATUS.ACCEPTED_RESULT]: ['none', 'The result was accepted; the native session and history remain.'],
-  [STATUS.IN_RETENTION]: ['lead', 'The result is in its retention period; acceptance or close is still required.'],
-  [STATUS.RECLAIMED]: ['none', 'The delegation was logically reclaimed; native history remains.'],
+  [STATUS.IN_RETENTION]: ['none', 'The result was reviewed and is in its minimum Lead-step retention; it is logically reclaimed when the retention elapses.'],
+  [STATUS.RECLAIMED]: ['none', 'The delegation was logically reclaimed (out of the active view); the native session, history and failure evidence remain.'],
 })
 
 /** Who must act next for a status id. */
@@ -320,6 +335,33 @@ export function parseDelegationRecord(value) {
   assertNullableNumber(retention.resultReturnedAt, 'retention.resultReturnedAt')
   assertNullableNumber(retention.baseLeadStep, 'retention.baseLeadStep')
   assertNullableNumber(retention.minLeadSteps, 'retention.minLeadSteps')
+  if (retention.acceptedAt !== undefined) assertNullableNumber(retention.acceptedAt, 'retention.acceptedAt')
+  if (retention.closedAt !== undefined) assertNullableNumber(retention.closedAt, 'retention.closedAt')
+  if (retention.reclaimedAt !== undefined) assertNullableNumber(retention.reclaimedAt, 'retention.reclaimedAt')
+
+  if (value.watchdog !== undefined && value.watchdog !== null) {
+    const watchdog = assertRecord(value.watchdog, 'watchdog')
+    assertNullableString(watchdog.executionId, 'watchdog.executionId')
+    assertNullableNumber(watchdog.progressAt, 'watchdog.progressAt')
+    assertNullableString(watchdog.waitKind, 'watchdog.waitKind')
+    if (!Number.isInteger(watchdog.rechecks) || watchdog.rechecks < 0) invalid('watchdog.rechecks', 'a non-negative integer')
+    if (watchdog.alert !== undefined && watchdog.alert !== null) {
+      const alert = assertRecord(watchdog.alert, 'watchdog.alert')
+      assertString(alert.kind, 'watchdog.alert.kind')
+      assertNumber(alert.at, 'watchdog.alert.at')
+      assertNumber(alert.since, 'watchdog.alert.since')
+      if (alert.tool !== undefined) assertNullableString(alert.tool, 'watchdog.alert.tool')
+    }
+    if (watchdog.stopRequest !== undefined && watchdog.stopRequest !== null) {
+      const stopRequest = assertRecord(watchdog.stopRequest, 'watchdog.stopRequest')
+      assertNumber(stopRequest.at, 'watchdog.stopRequest.at')
+    }
+    if (watchdog.escalation !== undefined && watchdog.escalation !== null) {
+      const escalation = assertRecord(watchdog.escalation, 'watchdog.escalation')
+      assertNumber(escalation.at, 'watchdog.escalation.at')
+      assertString(escalation.executionId, 'watchdog.escalation.executionId')
+    }
+  }
 
   if (value.handoff !== undefined && value.handoff !== null) {
     const handoff = assertRecord(value.handoff, 'handoff')
@@ -505,18 +547,58 @@ export function parseSettingsRecord(value) {
   if (!Number.isInteger(value.dependencyWaitReminderMs) || value.dependencyWaitReminderMs < 1) {
     invalid('dependencyWaitReminderMs', 'a positive integer (milliseconds)')
   }
+  // T07 fields are optional on records written before this build.
+  if (value.retentionMinLeadSteps !== undefined) {
+    if (!Number.isInteger(value.retentionMinLeadSteps) || value.retentionMinLeadSteps < 0) {
+      invalid('retentionMinLeadSteps', 'a non-negative integer')
+    }
+  }
+  for (const key of ['watchdogCheckMs', 'watchdogNoProgressMs', 'watchdogSameToolMs', 'watchdogAutoStopMinWaitMs', 'stopEscalationMs']) {
+    if (value[key] !== undefined && (!Number.isInteger(value[key]) || value[key] < 1)) {
+      invalid(key, 'a positive integer (milliseconds)')
+    }
+  }
+  if (value.watchdogAutoStopEnabled !== undefined) assertBoolean(value.watchdogAutoStopEnabled, 'watchdogAutoStopEnabled')
+  if (value.watchdogAutoStopChecks !== undefined) {
+    if (!Number.isInteger(value.watchdogAutoStopChecks) || value.watchdogAutoStopChecks < 1) {
+      invalid('watchdogAutoStopChecks', 'a positive integer')
+    }
+  }
   assertString(value.updatedBy, 'updatedBy')
   assertNumber(value.updatedAt, 'updatedAt')
   return value
 }
 
 /** Build the settings record from a complete, validated settings value. */
-export function createSettingsRecord({ maxUnstartedPerTree, capacityWaitReminderMs, dependencyWaitReminderMs, revision = 1, updatedBy = 'default', at }) {
+export function createSettingsRecord({
+  maxUnstartedPerTree,
+  capacityWaitReminderMs,
+  dependencyWaitReminderMs,
+  retentionMinLeadSteps = DEFAULT_SETTINGS.retentionMinLeadSteps,
+  watchdogCheckMs = DEFAULT_SETTINGS.watchdogCheckMs,
+  watchdogNoProgressMs = DEFAULT_SETTINGS.watchdogNoProgressMs,
+  watchdogSameToolMs = DEFAULT_SETTINGS.watchdogSameToolMs,
+  watchdogAutoStopEnabled = DEFAULT_SETTINGS.watchdogAutoStopEnabled,
+  watchdogAutoStopMinWaitMs = DEFAULT_SETTINGS.watchdogAutoStopMinWaitMs,
+  watchdogAutoStopChecks = DEFAULT_SETTINGS.watchdogAutoStopChecks,
+  stopEscalationMs = DEFAULT_SETTINGS.stopEscalationMs,
+  revision = 1,
+  updatedBy = 'default',
+  at,
+}) {
   return {
     schemaVersion: SCHEMA_VERSION,
     maxUnstartedPerTree,
     capacityWaitReminderMs,
     dependencyWaitReminderMs,
+    retentionMinLeadSteps,
+    watchdogCheckMs,
+    watchdogNoProgressMs,
+    watchdogSameToolMs,
+    watchdogAutoStopEnabled,
+    watchdogAutoStopMinWaitMs,
+    watchdogAutoStopChecks,
+    stopEscalationMs,
     revision,
     updatedBy,
     updatedAt: at,
@@ -545,13 +627,33 @@ export function parseTrustRecord(value) {
   return value
 }
 
+/**
+ * Per-tree Lead step counter (T07). Retention is measured in Lead model steps
+ * after a result was returned, so the counter must survive a restart: it lives
+ * in its own table so a queue write to the tree singleton can never race it.
+ */
+export function parseCounterRecord(value) {
+  assertRecord(value, 'counter record')
+  if (value.schemaVersion !== SCHEMA_VERSION) invalid('schemaVersion', `${SCHEMA_VERSION}`)
+  assertString(value.treeId, 'treeId')
+  if (!Number.isInteger(value.leadSteps) || value.leadSteps < 0) invalid('leadSteps', 'a non-negative integer')
+  assertNumber(value.updatedAt, 'updatedAt')
+  return value
+}
+
+/** Build the Lead step counter record for one tree. */
+export function createCounterRecord({ treeId, leadSteps = 0, at }) {
+  return { schemaVersion: SCHEMA_VERSION, treeId, leadSteps, updatedAt: at }
+}
+
 /** Plain domain spec handed to `ctx.storageDomain.open`. */
 export const STORAGE_SPEC = Object.freeze({
   name: DOMAIN_NAME,
   version: DOMAIN_VERSION,
-  // Version 1 records (delegations/trees) are still valid under version 3;
-  // version 2 added `trust` and version 3 adds `settings`.
-  compatibleVersions: Object.freeze([1, 2]),
+  // Version 1 records (delegations/trees) are still valid under version 4;
+  // version 2 added `trust`, version 3 added `settings` and version 4 adds
+  // `counters` (per-tree Lead step counters).
+  compatibleVersions: Object.freeze([1, 2, 3]),
   layout: LAYOUT,
   tables: {
     [TABLES.delegations]: {
@@ -565,6 +667,9 @@ export const STORAGE_SPEC = Object.freeze({
     },
     [TABLES.settings]: {
       valueSchema: { parse: parseSettingsRecord },
+    },
+    [TABLES.counters]: {
+      valueSchema: { parse: parseCounterRecord },
     },
   },
 })
@@ -706,7 +811,16 @@ export function createDelegationRecord({ delegationId, treeId, role, lifetime, r
       notifiedAt: null,
       evidenceId: null,
     },
-    retention: { resultReturnedAt: null, baseLeadStep: null, minLeadSteps: null },
+    retention: { resultReturnedAt: null, baseLeadStep: null, minLeadSteps: null, acceptedAt: null, closedAt: null, reclaimedAt: null },
+    watchdog: {
+      executionId: null,
+      progressAt: null,
+      alert: null,
+      rechecks: 0,
+      waitKind: null,
+      stopRequest: null,
+      escalation: null,
+    },
     taskClaim: null,
     openTasks: [],
     taskBlocks: [],
