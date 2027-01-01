@@ -602,9 +602,9 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     // is never retried or reclaimed by recovery.
     if (record.task?.teamTaskId && facts.task?.available === true) {
       if (facts.task.exists === false) {
-        base.taskClaim = { state: 'unverified', at, code: 'TASK_NOT_FOUND', detail: 'the bound team task was not found during recovery; no claim was retried' }
+        base.taskClaim = { state: 'unverified', delivery: 'unknown', at, code: 'TASK_NOT_FOUND', detail: 'the bound team task was not found during recovery; no claim was retried' }
       } else if (childId !== null && childId !== undefined && facts.task.ownerId === childId && facts.task.status === 'in_progress') {
-        base.taskClaim = { state: 'claimed', at, revision: facts.task.revision ?? null, ownerId: facts.task.ownerId ?? null, persistence: 'observed' }
+        base.taskClaim = { state: 'claimed', delivery: 'received', at, revision: facts.task.revision ?? null, ownerId: facts.task.ownerId ?? null, persistence: 'observed' }
         base.task = {
           ...base.task,
           ...taskSnapshotOf({
@@ -618,6 +618,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       } else {
         base.taskClaim = {
           state: 'unverified',
+          delivery: 'unknown',
           at,
           code: 'TASK_CLAIM_UNVERIFIED',
           detail: `task ${record.task.teamTaskId} was not observed as owned by this member during recovery; no claim was retried`,
@@ -1464,6 +1465,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         revision: record.task.revision ?? null,
         ownerId: null,
         persistence: 'intent',
+        delivery: 'pending-delivery',
       }
     }
     starting.updatedAt = at
@@ -1573,6 +1575,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         revision: taskClaim.task.revision ?? null,
         ownerId: taskClaim.task.ownerId ?? null,
         persistence: taskClaim.persistence ?? 'confirmed',
+        delivery: 'received',
       }
     }
     running.waitReason = null
@@ -2617,7 +2620,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     failed.execution = { ...failed.execution, endedAt: failedAt }
     failed.waitReason = null
     failed.frozen = null
-    failed.delivery = { state: 'failed', messageId: null, updatedAt: failedAt }
+    failed.delivery = { state: 'failed', messageId: null, updatedAt: failedAt, code, detail: diagnostic }
     failed.resumeQueue = []
     failed.resumeBaseStatus = null
     failed.resumeBaseDelivery = null
@@ -2666,7 +2669,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     failed.execution = { ...failed.execution, endedAt: failedAt, reservedChildId: null, priorRunId: null, intentAt: null }
     failed.waitReason = null
     failed.frozen = null
-    failed.delivery = { state: 'failed', messageId: null, updatedAt: failedAt }
+    failed.delivery = { state: 'failed', messageId: null, updatedAt: failedAt, code: errorCodeOf(error) ?? 'START_FAILED', detail: diagnostic }
     failed.result = {
       ...failed.result,
       version: failed.result.version + 1,
@@ -2769,6 +2772,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     }
     failed.taskClaim = {
       state: claimUncertain ? 'unverified' : 'failed',
+      delivery: claimUncertain ? 'unknown' : 'failed',
       at: failedAt,
       code,
       detail,
@@ -5445,16 +5449,28 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
 
   function taskClaimView(record) {
     if (record.taskClaim === undefined || record.taskClaim === null) return undefined
+    const claim = record.taskClaim
+    // Task-claim delivery keeps the same four-value vocabulary as prompts and
+    // notifications: claiming = pending-delivery, claimed = received, failed =
+    // explicit failure, unverified = delivery unknown.
+    const delivery = claim.delivery !== undefined && claim.delivery !== null
+      ? claim.delivery
+      : claim.state === 'claimed' ? 'received'
+        : claim.state === 'claiming' ? 'pending-delivery'
+          : claim.state === 'unverified' ? 'unknown'
+            : claim.state === 'failed' ? 'failed'
+              : undefined
     return {
-      state: record.taskClaim.state,
-      ...(record.taskClaim.code === undefined ? {} : { code: record.taskClaim.code }),
-      ...(record.taskClaim.detail === undefined ? {} : { detail: record.taskClaim.detail }),
-      ...(record.taskClaim.at === undefined ? {} : { at: record.taskClaim.at }),
-      ...(record.taskClaim.revision === undefined || record.taskClaim.revision === null ? {} : { revision: record.taskClaim.revision }),
-      ...(record.taskClaim.ownerId === undefined || record.taskClaim.ownerId === null ? {} : { ownerId: record.taskClaim.ownerId }),
-      ...(record.taskClaim.persistence === undefined ? {} : { persistence: record.taskClaim.persistence }),
-      ...(record.taskClaim.uncertain === true ? { uncertain: true } : {}),
-      ...(record.taskClaim.returnPending === true ? { returnPending: true } : {}),
+      state: claim.state,
+      ...(delivery === undefined ? {} : { delivery }),
+      ...(claim.code === undefined ? {} : { code: claim.code }),
+      ...(claim.detail === undefined ? {} : { detail: claim.detail }),
+      ...(claim.at === undefined ? {} : { at: claim.at }),
+      ...(claim.revision === undefined || claim.revision === null ? {} : { revision: claim.revision }),
+      ...(claim.ownerId === undefined || claim.ownerId === null ? {} : { ownerId: claim.ownerId }),
+      ...(claim.persistence === undefined ? {} : { persistence: claim.persistence }),
+      ...(claim.uncertain === true ? { uncertain: true } : {}),
+      ...(claim.returnPending === true ? { returnPending: true } : {}),
     }
   }
 

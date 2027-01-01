@@ -167,6 +167,7 @@ export function createFakeHost(options = {}) {
   let pendingStartFailure = null
   let interruptFailure = null
   let sendFailure = null
+  let notificationFailure = null
   /** Native run ledger per child session (survives plugin restarts). */
   const runsByChild = new Map()
   let disposed = false
@@ -375,6 +376,11 @@ export function createFakeHost(options = {}) {
         events: [],
       },
       followup(message) {
+        if (notificationFailure !== null) {
+          const failure = notificationFailure
+          notificationFailure = null
+          throw failure
+        }
         this.followups.push(message)
         notifications.push({ to: agentId, message })
       },
@@ -1699,6 +1705,10 @@ export function createFakeHost(options = {}) {
       }
       return enabled === true
     },
+    /** Make the next Lead notification (root.followup) fail explicitly. */
+    failNextNotification(error) {
+      notificationFailure = error instanceof Error ? error : hostError('Error', 'NOTIFY_FAILED', String(error))
+    },
     failNextInterrupt(error) {
       interruptFailure = error instanceof Error ? error : hostError('SubagentError', 'HOST_ERROR', String(error))
     },
@@ -1862,6 +1872,7 @@ function createFakeStorage(options) {
         mode: rule.mode ?? 'known',
         apply: rule.apply ?? (rule.mode === 'unknown'),
         remaining: rule.times ?? 1,
+        skip: rule.skip ?? 0,
       })
       return storage
     },
@@ -1903,6 +1914,10 @@ function createFakeStorage(options) {
     for (const rule of failureRules) {
       if (rule.table !== undefined && rule.table !== table) continue
       if (rule.key !== undefined && rule.key !== key) continue
+      if (rule.skip > 0) {
+        rule.skip -= 1
+        continue
+      }
       rule.remaining -= 1
       const failure = rule.mode === 'unknown'
         ? storageError('unknown-state', 'simulated unknown storage outcome')
