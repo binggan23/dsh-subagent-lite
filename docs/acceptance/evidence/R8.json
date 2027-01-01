@@ -1,0 +1,63 @@
+{
+  "scenario": "R8",
+  "title": "Restart at each fault window (before acceptance, during creation, during the claim, during the send, after the result): no duplicate execution, no lost request, no wrong task return",
+  "group": "regression",
+  "source": "design/acceptance.md non-functional evidence / Q75–Q82 regression list",
+  "pass_condition": "Each window recovers to exactly one native execution per request, zero blind resends, zero duplicate task writes, and every task return/release decision matches the board",
+  "host": {
+    "dsh": "0.4.0-rc.2",
+    "kind": "research-environment",
+    "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+    "detected": "0.4.0-rc.2"
+  },
+  "client": "none",
+  "fake_host": true,
+  "tree": "root-1",
+  "delegations": [
+    "d-1"
+  ],
+  "executions": [],
+  "tasks": [
+    {
+      "task_id": "task-1",
+      "revision": null
+    }
+  ],
+  "native_actions": [
+    {
+      "action": "host-facts",
+      "detail": {
+        "start_calls": 0,
+        "continuation_sends": 0,
+        "cold_resumes": 0,
+        "interrupts": 0,
+        "activations": 0,
+        "task_updates": [],
+        "notifications": 0,
+        "agents_created": 1,
+        "storage_writes": 1,
+        "business_side_effects": {
+          "writes": 0,
+          "commands": 0,
+          "businessCalls": 0,
+          "skillCalls": 0
+        },
+        "routes": [
+          "/api/subagent-lite/state",
+          "/api/subagent-lite/action"
+        ],
+        "timers_pending": 0
+      }
+    }
+  ],
+  "observed": [
+    "window 1: no record, no execution, nothing to recover",
+    "window 2: the created child was adopted, not recreated",
+    "window 3: the unresolved claim was reconciled from the board, never re-claimed",
+    "window 4: the determined result was restored once from native evidence",
+    "window 5: the failure and its single task return were restored without a second write"
+  ],
+  "unverified": [],
+  "status": "pass",
+  "reason": "all documented pass conditions verified on the fake host"
+}

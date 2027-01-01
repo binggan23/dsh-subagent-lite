@@ -1,0 +1,88 @@
+{
+  "scenario": "A19",
+  "title": "Disable/upgrade-failure/uninstall: no replacement creation entry, no auto re-dispatch, no permission widening; cleanup blocks on unresolved work and preserves native facts",
+  "group": "acceptance",
+  "source": "A19 / Q72–73",
+  "pass_condition": "Unload refuses new work and restores native tools; a failed storage open registers nothing and keeps data; cleanup is blocked while unresolved; native sessions and role files are never deleted",
+  "host": {
+    "dsh": "0.4.0-rc.2",
+    "kind": "research-environment",
+    "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+    "detected": "0.4.0-rc.2"
+  },
+  "client": "none",
+  "fake_host": true,
+  "tree": "root-1",
+  "delegations": [
+    "d-1",
+    "d-2"
+  ],
+  "executions": [
+    "r-1-1"
+  ],
+  "tasks": [],
+  "native_actions": [
+    {
+      "action": "unload",
+      "detail": {
+        "tools_removed": [
+          "Agent",
+          "AgentControl"
+        ],
+        "native_restored": [
+          "subagent",
+          "subagent_fork"
+        ]
+      }
+    },
+    {
+      "action": "upgrade-failure",
+      "detail": {}
+    },
+    {
+      "action": "cleanup-blocked",
+      "detail": {
+        "unresolved": true
+      }
+    },
+    {
+      "action": "host-facts",
+      "detail": {
+        "start_calls": 2,
+        "continuation_sends": 0,
+        "cold_resumes": 0,
+        "interrupts": 2,
+        "activations": 2,
+        "task_updates": [],
+        "notifications": 0,
+        "agents_created": 3,
+        "storage_writes": 11,
+        "business_side_effects": {
+          "writes": 0,
+          "commands": 0,
+          "businessCalls": 0,
+          "skillCalls": 0
+        },
+        "routes": [],
+        "timers_pending": 0
+      }
+    }
+  ],
+  "observed": [
+    "unload removed Lite registrations and restored the native entry; the live child kept its role constraint",
+    "failed upgrade registered nothing, left the native entry intact and did not overwrite data",
+    "cleanup was blocked by unresolved work and deleted no native session, task or role file"
+  ],
+  "unverified": [
+    {
+      "part": "Cold resume of a disposed managed child after unload keeps the recorded role grant",
+      "reason": "release blocker B1: the loaded host has no post-restore restriction hook for an unloaded plugin (tests/t09-lifecycle.test.js pins the gap)"
+    },
+    {
+      "part": "Hot disable/upgrade/uninstall inside a real host process",
+      "reason": "no bundle installation or profile change is authorized in this phase; unload is modelled by the fake host"
+    }
+  ],
+  "status": "pass",
+  "reason": "reachable pass conditions verified; 2 part(s) unverified in this environment"
+}

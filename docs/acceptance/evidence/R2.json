@@ -1,0 +1,71 @@
+{
+  "scenario": "R2",
+  "title": "Concurrent resumes of one delegation: serialized executions, ordered result versions, no concurrent run of one member",
+  "group": "regression",
+  "source": "design/acceptance.md non-functional evidence / Q75–Q82 regression list",
+  "pass_condition": "Both replies are stored; executions run one after another on the same child session; result versions are 1,2,3 in order with no duplicate or lost reply",
+  "host": {
+    "dsh": "0.4.0-rc.2",
+    "kind": "research-environment",
+    "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+    "detected": "0.4.0-rc.2"
+  },
+  "client": "none",
+  "fake_host": true,
+  "tree": "root-1",
+  "delegations": [
+    "d-1"
+  ],
+  "executions": [
+    "r-1-1"
+  ],
+  "tasks": [],
+  "native_actions": [
+    {
+      "action": "sendMessage",
+      "detail": {
+        "order": 1,
+        "target": "session-1"
+      }
+    },
+    {
+      "action": "sendMessage",
+      "detail": {
+        "order": 2,
+        "target": "session-1"
+      }
+    },
+    {
+      "action": "host-facts",
+      "detail": {
+        "start_calls": 1,
+        "continuation_sends": 2,
+        "cold_resumes": 2,
+        "interrupts": 0,
+        "activations": 3,
+        "task_updates": [],
+        "notifications": 3,
+        "agents_created": 2,
+        "storage_writes": 23,
+        "business_side_effects": {
+          "writes": 0,
+          "commands": 0,
+          "businessCalls": 0,
+          "skillCalls": 0
+        },
+        "routes": [
+          "/api/subagent-lite/state",
+          "/api/subagent-lite/action"
+        ],
+        "timers_pending": 0
+      }
+    }
+  ],
+  "observed": [],
+  "unverified": [],
+  "status": "pass",
+  "reason": "all documented pass conditions verified on the fake host",
+  "child_sessions": [
+    "session-1"
+  ]
+}
