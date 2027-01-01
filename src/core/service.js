@@ -2130,6 +2130,18 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
 
   // ---- plan helpers -------------------------------------------------------
 
+  /**
+   * Append one evidence entry with the next sequential id. Every manual push
+   * goes through here so ids stay unique and ordered; `applyTransition` used
+   * to be the only other writer and keeps the same `e-<n>` scheme.
+   */
+  function appendEvidence(record, entry) {
+    const next = record.evidence ?? []
+    const id = `e-${next.length + 1}`
+    record.evidence = [...next, { id, ...entry }]
+    return id
+  }
+
   function roleSnapshot(role, projectRoot) {
     return {
       name: role.name,
@@ -3614,17 +3626,13 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       runInBackground: true,
       foregroundConverted: { at, reason },
     }
-    next.evidence = [
-      ...next.evidence,
-      {
-        id: `e-${next.evidence.length + 1}`,
-        kind: 'foreground-converted',
-        at,
-        reason: `foreground-converted-${reason}`,
-        callerScope: 'lite',
-        ref: reason,
-      },
-    ]
+    appendEvidence(next, {
+      kind: 'foreground-converted',
+      at,
+      reason: `foreground-converted-${reason}`,
+      callerScope: 'lite',
+      ref: reason,
+    })
     next.updatedAt = at
     try {
       await persistRecord(key, next)
@@ -4282,8 +4290,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
           nextSettled.openTasks = open
           nextSettled.updatedAt = now()
           if (open.length > 0) {
-            nextSettled.evidence.push({
-              id: `e-${nextSettled.evidence.length + 1}`,
+            appendEvidence(nextSettled, {
               kind: 'normal-end-open-tasks',
               at: now(),
               reason: 'normal-end-with-in-progress-tasks',
@@ -4401,17 +4408,13 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     }
     next.handoff = { ...next.handoff, endedAt, endStopReason: stopReason }
     next.updatedAt = endedAt
-    next.evidence = [
-      ...next.evidence,
-      {
-        id: `e-${next.evidence.length + 1}`,
-        kind: 'execution-ended',
-        at: endedAt,
-        reason: 'handoff-execution-ended',
-        callerScope: 'lite',
-        ref: stopReason,
-      },
-    ]
+    appendEvidence(next, {
+      kind: 'execution-ended',
+      at: endedAt,
+      reason: 'handoff-execution-ended',
+      callerScope: 'lite',
+      ref: stopReason,
+    })
     try {
       await store.write(TABLES.delegations, key, next)
     } catch (error) {
@@ -4527,9 +4530,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     if (!Array.isArray(items) || items.length === 0) return record
     const next = structuredClone(record)
     for (const item of items) {
-      const id = `e-${next.evidence.length + 1}`
-      next.evidence.push({
-        id,
+      const id = appendEvidence(next, {
         kind: 'task-return',
         at: item.at,
         reason: `task-return-${item.outcome}`,
@@ -6070,7 +6071,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
             reclaimedAt: null,
           }
           stamped.updatedAt = at
-          await storeAgree(key, stamped)
+          await writeDelegationBestEffort(key, stamped)
           return null
         }
         if (reclaimDecision(current, leadSteps).reclaim !== true) return null
@@ -6201,21 +6202,20 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         waitKind: null,
       }
       if (kind !== undefined) {
-        next.evidence = [...next.evidence, {
-          id: `e-${next.evidence.length + 1}`,
+        appendEvidence(next, {
           kind: 'watchdog-progress',
           at: progressAt,
           reason: 'watchdog-progress',
           callerScope: 'lite',
           ref: kind,
-        }]
+        })
       }
       next.updatedAt = progressAt
-      await storeAgree(key, next)
+      await writeDelegationBestEffort(key, next)
     })
   }
 
-  async function storeAgree(key, record) {
+  async function writeDelegationBestEffort(key, record) {
     try {
       await store.write(TABLES.delegations, key, record)
     } catch (error) {
@@ -6351,7 +6351,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       }
       if (!active) next.watchdog.progressAt = at
       next.updatedAt = at
-      await storeAgree(key, next)
+      await writeDelegationBestEffort(key, next)
     })
   }
 
@@ -6492,7 +6492,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         }
         if (changed) {
           next.updatedAt = at
-          await storeAgree(key, next)
+          await writeDelegationBestEffort(key, next)
         }
         return
       }
@@ -6503,7 +6503,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       if (verdict.anomaly === null) {
         if (changed) {
           next.updatedAt = at
-          await storeAgree(key, next)
+          await writeDelegationBestEffort(key, next)
         }
         return
       }
@@ -6523,7 +6523,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         }
         if (changed) {
           next.updatedAt = at
-          await storeAgree(key, next)
+          await writeDelegationBestEffort(key, next)
         }
         await maybeAutoStop({ record: next, settings, autoStopAllowed, anomaly })
         return
@@ -6536,15 +6536,14 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         rechecks: 0,
       }
       next.updatedAt = at
-      next.evidence = [...next.evidence, {
-        id: `e-${next.evidence.length + 1}`,
+      appendEvidence(next, {
         kind: 'watchdog-alert',
         at,
         reason: anomaly.kind === 'same-tool' ? 'watchdog-same-tool' : 'watchdog-no-progress',
         callerScope: 'lite',
         ref: anomaly.tool ?? String(anomaly.elapsedMs),
-      }]
-      await storeAgree(key, next)
+      })
+      await writeDelegationBestEffort(key, next)
       const caller = await callerOfTree(treeId)
       if (caller !== undefined) {
         try {
@@ -6615,14 +6614,13 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     const watchdog = current.watchdog ?? emptyWatchdogBlock()
     if (!autoStopDue({ watchdog, executionId: current.execution.id, at, settings })) return
     const withRequest = structuredClone(current)
-    withRequest.evidence = [...(current.evidence ?? []), {
-      id: `e-${(current.evidence ?? []).length + 1}`,
+    appendEvidence(withRequest, {
       kind: 'watchdog-auto-stop',
       at,
       reason: 'watchdog-auto-stop',
       callerScope: 'lite',
       ref: anomaly.kind,
-    }]
+    })
     withRequest.watchdog = { ...watchdog, stopRequest: { at } }
     withRequest.updatedAt = at
     try {
@@ -6686,14 +6684,13 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       const next = structuredClone(record)
       next.watchdog = { ...watchdog, executionId, escalation: { at, executionId } }
       next.updatedAt = at
-      next.evidence = [...next.evidence, {
-        id: `e-${next.evidence.length + 1}`,
+      appendEvidence(next, {
         kind: 'stop-escalation',
         at,
         reason: 'stop-confirmation-escalated',
         callerScope: 'lite',
         ref: executionId,
-      }]
+      })
       try {
         await store.write(TABLES.delegations, key, next)
       } catch (error) {
@@ -6858,7 +6855,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       status: record.status,
       outcome: 'success',
       result_version: record.result.version,
-      accepted_version: input_version(record),
+      accepted_version: acceptedVersionOf(record),
       next_actor: nextActorOf(record.status),
       lifetime: record.lifetime,
       member_name: record.member.name,
@@ -6868,7 +6865,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     }
   }
 
-  function input_version(record) {
+  function acceptedVersionOf(record) {
     return record.acceptance?.resultVersion ?? record.result.version
   }
 
@@ -7280,17 +7277,13 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         const next = structuredClone(record)
         if (!already) {
           next.taskBlocks = [...blocks, { taskId, at, reason, code, source: info.source ?? 'execution' }].slice(-TASK_BLOCKS_KEEP)
-          next.evidence = [
-            ...next.evidence,
-            {
-              id: `e-${next.evidence.length + 1}`,
-              kind: 'task-work-blocked',
-              at,
-              reason: 'task-work-blocked',
-              callerScope: 'subagent',
-              ref: taskId,
-            },
-          ]
+          appendEvidence(next, {
+            kind: 'task-work-blocked',
+            at,
+            reason: 'task-work-blocked',
+            callerScope: 'subagent',
+            ref: taskId,
+          })
         }
         next.updatedAt = at
         try {
