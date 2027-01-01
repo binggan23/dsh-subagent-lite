@@ -1,0 +1,287 @@
+{
+  "method": {
+    "host": "fake host (tests/fake-host.js) with the real plugin code and a manual clock/scheduler",
+    "timers": "scheduler.pendingCount() on the injected manual scheduler; a timer is only observable there while armed",
+    "writes": "storage.writes entries recorded by the fake durable store, grouped by table",
+    "model_calls": "every method of the host LLM service is instrumented; the fake host exposes no completion API",
+    "cycles": "5 enable/disable rounds plus one crash/restart round, measuring every registration surface each time"
+  },
+  "idle": {
+    "after_load": {
+      "tools": {
+        "total": 18,
+        "agent": 1,
+        "agent_control": 1
+      },
+      "guards": 2,
+      "listeners": 13,
+      "routes": 2,
+      "prompt_sections": 1,
+      "prompt_section_names": [
+        "subagent-lite:managed-entry"
+      ],
+      "timers": 0
+    },
+    "two_hours_after_load": {
+      "timer_fires": 0,
+      "notifications": 0,
+      "llm_calls": {},
+      "timers_pending": 0
+    },
+    "two_hours_after_settle": {
+      "notifications": 2,
+      "llm_calls": {},
+      "timers_pending": 0
+    }
+  },
+  "delegation": {
+    "while_running": {
+      "status": "running",
+      "timers_pending": 1,
+      "llm_calls": {}
+    },
+    "stalled_twenty_minutes": {
+      "minutes_without_progress": 20,
+      "watchdog_alerts": 1,
+      "timers_pending": 1,
+      "llm_calls": {},
+      "note": "the Watchdog uses the injected scheduler and host facts; it never calls the model"
+    },
+    "settled": {
+      "storage_writes": 8,
+      "writes_by_table": {
+        "delegations": 7,
+        "trees": 1
+      },
+      "timers_after_settle": 0,
+      "notifications": 2,
+      "llm_calls": {}
+    }
+  },
+  "waiting_work": {
+    "timers_with_running_work": 1,
+    "timers_with_capacity_wait": 3,
+    "note": "one Watchdog cadence plus the ready-queue pump tick and the wait reminder while a request waits; all three are cancelled on settle/unload"
+  },
+  "cycles": {
+    "cycles": 5,
+    "enabled": [
+      {
+        "round": 1,
+        "tools": {
+          "total": 18,
+          "agent": 1,
+          "agent_control": 1
+        },
+        "guards": 2,
+        "listeners": 13,
+        "routes": 2,
+        "prompt_sections": 1,
+        "prompt_section_names": [
+          "subagent-lite:managed-entry"
+        ],
+        "timers": 0
+      },
+      {
+        "round": 2,
+        "tools": {
+          "total": 18,
+          "agent": 1,
+          "agent_control": 1
+        },
+        "guards": 2,
+        "listeners": 13,
+        "routes": 2,
+        "prompt_sections": 1,
+        "prompt_section_names": [
+          "subagent-lite:managed-entry"
+        ],
+        "timers": 0
+      },
+      {
+        "round": 3,
+        "tools": {
+          "total": 18,
+          "agent": 1,
+          "agent_control": 1
+        },
+        "guards": 2,
+        "listeners": 13,
+        "routes": 2,
+        "prompt_sections": 1,
+        "prompt_section_names": [
+          "subagent-lite:managed-entry"
+        ],
+        "timers": 0
+      },
+      {
+        "round": 4,
+        "tools": {
+          "total": 18,
+          "agent": 1,
+          "agent_control": 1
+        },
+        "guards": 2,
+        "listeners": 13,
+        "routes": 2,
+        "prompt_sections": 1,
+        "prompt_section_names": [
+          "subagent-lite:managed-entry"
+        ],
+        "timers": 0
+      },
+      {
+        "round": 5,
+        "tools": {
+          "total": 18,
+          "agent": 1,
+          "agent_control": 1
+        },
+        "guards": 2,
+        "listeners": 13,
+        "routes": 2,
+        "prompt_sections": 1,
+        "prompt_section_names": [
+          "subagent-lite:managed-entry"
+        ],
+        "timers": 0
+      },
+      {
+        "round": 6,
+        "tools": {
+          "total": 18,
+          "agent": 1,
+          "agent_control": 1
+        },
+        "guards": 2,
+        "listeners": 13,
+        "routes": 2,
+        "prompt_sections": 1,
+        "prompt_section_names": [
+          "subagent-lite:managed-entry"
+        ],
+        "timers": 0
+      }
+    ],
+    "disabled": [
+      {
+        "round": 1,
+        "tools": {
+          "total": 16,
+          "agent": 0,
+          "agent_control": 0
+        },
+        "guards": 0,
+        "listeners": 0,
+        "routes": 0,
+        "prompt_sections": 0,
+        "prompt_section_names": [],
+        "timers": 0
+      },
+      {
+        "round": 2,
+        "tools": {
+          "total": 16,
+          "agent": 0,
+          "agent_control": 0
+        },
+        "guards": 0,
+        "listeners": 0,
+        "routes": 0,
+        "prompt_sections": 0,
+        "prompt_section_names": [],
+        "timers": 0
+      },
+      {
+        "round": 3,
+        "tools": {
+          "total": 16,
+          "agent": 0,
+          "agent_control": 0
+        },
+        "guards": 0,
+        "listeners": 0,
+        "routes": 0,
+        "prompt_sections": 0,
+        "prompt_section_names": [],
+        "timers": 0
+      },
+      {
+        "round": 4,
+        "tools": {
+          "total": 16,
+          "agent": 0,
+          "agent_control": 0
+        },
+        "guards": 0,
+        "listeners": 0,
+        "routes": 0,
+        "prompt_sections": 0,
+        "prompt_section_names": [],
+        "timers": 0
+      },
+      {
+        "round": 5,
+        "tools": {
+          "total": 16,
+          "agent": 0,
+          "agent_control": 0
+        },
+        "guards": 0,
+        "listeners": 0,
+        "routes": 0,
+        "prompt_sections": 0,
+        "prompt_section_names": [],
+        "timers": 0
+      }
+    ],
+    "after_crash": {
+      "tools": {
+        "total": 16,
+        "agent": 0,
+        "agent_control": 0
+      },
+      "guards": 0,
+      "listeners": 0,
+      "routes": 0,
+      "prompt_sections": 0,
+      "prompt_section_names": [],
+      "timers": 0
+    },
+    "after_restart": {
+      "tools": {
+        "total": 18,
+        "agent": 1,
+        "agent_control": 1
+      },
+      "guards": 2,
+      "listeners": 13,
+      "routes": 2,
+      "prompt_sections": 1,
+      "prompt_section_names": [
+        "subagent-lite:managed-entry"
+      ],
+      "timers": 0
+    },
+    "checks": {
+      "tool_registration_stable": true,
+      "guard_count_stable": true,
+      "listener_count_stable": true,
+      "route_count_stable": true,
+      "prompt_section_count_stable": true,
+      "timers_stable": true,
+      "unload_clears_plugin_registrations": true,
+      "crash_clears_plugin_registrations": true,
+      "restart_restores_same_counts": true
+    }
+  },
+  "checks": {
+    "no_timers_while_idle": true,
+    "no_model_polling_while_idle": true,
+    "no_model_calls_during_a_delegation": true,
+    "idle_produces_no_notifications": true,
+    "no_duplicate_registrations_across_cycles": true,
+    "timers_only_while_work_exists": true
+  },
+  "host_tool_count": 18
+}
