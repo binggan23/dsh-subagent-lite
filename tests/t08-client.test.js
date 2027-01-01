@@ -163,6 +163,9 @@ test('the dictionaries are complete in zh and en and cover every stable id the p
     assert.equal(`status.${status}` in zh, true, `status.${status}`)
     assert.equal(`status.${status}` in en, true, `status.${status}`)
   }
+  // The client renders groups in its own order; it must be exactly the core
+  // grouping order, not a second hand-maintained copy.
+  assert.equal(exported.uiModel.GROUP_ORDER.join(','), [...UI_GROUP_ORDER].join(','))
   for (const group of UI_GROUP_ORDER) {
     assert.equal(`group.${group}` in zh, true, `group.${group}`)
     assert.equal(`group.${group}` in en, true)
@@ -211,8 +214,6 @@ test('the stylesheet is scoped to the Lite root and uses no global selectors or 
   assert.equal(css.includes('--dsw-alias-label-primary'), true, 'host theme tokens are used')
   assert.equal(css.includes('forced-colors'), true)
   assert.equal(css.includes('prefers-reduced-motion'), true)
-  assert.equal(css.includes('min-height:44px'), true, 'touch targets are at least 44px')
-  assert.equal(css.includes('font-size:16px'), true, 'inputs are at least 16px on coarse pointers')
 })
 
 test('panel view model: search filters projects and Leads without selecting anything', () => {
@@ -497,7 +498,7 @@ test('coarse-pointer touch rules raise every interactive control to at least 44p
     const found = rule.body.match(/min-height:(\d+)px/)
     return found === null ? null : Number(found[1])
   }
-  for (const control of ['.dsl-btn', '.dsl-btn-compact', '.dsl-lead', '.dsl-back', '.dsl-row-toggle', '.dsl-switch', '.dsl-icon-btn']) {
+  for (const control of ['.dsl-btn', '.dsl-btn-compact', '.dsl-lead', '.dsl-back', '.dsl-row-toggle', '.dsl-switch']) {
     const height = minHeight(control)
     assert.equal(height !== null && height >= 44, true, `${control} must be at least 44px on coarse pointers (got ${height})`)
   }

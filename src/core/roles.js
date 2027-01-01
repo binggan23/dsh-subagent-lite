@@ -16,7 +16,7 @@
  *   diagnosed and ignored.
  */
 import { boundText, LIMITS } from '../shared/text.js'
-import { TABLES, trustKey } from './model.js'
+import { TABLES, createTrustRecord, trustKey } from './model.js'
 import {
   authorizationFingerprint,
   bodyDigest,
@@ -388,19 +388,16 @@ export function createRoleCatalog({ store, rolesFs, clock, log = () => {} }) {
         throw error
       }
       const at = clock.now()
-      const record = {
-        schemaVersion: 1,
+      const record = createTrustRecord({
         projectId,
         roleName,
         fingerprint,
         scope: project.scope,
         bodyDigest: project.bodyDigest,
         previousFingerprint: project.previousFingerprint ?? null,
-        state: 'trusted',
         approvedBy: 'user',
-        approvedAt: at,
-        updatedAt: at,
-      }
+        at,
+      })
       await store.write(TABLES.trust, trustKey(projectId, roleName), record)
       return { roleName, fingerprint, state: 'trusted', approvedAt: at }
     },
@@ -414,17 +411,17 @@ export function createRoleCatalog({ store, rolesFs, clock, log = () => {} }) {
       }
       const at = clock.now()
       const record = {
-        schemaVersion: 1,
-        projectId,
-        roleName,
-        fingerprint: project.fingerprint ?? '',
-        scope: project.scope ?? { tools: { mode: 'list', names: [] }, skills: { mode: 'list', names: [] }, preload: [], model: null, thinking: null, maxSteps: null, skillSources: {} },
-        bodyDigest: project.bodyDigest ?? '',
-        previousFingerprint: project.fingerprint ?? null,
+        ...createTrustRecord({
+          projectId,
+          roleName,
+          fingerprint: project.fingerprint ?? '',
+          scope: project.scope ?? { tools: { mode: 'list', names: [] }, skills: { mode: 'list', names: [] }, preload: [], model: null, thinking: null, maxSteps: null, skillSources: {} },
+          bodyDigest: project.bodyDigest ?? '',
+          previousFingerprint: project.fingerprint ?? null,
+          approvedBy: 'user',
+          at,
+        }),
         state: 'revoked',
-        approvedBy: 'user',
-        approvedAt: at,
-        updatedAt: at,
       }
       await store.write(TABLES.trust, trustKey(projectId, roleName), record)
       return { roleName, state: 'revoked' }

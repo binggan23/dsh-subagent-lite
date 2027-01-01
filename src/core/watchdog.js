@@ -19,20 +19,8 @@
  *   baseline.
  */
 
-/** Alert kinds persisted on the delegation record. */
-export const WATCHDOG_ALERT_KINDS = Object.freeze(['no-progress', 'same-tool'])
-
-/** Recognized pending waits excluded from "no progress" anomalies. */
-export const WATCHDOG_WAIT_KINDS = Object.freeze(['approval-or-user', 'teammate'])
-
 /** Tools whose in-flight call is a recognized teammate wait. */
 export const WATCHDOG_WAIT_TOOL_NAMES = Object.freeze(['wait_agent'])
-
-/** Delegation statuses that hold an active Lite execution under Watchdog. */
-export const WATCHDOG_TARGET_STATUSES = Object.freeze(['starting', 'running'])
-
-/** Bound on stored rechecks after an alert (the stop decision needs only a few). */
-export const WATCHDOG_MAX_RECHECKS = 1000
 
 /** Fresh in-memory progress state for one execution. */
 export function emptyProgressState() {

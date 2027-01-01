@@ -69,9 +69,6 @@ export function settingsUiView(settings) {
       { key: 'watchdog_auto_stop_checks', group: 'watchdog', kind: 'integer', min: 2, max: 100 },
       { key: 'stop_escalation_ms', group: 'watchdog', kind: 'milliseconds', min: 1, unit: 'ms' },
     ],
-    // The native subagent concurrency limit is NOT a Lite setting: the UI must
-    // never present the unstarted-request limit as a parallelism control.
-    native_parallelism_separate: true,
   }
 }
 

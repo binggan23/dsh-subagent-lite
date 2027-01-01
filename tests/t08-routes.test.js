@@ -113,7 +113,6 @@ test('the state payload is bounded and carries no raw native log', async () => {
   assert.equal(typeof response.body.settings.revision, 'number')
   assert.equal(response.body.settings.values.max_unstarted_per_tree, 100)
   assert.equal(response.body.settings.fields.some(field => field.key === 'max_unstarted_per_tree'), true)
-  assert.equal(response.body.settings.native_parallelism_separate, true)
 })
 
 test('settings save validates, keeps a newer revision and never carries trust', async () => {

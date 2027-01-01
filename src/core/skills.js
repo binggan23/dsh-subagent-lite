@@ -5,14 +5,6 @@
  * the adapter and passed in).
  */
 
-/** Effective allowed skill set: `null` means the whole model-invocable catalog. */
-export function catalogAllowedSkills(catalog) {
-  return catalog
-    .filter(skill => skill.invocation?.modelInvocable !== false)
-    .map(skill => skill.name)
-    .sort()
-}
-
 /** Render one preload skill as the plugin-authored durable context message. */
 export function renderPreloadMessage(skills) {
   if (skills.length === 0) return null

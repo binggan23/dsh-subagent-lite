@@ -13,14 +13,6 @@
  */
 import { STATUS, TERMINAL_STATUSES } from './model.js'
 
-/** Reasons that block a full cleanup; every entry names what must be resolved. */
-export const CLEANUP_BLOCKS = Object.freeze([
-  'unresolved-work',
-  'delivery-unknown',
-  'security-association',
-  'storage-unavailable',
-])
-
 const UNRESOLVED = new Set([
   STATUS.PENDING_VALIDATION,
   STATUS.ACCEPTED,

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { AGENT_ARGS, loadedHost } from './support.js'
-import { STORAGE_SPEC, parseDelegationRecord } from '../src/core/model.js'
+import { SCHEMA_VERSION, STORAGE_SPEC, parseDelegationRecord } from '../src/core/model.js'
 
 test('the public tools publish the Agent/AgentControl contract and render receipts', async () => {
   const host = await loadedHost()
@@ -88,4 +88,21 @@ test('the adapter reserves child session ids with the host UUID source', async (
   await host.callTool('Agent', AGENT_ARGS, host.root)
   const record = host.storage.records('delegations')[0]
   assert.match(record.childSessionId, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/, 'the reserved id is a real UUID from node:crypto')
+})
+
+test('trust records are built by the single schema builder so the version has one source', async () => {
+  const host = await loadedHost()
+  host.setRoleFile('project', 'reviewer.md', '---\nname: reviewer\ndescription: Reviews work.\ntools: [read]\n---\nReview carefully.')
+  const role = (await host.callTool('AgentControl', { action: 'roles' }, host.root)).roles.find(item => item.name === 'reviewer')
+  await host.ctx.subagentLite.approveRoleTrust({ roleName: 'reviewer', fingerprint: role.fingerprint, projectRoot: host.projectRoot, approvedBy: 'user' })
+  const [approved] = host.storage.records('trust')
+  assert.equal(approved.schemaVersion, SCHEMA_VERSION, 'the approved record carries the core schema version')
+  assert.equal(approved.state, 'trusted')
+  assert.doesNotThrow(() => STORAGE_SPEC.tables.trust.valueSchema.parse(approved))
+
+  await host.ctx.subagentLite.revokeRoleTrust({ roleName: 'reviewer', projectRoot: host.projectRoot })
+  const [revoked] = host.storage.records('trust')
+  assert.equal(revoked.schemaVersion, SCHEMA_VERSION)
+  assert.equal(revoked.state, 'revoked')
+  assert.doesNotThrow(() => STORAGE_SPEC.tables.trust.valueSchema.parse(revoked))
 })

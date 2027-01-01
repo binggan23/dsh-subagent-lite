@@ -2919,7 +2919,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         }
         continue
       }
-      if (isRecoveryGated(record)) continue
+      // (The recovery gate was already applied at the top of this loop.)
       if (record.childSessionId === null || record.childSessionId === undefined) continue
       if ((record.resumeQueue ?? []).length === 0) continue
       if (record.status === STATUS.WAITING_CAPACITY || record.status === STATUS.FROZEN || record.status === STATUS.WAITING_DEPENDENCY) continue

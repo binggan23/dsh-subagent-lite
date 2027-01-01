@@ -35,10 +35,6 @@ export function liteServiceOf(ctx) {
 }
 
 /** T03 seam: the role enforcement state (continuation hooks, guard, sessions). */
-export function liteEnforcementOf(ctx) {
-  return readService(ctx, 'subagentLiteEnforcement')
-}
-
 function readService(ctx, serviceName) {
   if (ctx === undefined || ctx === null) return undefined
   if (typeof ctx.get === 'function') return ctx.get(serviceName)
