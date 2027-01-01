@@ -4,7 +4,7 @@ A managed delegation layer for DeepSeek Harness (DSH) subagents. It adds two mod
 
 ## Status
 
-This package is under active implementation. The current build (T01–T09) provides:
+This package is under active implementation. The current build (T01–T10) provides:
 
 - one managed creation entry, `Agent`, for background delegations and immediate foreground waits, with built-in `general-purpose` and Markdown-defined project/user roles;
 - project/user role discovery under `.dsh/agents_lite/`, per-role diagnostics, built-in protection, whole-definition project precedence, and user-approved project role trust;
