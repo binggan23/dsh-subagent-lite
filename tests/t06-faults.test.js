@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { AGENT_ARGS, completed, failed, loadedHost, notificationText, restart, settle } from './support.js'
 
 function recordOf(host, delegationId) {
-  return host.storage.records('delegations').find(record => record.delegationId === delegationId)
+  return host.storage.records('delegations').find(record => record !== null && typeof record === 'object' && record.delegationId === delegationId)
 }
 
 function restartError(code = 'HOST_DIED') {
@@ -432,4 +432,50 @@ test('a record whose run is still live is not resumed over by recovery', async (
   assert.equal(host.startCalls.length, 2, 'no creation is retried')
   assert.equal(recordOf(host, 'd-2').execution.adopted, true)
   assert.equal(recordOf(host, 'd-2').status, 'running')
+})
+
+test('an unreadable native catalog is never treated as proof that nothing was created', async () => {
+  const host = await loadedHost()
+  const root = host.root
+  const hold = host.holdNextStart()
+  const pending = host.callTool('Agent', { ...AGENT_ARGS, name: 'maybe-created' }, root).catch(error => error)
+  await host.waitFor(() => recordOf(host, 'd-1')?.status === 'starting')
+  await host.dispose()
+  host.failNextStart(restartError('PROCESS_LOST'))
+  hold.release()
+  await settle()
+  assert.equal(recordOf(host, 'd-1').status, 'starting')
+
+  // Native descendant catalog unreadable during startup classification and the
+  // first item verification.
+  host.failNextListDescendants(new Error('catalog unavailable'), 2)
+  await restart(host)
+  const status = await host.callTool('AgentControl', { action: 'status', delegation_id: 'd-1' }, host.root)
+  assert.equal(status.delegation.recovery.category, 'possibly-executed', 'absence was not proven without the catalog')
+  assert.equal(status.delegation.recovery.state, 'needs-verification')
+
+  const confirmed = await host.callTool('AgentControl', { action: 'resume', delegation_id: 'd-1', confirm: true }, host.root)
+  assert.equal(confirmed.state, 'needs-verification')
+  assert.equal(confirmed.status, 'needs-verification')
+  const blocked = recordOf(host, 'd-1')
+  assert.equal(blocked.recovery.state, 'confirmed')
+  assert.equal(blocked.recovery.disposition, 'native-facts-unavailable')
+  assert.equal(blocked.recovery.resumeAllowed, false)
+  assert.equal(blocked.status, 'needs-verification', 'the record stays unverified, not requeued')
+  assert.equal(blocked.delivery.state, 'pending-delivery', 'delivery was not guessed')
+  assert.equal(host.startCalls.length, 1, 'no creation was attempted from unreadable facts')
+  assert.equal(host.activations.length, 0)
+  assert.match(confirmed.message, /unreadable|not proven|needs-verification/i)
+
+  // Once the catalog is readable, the Lead retries the verification: absence is
+  // now proven, so it revalidates and queues a fresh attempt (reserved id kept).
+  host.clearListDescendantsFailure()
+  const retried = await host.callTool('AgentControl', { action: 'resume', delegation_id: 'd-1', confirm: true }, host.root)
+  await host.waitFor(() => host.activations.length === 1)
+  await host.waitFor(() => recordOf(host, 'd-1').status === 'running')
+  assert.equal(retried.state, 'running')
+  assert.equal(host.startCalls.length, 2, 'one interrupted call plus the verified retry')
+  const record = recordOf(host, 'd-1')
+  assert.equal(record.recovery.disposition, 'requeued')
+  assert.equal(record.execution.attempt, 2)
 })
