@@ -130,6 +130,13 @@ spec (§9, §11) says such a combination *blocks the release*.
   path revalidates the role, trust, model, project and task before dispatch) or for
   sessions whose role happens to equal the host default.
 
+**Evidence in the suite.** `tests/t09-lifecycle.test.js` pins the gap explicitly:
+"a cold resume of a disposed managed child while unloaded is NOT constrained
+(documented release blocker B1)" asserts that the revived child sees `write` and
+`subagent` again, and that re-enabling Lite re-binds the recorded grant and
+installs the agent-scoped hard constraint. The test exists so the limitation is
+visible in CI rather than discovered in a live host.
+
 **Release decision.** Do not ship a build that claims "role hard constraints survive
 uninstall" without either (a) a supported host mechanism for post-restore
 restriction, or (b) a documented product statement that managed roles end at
@@ -149,6 +156,27 @@ section is not modified — rewriting another plugin's prompt text is out of bou
 Residual risk: the Lead sees both statements and must reconcile them. Not
 release-blocking (the corrective text is adjacent and explicit), but verify in the
 formal-0.4.x acceptance run that the Lead actually uses `Agent`.
+
+## 4b. Cleanup scope (T09 review of T08)
+
+The spec requires three separate user actions, explicit blockers, and preservation
+of native facts. Verified in `tests/t09-lifecycle.test.js` and the T08 route suite:
+
+- **Actions.** `ended` removes only reviewed/ended Lite delegation records and
+  prunes their stale queue entries; `trust` removes only the selected project's
+  Lite trust rows; `all` wipes Lite rows (delegations, trees, counters, trust) for
+  the scoped trees/project. Each needs its own explicit `confirmed: true`.
+- **Scope.** The UI passes the selected project's accessible Lead trees and that
+  project; inaccessible trees are never counted, named, blocked on or removed.
+  Settings are configuration and are kept. `cleanupPlan()`/`runCleanup()` with no
+  scope cover all Lite rows (host API only).
+- **Blockers.** `all` refuses while any unresolved work (including a
+  `plugin-stopped` freeze or a `stopping` unload request), an unknown delivery,
+  or a required security association exists. `ended` and `trust` stay available
+  independently; `ended` still refuses records with unknown delivery or a security
+  association. `storage-unavailable` blocks too.
+- **Preservation.** Cleanup never touches native sessions, boards, task history or
+  role Markdown files; `native_preserved: true` is reported on every result.
 
 ## 5. Degradation rules actually implemented
 

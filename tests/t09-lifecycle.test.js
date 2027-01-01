@@ -299,6 +299,39 @@ test('re-enable revalidates a live managed child and can only narrow its grant',
   await assert.rejects(host.callToolBypassingMask('grep', {}, child), error => error.code === 'ROLE_TOOL_DENIED')
 })
 
+// ---- 5b. cold resume after unload: the documented release blocker --------
+
+test('a cold resume of a disposed managed child while unloaded is NOT constrained (documented release blocker B1)', async () => {
+  const { apply } = await import('../index.js')
+  const host = await loadedHost()
+  await reviewedHost(host, { tools: ['read'] })
+  await host.callTool('Agent', { ...AGENT_ARGS, role: 'reviewer', name: 'cold-worker' }, host.root)
+  const record = host.storage.records('delegations')[0]
+  const child = host.activations.find(item => item.child.id === record.childSessionId).child
+  assert.deepEqual(host.visibleToolNames(child).filter(name => ['read', 'write', 'grep'].includes(name)), ['read'])
+
+  await host.dispose()
+  // The Agent is disposed and the host restores the session from native history
+  // while Lite is unloaded. Nothing of Lite is mounted, so nothing can reapply
+  // the recorded grant: the restored child sees the native tool set.
+  host.removeAgent(child.id)
+  const revived = host.addSubagent({ parent: host.root, id: record.childSessionId, name: 'revived' })
+  await settle()
+  const unloaded = host.visibleToolNames(revived)
+  assert.equal(host.agentGuardCount(revived), 0, 'no agent-scoped constraint can exist for an Agent created after unload')
+  assert.equal(unloaded.includes('write'), true, 'KNOWN GAP: the cold-resumed child is wider than its role (release blocker B1)')
+  assert.equal(unloaded.includes('subagent'), true, 'KNOWN GAP: it also regains delegation authority')
+
+  // Once Lite is enabled again, the very next reattachment narrows it back and
+  // installs the hard constraint, so the exposure lasts only while unloaded.
+  await apply(host.ctx)
+  await settle()
+  assert.equal(host.visibleToolNames(revived).includes('write'), false, 're-enable re-binds the recorded grant')
+  assert.equal(host.visibleToolNames(revived).includes('subagent'), false)
+  assert.equal(host.agentGuardCount(revived) >= 1, true, 'and installs the agent-scoped hard constraint')
+  await assert.rejects(host.callToolBypassingMask('write', {}, revived), error => error.code === 'ROLE_TOOL_DENIED')
+})
+
 // ---- 6. storage / upgrade safety ----------------------------------------
 
 test('a storage open failure does not overwrite data, auto-start or replace the native entry', async () => {
