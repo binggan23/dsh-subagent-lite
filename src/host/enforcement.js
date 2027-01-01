@@ -710,7 +710,11 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
       knownTools,
       knownSkills,
       catalogSkills: new Set(catalogSkillNames(knownSkills)),
-      maxSteps: nativeWake ? null : (grant.maxSteps ?? null),
+      // A native wake is a new execution and gets the role's full budget from
+      // step 0 (never unlimited: the recorded grant still bounds it). An
+      // existing live session keeps its in-memory step count instead of
+      // reaching this branch.
+      maxSteps: grant.maxSteps ?? null,
       steps: 0,
       budgetExhausted: false,
       preload: nativeWake ? [] : (preload ?? []),

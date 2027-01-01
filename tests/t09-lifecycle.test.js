@@ -332,6 +332,28 @@ test('a cold resume of a disposed managed child while unloaded is NOT constraine
   await assert.rejects(host.callToolBypassingMask('write', {}, revived), error => error.code === 'ROLE_TOOL_DENIED')
 })
 
+test('a native wake re-binds the recorded grant with its step budget, never unlimited', async () => {
+  const host = await loadedHost()
+  host.setRoleFile('project', 'bounded.md', roleFile({ name: 'bounded', tools: ['read'], maxSteps: 1 }))
+  const receipt = await host.callTool('AgentControl', { action: 'roles' }, host.root)
+  const project = receipt.roles.find(role => role.name === 'bounded' && role.source === 'project')
+  await host.ctx.subagentLite.approveRoleTrust({ roleName: 'bounded', fingerprint: project.fingerprint, projectRoot: host.projectRoot, approvedBy: 'user' })
+  await host.callTool('Agent', { ...AGENT_ARGS, role: 'bounded', name: 'bounded-worker' }, host.root)
+  const record = host.storage.records('delegations')[0]
+  assert.equal(record.role.scope.maxSteps, 1, 'the role budget was captured')
+
+  // The live child goes away and the same session is woken natively, with no
+  // Lite continuation: the re-bound grant must still carry `max_steps: 1`.
+  host.removeAgent(record.childSessionId)
+  const woken = host.addSubagent({ parent: host.root, id: record.childSessionId, name: 'woken-bounded' })
+  await settle()
+  assert.equal(host.visibleToolNames(woken).includes('write'), false, 'the tool grant is re-bound')
+  const first = await host.runModelStep(woken)
+  assert.equal(first.entered, true, 'the one allowed step runs')
+  const second = await host.runModelStep(woken)
+  assert.equal(second.entered, false, 'the recorded max_steps is enforced on the wake, not dropped to unlimited')
+})
+
 // ---- 6. storage / upgrade safety ----------------------------------------
 
 test('a storage open failure does not overwrite data, auto-start or replace the native entry', async () => {
