@@ -355,7 +355,17 @@ function requireTreeField(body) {
   return treeId
 }
 
+/**
+ * Resolve the Lead caller for a tree-scoped user action. Fails closed: the
+ * tree must be visible (live, non-archived root in an accessible project)
+ * before any action may touch it, using the same check as trust, cleanup and
+ * open_session.
+ */
 async function callerFor({ ports, treeId }) {
+  const tree = await ports.host.visibleTree(treeId)
+  if (tree === undefined || tree === null) {
+    throw new LiteError('TREE_NOT_ACCESSIBLE', 'That Lead tree is not accessible from this user session. Select one of the visible projects and Leads; nothing changed.')
+  }
   const caller = await ports.host.treeCaller(treeId)
   if (caller === undefined || caller === null) {
     throw new LiteError('TREE_NOT_ACCESSIBLE', 'That Lead tree is not accessible (no live Lead). Nothing changed.')
