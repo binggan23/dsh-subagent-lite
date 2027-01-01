@@ -2279,6 +2279,19 @@ function createFakeStorage(options) {
   const listFailureRules = []
   const openCalls = []
   let writeHold = null
+  let updateHold = null
+
+  /** Consume a matching one-shot hold (`put` or `update`, selected by kind). */
+  async function takeHold(table, key, kind) {
+    const hold = kind === 'update' ? updateHold : writeHold
+    if (hold === null) return
+    if (hold.table !== undefined && hold.table !== table) return
+    if (hold.key !== undefined && hold.key !== key) return
+    if (kind === 'update') updateHold = null
+    else writeHold = null
+    hold.markStarted()
+    await hold.gate
+  }
   const storage = {
     writes,
     openCalls,
@@ -2317,6 +2330,25 @@ function createFakeStorage(options) {
         started,
         release: () => {
           writeHold = null
+          release()
+        },
+      }
+    },
+    /**
+     * Pause the next `update` (atomic read-modify-write) for a record BEFORE it
+     * reads the current value, so a test can interleave another writer and
+     * prove the transform decides on fresh state, not a stale snapshot.
+     */
+    holdNextUpdate(rule = {}) {
+      let release
+      let markStarted
+      const gate = new Promise((resolve) => { release = resolve })
+      const started = new Promise((resolve) => { markStarted = resolve })
+      updateHold = { table: rule.table, key: rule.key, gate, markStarted }
+      return {
+        started,
+        release: () => {
+          updateHold = null
           release()
         },
       }
@@ -2410,14 +2442,7 @@ function createFakeStorage(options) {
       },
       async put(key, value) {
         writes.push({ table: name, key, value: structuredClone(value) })
-        if (writeHold !== null
-          && (writeHold.table === undefined || writeHold.table === name)
-          && (writeHold.key === undefined || writeHold.key === key)) {
-          const hold = writeHold
-          writeHold = null
-          hold.markStarted()
-          await hold.gate
-        }
+        await takeHold(name, key, 'put')
         const failure = nextFailure(name, key)
         if (failure !== undefined) {
           if (failure.applied) map.set(key, structuredClone(value))
@@ -2434,6 +2459,9 @@ function createFakeStorage(options) {
         return count
       },
       async update(key, fn) {
+        // Faithful to `KvTable.update`: the transform runs at the write-chain
+        // slot, i.e. it reads the record AFTER any earlier queued write lands.
+        await takeHold(name, key, 'update')
         if (!map.has(key)) throw new Error(`storage fake: missing key ${key}`)
         const next = fn(structuredClone(map.get(key)))
         map.set(key, structuredClone(next))

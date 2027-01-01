@@ -124,8 +124,16 @@ spec (§9, §11) says such a combination *blocks the release*.
   fiber, and the guard reads only the captured session (never plugin routing), so
   it keeps denying. Verified by tests.
 - A **native wake of a still-loaded** plugin reattaches the recorded bounds
-  (`reattach` / `managedChildren`), so a wake path that stays inside the loaded
-  plugin can never widen a grant.
+  (`reattach` / `managedChildren`). The re-bound grant never exceeds the recorded
+  role scope, and for records written by this build it never exceeds the
+  **start-time effective grant** either: `role.captured` snapshots the resolved
+  `inherit` grant (concrete business-tool and skill names) when the execution
+  starts, and a rebuild intersects against it instead of resolving `inherit`
+  against the catalog of the moment. A record written by an older build has no
+  `role.captured`; rebuilding it falls back to the current role scope, so its
+  `inherit` grant is bounded by the role but may include tools/skills that appeared
+  in the catalog after it started. That legacy gap is covered by B1's general
+  "only safe while loaded" statement.
 - Cold resume is therefore only safe while Lite is **loaded** (its `sendMessage`
   path revalidates the role, trust, model, project and task before dispatch) or for
   sessions whose role happens to equal the host default.
@@ -134,8 +142,11 @@ spec (§9, §11) says such a combination *blocks the release*.
 "a cold resume of a disposed managed child while unloaded is NOT constrained
 (documented release blocker B1)" asserts that the revived child sees `write` and
 `subagent` again, and that re-enabling Lite re-binds the recorded grant and
-installs the agent-scoped hard constraint. The test exists so the limitation is
-visible in CI rather than discovered in a live host.
+installs the agent-scoped hard constraint. "a rebuilt inherit grant is intersected
+with the start-time snapshot, not the current catalog" proves the `role.captured`
+contract: a business tool registered after the execution started is denied to a
+rebuilt session. Both tests exist so the limitation and its mitigation are visible
+in CI rather than discovered in a live host.
 
 **Release decision.** Do not ship a build that claims "role hard constraints survive
 uninstall" without either (a) a supported host mechanism for post-restore

@@ -128,6 +128,88 @@ test('the Lead can confirm one plugin-stopped frozen request and it actually re-
   assert.equal(host.activations.length, 2, 'the confirmed request is dispatched')
 })
 
+test('shutdown re-reads before writing: a stale freeze never clobbers a dispatched request', async () => {
+  const host = await loadedHost({ capacityLimit: 1 })
+  const root = host.root
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'holder' }, root)
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'raced' }, root)
+  const queued = recordOf(host, 'd-2')
+  assert.equal(queued.status, 'waiting-capacity')
+  const key = `${root.id}__d-2`
+
+  // Capacity frees up and the pump re-validates d-2. Pause its `starting`
+  // write in the storage chain: the medium still says waiting-capacity.
+  const writeHold = host.storage.holdNextWrite({ table: 'delegations', key })
+  host.settleActivation(0, completed('holder done'))
+  await writeHold.started
+  assert.equal(recordOf(host, 'd-2').status, 'waiting-capacity')
+
+  // The shutdown pass lists its snapshot (waiting-capacity) and pauses its
+  // conditional freeze BEFORE reading the record.
+  const updateHold = host.storage.holdNextUpdate({ table: 'delegations', key })
+  const service = host.ctx.subagentLiteService
+  const shutdown = service.shutdown({ reason: 'disabled' })
+  await updateHold.started
+
+  // The pump's queued write lands first: d-2 really is dispatching now, and
+  // because the plugin is stopping the fresh execution is stopped right away.
+  writeHold.release()
+  await host.waitFor(() => recordOf(host, 'd-2')?.status === 'stopping')
+  assert.equal(recordOf(host, 'd-2').childSessionId !== null, true, 'the child was really created before the stop')
+  updateHold.release()
+  const state = await shutdown
+
+  // The pass re-read the FRESH record and refused to freeze it: the request
+  // keeps its child session/execution and was not dispatched twice.
+  const record = recordOf(host, 'd-2')
+  assert.equal(record.frozen, null, 'a dispatched request is never frozen from the stale snapshot')
+  assert.equal(record.status, 'stopping', 'the fresh execution was recorded and then stopped')
+  assert.notEqual(record.childSessionId, null, 'the real child session is preserved')
+  assert.equal(recordOf(host, 'd-1').status, 'pending-acceptance')
+  assert.equal(host.activations.length, 2, 'the holder and exactly one raced child')
+  // The record points at the one live child; a capacity rejection retry is not
+  // a duplicate child (it is the host's own admission path).
+  const liveChildren = host.activations.filter(item => item.child?.id === record.childSessionId)
+  assert.equal(liveChildren.length, 1, 'exactly one live child matches the record')
+  assert.equal(host.startCalls.filter(call => call.label === 'subagent-lite d-2' && call.childId === record.childSessionId).length, 1, 'the recorded child was created once')
+  assert.equal(host.interruptCalls.filter(call => call.targetSessionId === record.childSessionId).length, 1, 'the child was stopped once')
+  assert.equal(state.frozen.length, 0, 'nothing was frozen')
+  assert.equal(state.skipped.some(item => item.delegationId === 'd-2'), true, 'the moved-on record is reported as skipped')
+  assert.equal(host.interruptCalls.some(call => call.targetSessionId === record.childSessionId), true, 'the started child got the stop request')
+  assert.equal(record.stop?.requestedBy, 'shutdown')
+})
+
+test('shutdown never overwrites a result that lands while it is writing', async () => {
+  const host = await loadedHost()
+  const root = host.root
+  const receipt = await host.callTool('Agent', { ...AGENT_ARGS, name: 'result-worker' }, root)
+  const child = host.activations[0].child
+  const key = `${root.id}__d-1`
+
+  // Let the shutdown pass list its snapshot (running) and pause its stop write.
+  const updateHold = host.storage.holdNextUpdate({ table: 'delegations', key })
+  const service = host.ctx.subagentLiteService
+  const shutdown = service.shutdown({ reason: 'disabled' })
+  await updateHold.started
+
+  // The child ends and its result settles while the stop write is paused.
+  host.settleChild(child.id, completed('the real result'))
+  await host.waitFor(() => recordOf(host, 'd-1').result.version === 1)
+  const settled = recordOf(host, 'd-1')
+  assert.equal(settled.status, 'pending-acceptance')
+
+  updateHold.release()
+  await shutdown
+  const record = recordOf(host, 'd-1')
+  assert.equal(record.status, 'pending-acceptance', 'the result write is not overwritten by the stop')
+  assert.equal(record.result.version, 1, 'the settled result is preserved')
+  assert.equal(record.result.summary, 'the real result')
+  assert.equal(record.stop ?? null, null, 'no stop was recorded for an execution that already ended')
+  assert.equal(host.notifications.length, 1, 'the result is delivered exactly once')
+  assert.equal(host.interruptCalls.length, 0, 'an already-ended execution is never interrupted')
+  assert.equal(recordOf(host, 'd-1').result.version, receipt ? 1 : 1)
+})
+
 // ---- 3. controllable executions get a safe stop, ownership kept ----------
 
 test('unload requests a safe stop for controllable Lite executions and keeps ownership and capacity', async () => {
@@ -332,6 +414,25 @@ test('a cold resume of a disposed managed child while unloaded is NOT constraine
   await assert.rejects(host.callToolBypassingMask('write', {}, revived), error => error.code === 'ROLE_TOOL_DENIED')
 })
 
+test('a native wake while loaded does not inherit a tool added after the execution started', async () => {
+  const host = await loadedHost()
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'wake-inherit' }, host.root)
+  const record = host.storage.records('delegations')[0]
+  host.tools.register({
+    name: 'deploy',
+    description: 'deploy things',
+    parameters: { type: 'object' },
+    output: { schema: { type: 'object', properties: { ok: { type: 'boolean' } } }, render: () => [{ type: 'text', text: 'deploy' }] },
+    async execute() { return { ok: true } },
+  })
+  host.removeAgent(record.childSessionId)
+  const woken = host.addSubagent({ parent: host.root, id: record.childSessionId, name: 'wake-inherit-again' })
+  await settle()
+  assert.equal(host.visibleToolNames(woken).includes('deploy'), false, 'the wake reattaches the captured grant, not the current catalog')
+  assert.equal(host.visibleToolNames(woken).includes('read'), true)
+  await assert.rejects(host.callToolBypassingMask('deploy', {}, woken), error => error.code === 'ROLE_TOOL_DENIED')
+})
+
 test('a native wake re-binds the recorded grant with its step budget, never unlimited', async () => {
   const host = await loadedHost()
   host.setRoleFile('project', 'bounded.md', roleFile({ name: 'bounded', tools: ['read'], maxSteps: 1 }))
@@ -352,6 +453,41 @@ test('a native wake re-binds the recorded grant with its step budget, never unli
   assert.equal(first.entered, true, 'the one allowed step runs')
   const second = await host.runModelStep(woken)
   assert.equal(second.entered, false, 'the recorded max_steps is enforced on the wake, not dropped to unlimited')
+})
+
+test('a rebuilt inherit grant is intersected with the start-time snapshot, not the current catalog', async () => {
+  const { apply } = await import('../index.js')
+  const host = await loadedHost()
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'inherit-worker' }, host.root)
+  const record = host.storage.records('delegations')[0]
+  assert.equal(record.role.scope.tools.mode, 'inherit', 'the role inherits the host business tools')
+  const captured = record.role.captured
+  assert.ok(captured !== undefined && Array.isArray(captured.tools), 'the effective grant is snapshotted at start')
+  assert.equal(captured.tools.includes('deploy'), false)
+
+  // A new business tool appears in the host catalog after the execution began.
+  host.tools.register({
+    name: 'deploy',
+    description: 'deploy things',
+    parameters: { type: 'object' },
+    output: { schema: { type: 'object', properties: { ok: { type: 'boolean' } } }, render: () => [{ type: 'text', text: 'deploy' }] },
+    async execute() { return { ok: true } },
+  })
+
+  // The live child goes away and the session is revived while Lite is unloaded;
+  // re-enabling rebuilds its session from the durable record.
+  host.removeAgent(record.childSessionId)
+  await host.dispose()
+  const revived = host.addSubagent({ parent: host.root, id: record.childSessionId, name: 'revived-inherit' })
+  await apply(host.ctx)
+  await settle()
+
+  assert.equal(host.visibleToolNames(revived).includes('deploy'), false, 'the later catalog addition is not granted')
+  assert.equal(host.visibleToolNames(revived).includes('read'), true, 'the original grant is kept')
+  assert.equal(host.visibleToolNames(revived).includes('write'), true)
+  await assert.rejects(host.callToolBypassingMask('deploy', {}, revived), error => error.code === 'ROLE_TOOL_DENIED')
+  // And the capture is never wider than the role's declared scope either.
+  assert.equal(Array.isArray(host.storage.records('delegations')[0].role.captured.tools), true)
 })
 
 // ---- 6. storage / upgrade safety ----------------------------------------
@@ -461,6 +597,43 @@ test('after a rejected open the old work stays gated and is not dispatched when 
   assert.equal(holder.recovery.category, 'possibly-executed')
   assert.equal(holder.recovery.state, 'needs-verification')
   assert.deepEqual(target.storage.records('delegations').map(record => record.status).sort(), held.map(([, status]) => status).sort(), 'the records kept their pre-failure status')
+})
+
+test('a partial activation that throws never runs the durable shutdown pass', async () => {
+  const { apply } = await import('../index.js')
+  const { createFakeHost } = await import('./fake-host.js')
+  const host = createFakeHost()
+  await apply(host.ctx)
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'running-worker' }, host.root)
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'queued-worker' }, host.root)
+  const startsBefore = host.startCalls.length
+  await host.dispose()
+  // These are the pre-restart records: one stopping execution and one frozen
+  // request, exactly what a durable shutdown pass would touch again.
+  const before = host.storage.records('delegations').map(record => [record.delegationId, record.status, record.stop ?? null, record.frozen ?? null])
+
+  // Re-activate on the same native host, but make a setup step that runs after
+  // the service exists and after the old shutdown registration point throw: a
+  // pre-existing UI route makes `ctx.inject(['connection'], ...)` fail.
+  const blocked = createFakeHost()
+  for (const record of host.storage.records('delegations')) {
+    blocked.storage.seed('delegations', `${record.treeId}__${record.delegationId}`, record)
+  }
+  for (const tree of host.storage.records('trees')) blocked.storage.seed('trees', tree.treeId, tree)
+  blocked.connection.fetch.register({ path: LITE_UI_API.statePath, methods: ['GET'], handler: async () => ({}) })
+  const interruptsBefore = blocked.interruptCalls.length
+  const error = await apply(blocked.ctx).then(() => null, reason => reason)
+  assert.ok(error instanceof Error, 'activation failed as designed')
+
+  // The plugin never became active, so it must not have frozen anything,
+  // requested any stop or interrupted any child.
+  const after = blocked.storage.records('delegations').map(record => [record.delegationId, record.status, record.stop ?? null, record.frozen ?? null])
+  assert.deepEqual(after, before, 'no durable state was rewritten by the failed activation')
+  assert.equal(blocked.interruptCalls.length, interruptsBefore, 'no stop request was issued')
+  assert.equal(blocked.startCalls.length, 0, 'nothing was dispatched')
+  assert.equal(blocked.hasTool('Agent'), false, 'no managed tool survived the failure')
+  assert.equal(blocked.visibleToolNames(blocked.root).includes('subagent'), true, 'and the native entry is intact')
+  assert.equal(startsBefore, 2)
 })
 
 // ---- 7. cleanup semantics ------------------------------------------------

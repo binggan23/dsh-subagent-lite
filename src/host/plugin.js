@@ -1024,6 +1024,14 @@ export async function apply(ctx, config = {}) {
   const registered = []
   let serviceForCleanup
   /**
+   * T09: false until `apply()` has finished every step that can throw. The
+   * shutdown pass must only run for a plugin that actually became active —
+   * a partial activation that throws and is cleaned up never ran the tools or
+   * accepted work, so spawning durable freezes/stop requests/interrupts would
+   * be side effects of a plugin that never enabled.
+   */
+  let activated = false
+  /**
    * T09: the shutdown pass promise. The host disposes effects concurrently
    * (reverse registration order, `Promise.all` in cordis `_unload`), so
    * storage close and timer disposal must explicitly wait for the pass rather
@@ -1222,25 +1230,30 @@ export async function apply(ctx, config = {}) {
     registered.push(ctx.effect(() => ctx.provide('subagentLite', userApi), 'subagent-lite:user-api'))
     registered.push(ctx.effect(() => ctx.provide('subagentLiteService', service), 'subagent-lite:service'))
     registered.push(ctx.effect(() => ctx.provide('subagentLiteEnforcement', enforcement), 'subagent-lite:enforcement'))
-    // T09 shutdown: registered last, so cordis invokes it first on unload
-    // (reverse registration order, concurrently). Its synchronous prefix sets
-    // `accepting = false` before any other disposer body runs; storage close
-    // and timer disposal above await the returned promise, so the durable
-    // freeze/stop writes and recovery evidence land before the store is closed.
-    // The native creation entry is restored only by removing registrations.
-    registered.push(ctx.effect(() => () => {
-      shutdownPromise = service.shutdown({ reason: 'disabled' })
-      return shutdownPromise
-    }, 'subagent-lite:shutdown'))
     // T08: exact Fetch routes for the global panel and the settings page. The
     // connection service is optional: without it Lite tools still run and no
-    // UI API is exposed.
+    // UI API is exposed. Registered before the shutdown effect so a throw here
+    // leaves the shutdown effect unregistered.
     if (typeof ctx.inject === 'function') {
       ctx.inject(['connection'], (scope) => {
         const ports = createUiHostPorts(scope, { service, hostPort, catalog })
         registerLiteUiRoutes(scope, { service, ports })
       })
     }
+    // T09 shutdown: registered last, so cordis invokes it first on unload
+    // (reverse registration order, concurrently). Its synchronous prefix sets
+    // `accepting = false` before any other disposer body runs; storage close
+    // and timer disposal above await the returned promise, so the durable
+    // freeze/stop writes and recovery evidence land before the store is closed.
+    // The native creation entry is restored only by removing registrations.
+    // Registered only after all setup that can throw, and guarded by
+    // `activated`, so partial-activation cleanup never runs the durable pass.
+    registered.push(ctx.effect(() => () => {
+      if (!activated) return undefined
+      shutdownPromise = service.shutdown({ reason: 'disabled' })
+      return shutdownPromise
+    }, 'subagent-lite:shutdown'))
+    activated = true
   } catch (error) {
     if (serviceForCleanup !== undefined) serviceForCleanup.dispose()
     for (const dispose of registered.reverse()) {

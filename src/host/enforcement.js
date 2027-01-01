@@ -186,6 +186,13 @@ function intentFromRecord(record) {
   const scope = record?.role?.scope
   const tools = scope?.tools
   const skills = scope?.skills
+  // T09: `role.captured` is the EFFECTIVE grant snapshotted at execution start
+  // (an `inherit` grant already resolved against the catalog of that moment).
+  // When present it is authoritative for a rebuild; only a record written by an
+  // older build falls back to resolving `inherit` against the current catalog.
+  const captured = record?.role?.captured
+  const capturedTools = Array.isArray(captured?.tools) ? captured.tools.filter(name => typeof name === 'string') : null
+  const capturedSkills = Array.isArray(captured?.skills) ? captured.skills.filter(name => typeof name === 'string') : null
   const claimed = record?.taskClaim?.state === 'claimed'
     && (record.taskClaim.ownerId === record.childSessionId || record.task?.ownerId === record.childSessionId)
   return {
@@ -193,11 +200,11 @@ function intentFromRecord(record) {
     role: { name: record?.role?.name ?? 'unknown', source: record?.role?.source ?? 'unknown' },
     projectId: record?.role?.projectRoot ?? '',
     grant: {
-      tools: tools === undefined ? [] : (tools.mode === 'inherit' ? null : [...(tools.names ?? [])]),
-      skills: skills === undefined ? [] : (skills.mode === 'inherit' ? null : [...(skills.names ?? [])]),
+      tools: capturedTools ?? (tools === undefined ? [] : (tools.mode === 'inherit' ? null : [...(tools.names ?? [])])),
+      skills: capturedSkills ?? (skills === undefined ? [] : (skills.mode === 'inherit' ? null : [...(skills.names ?? [])])),
       maxSteps: scope?.maxSteps ?? null,
     },
-    liveInherit: true,
+    liveInherit: capturedTools === null || capturedSkills === null,
     preload: [],
     knownSkills: [],
     task: record?.task?.teamTaskId === null || record?.task?.teamTaskId === undefined
@@ -731,7 +738,19 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
     sessionRegistry().set(agent, session)
     sessions.set(agent.id, session)
     if (intent.delegationId !== undefined && intent.delegationId !== null) {
-      managedChildren.set(agent.id, { intent: { ...intent, agentId: agent.id } })
+      // Remember the RESOLVED grant, not the possibly-`inherit` request: a
+      // later native wake reattaches these concrete sets, so a tool added to
+      // the host catalog in the meantime is never inherited retroactively.
+      const resolvedGrant = {
+        ...intent.grant,
+        tools: grantedTools === null ? null : [...grantedTools],
+        skills: grantedSkills === null ? null : [...grantedSkills],
+      }
+      // Only mark the grant concrete when it really is: an unresolved
+      // `inherit` (legacy record, no start-time capture) keeps `liveInherit`
+      // so the wake resolves it against the role scope as before.
+      const concrete = grantedTools !== null && grantedSkills !== null
+      managedChildren.set(agent.id, { intent: { ...intent, grant: resolvedGrant, liveInherit: concrete ? false : intent.liveInherit === true, agentId: agent.id } })
     }
     refreshRestriction(session)
     installGuard(session)
