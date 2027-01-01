@@ -354,7 +354,7 @@ export function createFakeHost(options = {}) {
     }
   }
 
-  function addAgent({ id, parent = null, memberName = null } = {}) {
+  function addAgent({ id, parent = null, memberName = null, cwd } = {}) {
     const agentId = id ?? randomUUID()
     if (agentsById.has(agentId)) throw new Error(`fake-host: duplicate agent id ${agentId}`)
     const agent = {
@@ -374,7 +374,7 @@ export function createFakeHost(options = {}) {
         id: agentId,
         header: {
           id: agentId,
-          cwd: projectRoot,
+          cwd: cwd ?? projectRoot,
           ...(parent === null ? {} : { origin: 'subagent', parentSession: parent.id }),
         },
         events: [],
@@ -424,8 +424,12 @@ export function createFakeHost(options = {}) {
     return root
   }
 
-  function addRoot({ id } = {}) {
-    const agent = addAgent({ id: id ?? `root-${++rootSeq}`, parent: null })
+  function addRoot({ id, cwd, workspaceId } = {}) {
+    const agent = addAgent({ id: id ?? `root-${++rootSeq}`, parent: null, cwd })
+    if (workspaceId !== undefined && workspaceList.some(workspace => workspace.id === workspaceId)) {
+      for (const workspace of workspaceList) workspace.sessions.delete(agent.id)
+      workspaceList.find(workspace => workspace.id === workspaceId).sessions.add(agent.id)
+    }
     rootList.push(agent)
     // The first root owns the configured board; other trees start empty.
     boards.set(agent.id, rootList.length === 1
@@ -1565,6 +1569,9 @@ export function createFakeHost(options = {}) {
       ? options.workspaces.map(item => ({ ...item, sessions: new Set(item.sessions ?? []) }))
       : [{ id: 'ws-1', title: 'Fake Project', defaultEnvironmentId: 'env-1', sessions: new Set() }]
   )
+  function workspacePathOf(workspace) {
+    return typeof workspace.path === 'string' ? workspace.path : projectRoot
+  }
   const workspaceRegistry = {
     get archivedSessionIds() {
       return [...workspaceArchived]
@@ -1596,8 +1603,9 @@ export function createFakeHost(options = {}) {
       return undefined
     },
     environments: {
-      mainDirectory() {
-        return projectRoot
+      mainDirectory(environmentId) {
+        const owner = workspaceList.find(workspace => workspace.defaultEnvironmentId === environmentId)
+        return owner === undefined ? projectRoot : workspacePathOf(owner)
       },
     },
   }
@@ -1737,6 +1745,10 @@ export function createFakeHost(options = {}) {
     removeWorkspace(workspaceId) {
       const index = workspaceList.findIndex(workspace => workspace.id === workspaceId)
       if (index >= 0) workspaceList.splice(index, 1)
+    },
+    /** Add another accessible project (workspace) with its own main directory. */
+    addWorkspace({ id, title, path, defaultEnvironmentId }) {
+      workspaceList.push({ id, title, path, defaultEnvironmentId: defaultEnvironmentId ?? `env-${id}`, sessions: new Set() })
     },
     /** Simulate a Lead tree losing its live root agent entirely. */
     removeAgent(agentId) {
