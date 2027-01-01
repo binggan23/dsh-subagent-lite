@@ -1071,6 +1071,19 @@ export async function apply(ctx, config = {}) {
         if (typeof offSession === 'function') offSession()
       }
     }, 'subagent-lite:native-evidence'))
+    // T07 Watchdog wait signals: `agent/paused` / `agent/resumed` announce a
+    // blocking wait (approval decision or user answer) on a live agent. Those
+    // waits are excluded from "no progress" anomalies.
+    registered.push(ctx.effect(() => {
+      const offPaused = ctx.on('agent/paused', (payload) => { service.noteAgentPaused(payload) }, { global: true })
+      const offResumed = ctx.on('agent/resumed', (payload) => { service.noteAgentResumed(payload) }, { global: true })
+      const offToolResult = ctx.on('tools/result', (exec) => { service.noteToolResultProgress(exec?.agent?.id) }, { global: true })
+      return () => {
+        if (typeof offPaused === 'function') offPaused()
+        if (typeof offResumed === 'function') offResumed()
+        if (typeof offToolResult === 'function') offToolResult()
+      }
+    }, 'subagent-lite:watchdog-waits'))
     registered.push(ctx.effect(() => {
       const refresh = () => {
         Promise.resolve()

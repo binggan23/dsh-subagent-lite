@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { apply } from '../index.js'
-import { AGENT_ARGS, completed, expectLiteError, loadedHost, notificationText } from './support.js'
+import { AGENT_ARGS, completed, expectLiteError, loadedHost, notificationText, reminders } from './support.js'
 
 function recordOf(host, delegationId) {
   return host.storage.records('delegations').find(record => record.delegationId === delegationId)
@@ -28,10 +28,10 @@ test('the capacity-wait reminder fires once at the default 30 minutes and the re
 
   host.clock.advance(29 * 60 * 1000)
   await new Promise(resolve => setImmediate(resolve))
-  assert.equal(host.notifications.length, 0, 'no reminder before 30 minutes')
+  assert.equal(reminders(host).length, 0, 'no reminder before 30 minutes')
   host.clock.advance(60 * 1000)
-  await host.waitFor(() => host.notifications.length === 1)
-  const text = notificationText(host.notifications[0])
+  await host.waitFor(() => reminders(host).length === 1)
+  const text = notificationText(reminders(host)[0])
   assert.match(text, /d-2/)
   assert.match(text, /slot|capacity/i)
   assert.match(text, /not dropped|still queued|nothing was dropped/i)
@@ -40,14 +40,14 @@ test('the capacity-wait reminder fires once at the default 30 minutes and the re
 
   host.clock.advance(120 * 60 * 1000)
   await new Promise(resolve => setImmediate(resolve))
-  assert.equal(host.notifications.length, 1, 'the reminder fires once per waiting phase')
+  assert.equal(reminders(host).length, 1, 'the reminder fires once per waiting phase')
 
   // The reminder does not drop the request: freeing the slot still starts it.
   host.settleActivation(0, completed('holder done'))
   await host.waitFor(() => recordOf(host, 'd-2').status === 'running')
   host.settleActivation(1, completed('queued done'))
-  await host.waitFor(() => host.notifications.length === 3)
-  assert.match(notificationText(host.notifications[2]), /queued done/)
+  await host.waitFor(() => host.notifications.some(note => /queued done/.test(notificationText(note))))
+  assert.match(notificationText(host.notifications.at(-1)), /queued done/)
 })
 
 test('reminder thresholds are configurable and a new waiting phase gets a fresh reminder', async () => {
@@ -68,13 +68,13 @@ test('reminder thresholds are configurable and a new waiting phase gets a fresh 
   assert.equal(queued.status, 'waiting-capacity')
 
   host.clock.advance(10 * 60 * 1000)
-  await host.waitFor(() => host.notifications.length === 1)
-  assert.match(notificationText(host.notifications[0]), /d-3/)
-  assert.match(notificationText(host.notifications[0]), /slot|capacity/i)
+  await host.waitFor(() => reminders(host).length === 1)
+  assert.match(notificationText(reminders(host)[0]), /d-3/)
+  assert.match(notificationText(reminders(host)[0]), /slot|capacity/i)
   host.clock.advance(5 * 60 * 1000)
-  await host.waitFor(() => host.notifications.length === 2)
-  assert.match(notificationText(host.notifications[1]), /d-1/)
-  assert.match(notificationText(host.notifications[1]), /dependenc/i)
+  await host.waitFor(() => reminders(host).length === 2)
+  assert.match(notificationText(reminders(host)[1]), /d-1/)
+  assert.match(notificationText(reminders(host)[1]), /dependenc/i)
 
   // The dependency unlocks; the new capacity phase starts a fresh reminder
   // clock only after the request becomes ready.
@@ -83,9 +83,9 @@ test('reminder thresholds are configurable and a new waiting phase gets a fresh 
   const readyAt = recordOf(host, 'd-1').waitReason.readyAt
   assert.equal(recordOf(host, 'd-1').waitReason.reminderSentAt, null)
   host.clock.advance(10 * 60 * 1000)
-  await host.waitFor(() => host.notifications.length === 3)
-  assert.match(notificationText(host.notifications[2]), /d-1/)
-  assert.match(notificationText(host.notifications[2]), /slot|capacity/i)
+  await host.waitFor(() => reminders(host).length === 3)
+  assert.match(notificationText(reminders(host)[2]), /d-1/)
+  assert.match(notificationText(reminders(host)[2]), /slot|capacity/i)
   assert.equal(recordOf(host, 'd-1').waitReason.readyAt, readyAt)
 })
 
@@ -259,12 +259,12 @@ test('timers are released on unload and a re-enable does not duplicate them', as
   const queuedAgain = await host.callTool('Agent', { ...AGENT_ARGS, name: 'queued-2' }, freshRoot)
   assert.equal(queuedAgain.status, 'waiting-capacity')
   const armed = host.scheduler.pendingCount()
-  assert.equal(armed <= 3, true, `expected at most a pump tick and one reminder timer, got ${armed}`)
+  assert.equal(armed <= 4, true, `expected at most a pump tick, one reminder timer and the Watchdog check, got ${armed}`)
   host.clock.advance(30 * 60 * 1000)
-  await host.waitFor(() => host.notifications.length === 1)
+  await host.waitFor(() => reminders(host).length === 1)
   host.clock.advance(30 * 60 * 1000)
   await new Promise(resolve => setImmediate(resolve))
-  assert.equal(host.notifications.length, 1, 'no duplicated reminder after re-enable')
+  assert.equal(reminders(host).length, 1, 'no duplicated reminder after re-enable')
 })
 
 test('a pump tick re-evaluates waiting work even without a capacity event', async () => {
