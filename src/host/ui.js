@@ -328,7 +328,7 @@ export function registerLiteUiRoutes(scope, options) {
           return jsonResponse({ ok: false, error: { code: 'FORBIDDEN', message: 'Cross-site Lite state requests are refused.' } }, 403)
         }
         if (degraded !== undefined) {
-          return jsonResponse(degradedStatePayload(degraded), 200)
+          return jsonResponse(degradedStatePayload({ capabilities: degraded, generatedAt: Date.now() }), 200)
         }
         const url = new URL(request.url)
         const query = {

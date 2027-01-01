@@ -506,3 +506,27 @@ test('the settings page reads roles and cleanup for a project and acts by projec
   assert.equal(reset.status, 200)
   assert.equal(reset.body.cleanup.removed.trust, 1)
 })
+
+test('unloading the plugin removes both UI routes', async () => {
+  const host = await loadedHost()
+  assert.equal(host.fetchRoutes.size, 2)
+  await host.dispose()
+  assert.equal(host.fetchRoutes.size, 0)
+  const after = await host.routeRequest('GET', LITE_UI_API.statePath)
+  assert.equal(after.status, 404)
+})
+
+test('degraded mode serves a state payload that explains why managed delegation is off', async () => {
+  const { apply } = await import('../index.js')
+  const { createFakeHost } = await import('./fake-host.js')
+  const host = createFakeHost({ subagents: false })
+  await apply(host.ctx)
+  const response = await host.routeRequest('GET', LITE_UI_API.statePath)
+  assert.equal(response.status, 200)
+  assert.equal(response.body.degraded, true)
+  assert.equal(response.body.projects.length, 0)
+  assert.equal(response.body.notices.some(notice => notice.code === 'CAPABILITY_SUBAGENTS_UNAVAILABLE'), true)
+  const refused = await host.routeRequest('POST', LITE_UI_API.actionPath, { action: 'update_settings', values: {} })
+  assert.equal(refused.status, 403)
+  assert.equal(refused.body.error.code, 'CAPABILITY_UNAVAILABLE')
+})

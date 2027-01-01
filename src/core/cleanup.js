@@ -11,7 +11,7 @@
  * - `all`     wipe every Lite record — blocked while any unresolved work,
  *             unknown delivery or required security association exists.
  */
-import { STATUS, TERMINAL_STATUSES, TABLES } from './model.js'
+import { STATUS, TERMINAL_STATUSES } from './model.js'
 
 /** Reasons that block a full cleanup; every entry names what must be resolved. */
 export const CLEANUP_BLOCKS = Object.freeze([
@@ -145,14 +145,6 @@ export function cleanupEligibility({ records = [], trust = [], storageOk = true 
   }
 }
 
-/** Terminal Lite records that a full cleanup would remove. */
-export function cleanupTargets(records, trust) {
-  return {
-    delegations: records.map(record => ({ treeId: record.treeId, delegationId: record.delegationId })),
-    trust: trust.map(row => ({ projectId: row.projectId, roleName: row.roleName })),
-  }
-}
-
 /**
  * Records that `ended` cleanup may remove: reviewed or closed Lite records
  * only. Unresolved, unknown-delivery and security-linked records are kept even
@@ -167,5 +159,3 @@ export function endedCleanupTargets(records) {
       && hasSecurityAssociation(record) === false)
     .map(record => ({ treeId: record.treeId, delegationId: record.delegationId }))
 }
-
-export const CLEANUP_TABLE = TABLES

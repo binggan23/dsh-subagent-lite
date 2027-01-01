@@ -430,3 +430,44 @@ test('a waiting row never renders member, exec or session identity for a queued 
   assert.equal(queued.child_session_id, undefined)
   assert.equal(queued.can.stop, false)
 })
+
+
+test('the panel and settings components render their shell without JSX', () => {
+  const { exported } = loadClient()
+  const state = { dicts: null, registrations: [] }
+  const ctx = {
+    effect(fn) { const result = fn(); return typeof result === 'function' ? result : () => {} },
+    locale: { register(ns, dicts) { state.dicts = dicts; return () => {} }, bind() { return (key) => key } },
+    slots: {
+      inject(name, cb) { return cb() },
+      register(options, component) { state.registrations.push({ options, component }); return () => {} },
+    },
+    get() { return undefined },
+  }
+  exported.apply(ctx)
+  const t = (key) => key
+  const pending = () => new Promise(() => {})
+  const api = { state: pending, action: pending, openSession: () => ({ ok: true }) }
+  const panel = state.registrations.find(entry => entry.options.name === 'main').component
+  const settings = state.registrations.find(entry => entry.options.name === 'settings.section').component
+  const panelElement = panel({ t, dslApi: api, useMediaQuery: () => false })
+  assert.equal(panelElement.type, 'div')
+  assert.equal(panelElement.props.className.includes('dsl-root'), true)
+  assert.equal(panelElement.props['data-narrow'], 'false')
+  const narrowElement = panel({ t, dslApi: api, useMediaQuery: () => true })
+  assert.equal(narrowElement.props['data-narrow'], 'true')
+  const settingsElement = settings({ t, dslApi: api })
+  assert.equal(settingsElement.type, 'div')
+  assert.equal(settingsElement.props.className.includes('dsl-settings-root'), true)
+  // The sidebar icon renders a monochrome glyph from the standard owner props.
+  const icon = state.registrations.find(entry => entry.options.name === 'sidebar.panellist').component
+  const glyph = icon({ size: 20, active: true })
+  assert.equal(glyph.props.className.includes('dsl-icon'), true)
+  const iconChild = glyph.children[0]
+  const svg = iconChild.type(iconChild.props)
+  assert.equal(svg.type, 'svg')
+  assert.equal(svg.props['aria-hidden'], 'true')
+  assert.equal(svg.props.width, 20)
+  assert.equal(Array.isArray(svg.children), true)
+  assert.equal(svg.children.length > 0, true)
+})
