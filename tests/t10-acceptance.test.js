@@ -1065,11 +1065,11 @@ test('A15: acceptance at Lead step 12, reclaim only at 50, no reclaim without ac
     await runLeadSteps(host, 12)
     const accepted = await host.callTool('AgentControl', { action: 'accept', delegation_id: receipt.delegation_id, result_version: 1 }, host.root)
     assert.equal(accepted.state, 'accepted')
-    assert.equal(accepted.status, 'accepted-result')
+    assert.equal(accepted.status, 'in-retention')
     assert.equal(recordOf(host, receipt.delegation_id).retention.minLeadSteps, 50)
     assert.equal(recordOf(host, receipt.delegation_id).retention.baseLeadStep, 0)
     await runLeadSteps(host, 37)
-    assert.equal(recordOf(host, receipt.delegation_id).status, 'accepted-result', 'still visible at step 49')
+    assert.equal(recordOf(host, receipt.delegation_id).status, 'in-retention', 'still visible at step 49')
     await runLeadSteps(host, 1)
     await host.waitFor(() => recordOf(host, receipt.delegation_id).status === 'reclaimed')
     const reclaimed = recordOf(host, receipt.delegation_id)
@@ -1116,7 +1116,7 @@ test('A15: acceptance at Lead step 12, reclaim only at 50, no reclaim without ac
     assert.equal(recordOf(retro, 'd-1').retention.minLeadSteps, 50, 'the captured threshold is unchanged')
     await retro.callTool('AgentControl', { action: 'accept', delegation_id: 'd-1', result_version: 1 }, retro.root)
     await runLeadSteps(retro, 10)
-    assert.equal(recordOf(retro, 'd-1').status, 'accepted-result', 'the shorter new threshold is not applied retroactively')
+    assert.equal(recordOf(retro, 'd-1').status, 'in-retention', 'the shorter new threshold is not applied retroactively')
     record.saw('a settings change did not shorten an already-returned result retention')
 
     // A new result needs a fresh acceptance; the old acceptance cannot cover it.
@@ -1657,7 +1657,7 @@ test('W: the cross-module walkthrough — B queued behind A, A hands off, Lead r
     await runLeadSteps(host, 12)
     const accepted = await host.callTool('AgentControl', { action: 'accept', delegation_id: review.delegation_id, result_version: 1 }, host.root)
     assert.equal(accepted.state, 'accepted')
-    assert.equal(accepted.status, 'accepted-result')
+    assert.equal(accepted.status, 'in-retention')
     assert.equal(recordOf(host, review.delegation_id).retention.minLeadSteps, 50)
     assert.equal(host.subagents.capacityOf(host.root).running, 0, 'the slot was released long before reclaim')
     record.saw('the Lead accepted the review result at step 12 while the slot was already free')
@@ -1667,7 +1667,7 @@ test('W: the cross-module walkthrough — B queued behind A, A hands off, Lead r
     const reviewsBefore = host.activations.length
     await restart(host)
     const statusAfter = await host.callTool('AgentControl', { action: 'status', delegation_id: review.delegation_id }, host.root)
-    assert.equal(statusAfter.delegation.status, 'accepted-result', 'the accepted state survived the restart')
+    assert.equal(statusAfter.delegation.status, 'in-retention', 'the accepted state survived the restart')
     assert.equal(statusAfter.delegation.retention.min_lead_steps, 50, 'the captured retention threshold survived')
     assert.equal(host.startCalls.length, startsBefore, 'the restart created no child')
     assert.equal(host.activations.length, reviewsBefore)
@@ -1680,7 +1680,7 @@ test('W: the cross-module walkthrough — B queued behind A, A hands off, Lead r
     // 8. It stays visible until step 50 and is then logically reclaimed; the
     //    native history stays addressable.
     await runLeadSteps(host, 37)
-    assert.equal(recordOf(host, review.delegation_id).status, 'accepted-result', 'still visible at step 49')
+    assert.equal(recordOf(host, review.delegation_id).status, 'in-retention', 'still visible at step 49')
     await runLeadSteps(host, 1)
     await host.waitFor(() => recordOf(host, review.delegation_id).status === 'reclaimed')
     const reclaimed = recordOf(host, review.delegation_id)
@@ -1754,7 +1754,7 @@ test('F: the failure branch — a terminal failure returns tasks item by item, k
     // Close records the real failure and cannot turn it into success.
     const closed = await host.callTool('AgentControl', { action: 'close', delegation_id: receipt.delegation_id, result_version: 1 }, host.root)
     assert.equal(closed.state, 'closed')
-    assert.equal(closed.status, 'closed')
+    assert.equal(closed.status, 'in-retention')
     const closedRecord = recordOf(host, receipt.delegation_id)
     assert.equal(closedRecord.closure.resultVersion, 1)
     assert.equal(closedRecord.closure.stopReason, 'error')
@@ -1776,7 +1776,7 @@ test('F: the failure branch — a terminal failure returns tasks item by item, k
     await ok.waitFor(() => recordOf(ok, okReceipt.delegation_id).result.version === 1)
     await expectLiteError(ok.callTool('AgentControl', { action: 'close', delegation_id: okReceipt.delegation_id, result_version: 1 }, ok.root), 'NOT_CLOSABLE', /successful|success/i)
     await expectLiteError(host.callTool('AgentControl', { action: 'accept', delegation_id: receipt.delegation_id, result_version: 1 }, host.root), 'RESULT_NOT_SUCCESS', /failure|success/i)
-    assert.equal(recordOf(host, receipt.delegation_id).status, 'closed', 'the failed delegation stays closed')
+    assert.equal(recordOf(host, receipt.delegation_id).status, 'in-retention', 'the failed delegation stays reviewed and in retention')
     assert.equal(recordOf(host, receipt.delegation_id).result.outcome, 'failure')
     record.saw('a success cannot be closed and a closed failure cannot be accepted as a success')
     record.attach(host)

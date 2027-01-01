@@ -244,7 +244,7 @@ test('accept accepts only the matching latest success, idempotently, across the 
   const accepted = await host.callTool('AgentControl', { action: 'accept', delegation_id: 'd-1', result_version: 1 }, rootA)
   assert.equal(accepted.action, 'accept')
   assert.equal(accepted.state, 'accepted')
-  assert.equal(accepted.status, 'accepted-result')
+  assert.equal(accepted.status, 'in-retention', 'the accepted result waits out its retention')
   assert.equal(accepted.result_version, 1)
   assert.equal(accepted.accepted_version, 1)
   const record = host.storage.records('delegations')[0]
@@ -303,7 +303,7 @@ test('close ends a temporary failure without faking success, board changes or lo
   const closed = await host.callTool('AgentControl', { action: 'close', delegation_id: 'd-1', result_version: 1 }, root)
   assert.equal(closed.action, 'close')
   assert.equal(closed.state, 'closed')
-  assert.equal(closed.status, 'closed')
+  assert.equal(closed.status, 'in-retention', 'the closed failure waits out its retention')
   assert.equal(closed.outcome, 'failure')
   assert.equal(closed.result_version, 1)
   assert.equal(closed.closed_version, 1)
@@ -311,7 +311,7 @@ test('close ends a temporary failure without faking success, board changes or lo
   assert.match(closed.diagnostic, /RATE_LIMIT/)
 
   const record = host.storage.records('delegations')[0]
-  assert.equal(record.status, 'closed')
+  assert.equal(record.status, 'in-retention')
   assert.equal(record.result.outcome, 'failure', 'the failure is not rewritten as success')
   assert.equal(record.result.stopReason, 'error')
   assert.match(record.result.diagnostic, /RATE_LIMIT/)
@@ -438,7 +438,7 @@ test('a success followed by a resumed failure can be closed and unblocks full cl
 
   const closed = await host.callTool('AgentControl', { action: 'close', delegation_id: 'd-1', result_version: 2 }, host.root)
   assert.equal(closed.state, 'closed')
-  assert.equal(closed.status, 'closed')
+  assert.equal(closed.status, 'in-retention')
   assert.equal(closed.outcome, 'failure', 'close never rewrites the failure as success')
   const closedRecord = host.storage.records('delegations')[0]
   assert.equal(closedRecord.closure.resultVersion, 2)

@@ -338,3 +338,21 @@ test('a resume queued behind a running execution offers cancel but never offers 
   assert.equal(stoppingEntry.can.cancel, true, 'a queued resume behind a stopping execution is still withdrawable')
   assert.equal(stoppingEntry.can.stop, false)
 })
+
+test('a reviewed result in its minimum retention is grouped as handled and labelled as retention', () => {
+  const retained = record({
+    status: STATUS.IN_RETENTION,
+    result: { version: 1, outcome: 'success', stopReason: 'completed', returnedAt: AT },
+    retention: { resultReturnedAt: AT, baseLeadStep: 0, minLeadSteps: 50, acceptedAt: AT + 1, closedAt: null, reclaimedAt: null },
+    acceptance: { resultVersion: 1, acceptedAt: AT + 1, acceptedBy: 'lead' },
+  })
+  const entry = delegationEntry(retained, { leadSteps: 12 })
+  assert.equal(entry.group, 'handled')
+  assert.equal(entry.wait_kind, 'retention', 'the retention phase has its own text-distinguishable kind')
+  assert.equal(entry.retention.state, 'pending')
+  assert.equal(entry.retention.remaining_lead_steps, 38)
+  assert.equal(entry.can.cancel, false)
+  // A legacy record still sitting in accepted-result/closed keeps its labels.
+  assert.equal(delegationEntry({ ...retained, status: STATUS.ACCEPTED_RESULT }).wait_kind, 'accepted-result')
+  assert.equal(delegationEntry({ ...retained, status: STATUS.CLOSED }).wait_kind, 'closed')
+})

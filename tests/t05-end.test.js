@@ -169,7 +169,7 @@ test('closing a failed claim never mutates the native board', async () => {
     result_version: 1,
   }, host.root)
   assert.equal(close.state, 'closed')
-  assert.equal(close.status, 'closed')
+  assert.equal(close.status, 'in-retention')
   assert.equal(JSON.stringify(host.getTask('task-1')), before.task, 'close did not complete or return the task')
   assert.equal(host.taskUpdates.length, before.updates)
   assert.equal(host.getTask('task-1').ownerId, other.id)

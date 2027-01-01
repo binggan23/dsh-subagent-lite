@@ -28,7 +28,7 @@ test('the default retention needs 50 Lead steps after the result was returned', 
   await runLeadSteps(host, 12)
   const accepted = await host.callTool('AgentControl', { action: 'accept', delegation_id: receipt.delegation_id, result_version: 1 }, host.root)
   assert.equal(accepted.state, 'accepted')
-  assert.equal(accepted.status, 'accepted-result')
+  assert.equal(accepted.status, 'in-retention', 'a temporary accepted result waits in retention')
   let record = recordOf(host, 'd-1')
   assert.equal(record.retention.minLeadSteps, 50, 'the threshold effective at return time is captured')
   assert.equal(record.retention.baseLeadStep, 0)
@@ -39,7 +39,7 @@ test('the default retention needs 50 Lead steps after the result was returned', 
   // Steps 13..49 still keep it visible.
   await runLeadSteps(host, 37)
   record = recordOf(host, 'd-1')
-  assert.equal(record.status, 'accepted-result', 'retention pending keeps the record active')
+  assert.equal(record.status, 'in-retention', 'retention pending keeps the record active')
   assert.equal((await host.callTool('AgentControl', { action: 'status' }, host.root)).total, 1)
 
   // Step 50: both conditions hold, so it is logically reclaimed.
@@ -94,7 +94,7 @@ test('a settings change is not retroactive for a result already returned', async
   assert.equal(recordOf(host, 'd-1').retention.minLeadSteps, 50, 'the captured threshold is unchanged')
   await host.callTool('AgentControl', { action: 'accept', delegation_id: 'd-1', result_version: 1 }, host.root)
   await runLeadSteps(host, 10)
-  assert.equal(recordOf(host, 'd-1').status, 'accepted-result', 'the shorter new threshold does not apply retroactively')
+  assert.equal(recordOf(host, 'd-1').status, 'in-retention', 'the shorter new threshold does not apply retroactively')
   await runLeadSteps(host, 40)
   await host.waitFor(() => recordOf(host, 'd-1').status === 'reclaimed')
 
@@ -113,7 +113,7 @@ test('a new result resets the count and needs a fresh acceptance', async () => {
   const receipt = await startResult(host)
   await host.callTool('AgentControl', { action: 'accept', delegation_id: receipt.delegation_id, result_version: 1 }, host.root)
   await runLeadSteps(host, 20)
-  assert.equal(recordOf(host, 'd-1').status, 'accepted-result')
+  assert.equal(recordOf(host, 'd-1').status, 'in-retention')
 
   // More work: a new execution and a new result version.
   await host.callTool('AgentControl', { action: 'resume', delegation_id: 'd-1', message: 'one more round' }, host.root)
@@ -158,7 +158,7 @@ test('the Lead step counter and the retention baseline survive a restart', async
   assert.equal(host.storage.records('counters')[0].leadSteps, 30, 'the counter is durable')
   await host.callTool('AgentControl', { action: 'accept', delegation_id: receipt.delegation_id, result_version: 1 }, host.root)
   await runLeadSteps(host, 19)
-  assert.equal(recordOf(host, 'd-1').status, 'accepted-result', 'the restored baseline is not restart-doubled')
+  assert.equal(recordOf(host, 'd-1').status, 'in-retention', 'the restored baseline is not restart-doubled')
   await runLeadSteps(host, 1)
   await host.waitFor(() => recordOf(host, 'd-1').status === 'reclaimed')
 })
@@ -285,7 +285,7 @@ test('a reviewed record without a captured threshold (pre-T07) gets a fresh base
   await runLeadSteps(host, 10)
   await new Promise(resolve => setImmediate(resolve))
   const stamped = recordOf(host, 'd-1')
-  assert.equal(stamped.status, 'accepted-result', 'no retroactive reclaim from an uncaptured threshold')
+  assert.equal(stamped.status, 'in-retention', 'no retroactive reclaim from an uncaptured threshold')
   assert.equal(stamped.retention.minLeadSteps, 50, 'the current threshold is captured from now')
   assert.equal(stamped.retention.baseLeadStep, 1, 'the baseline starts at the first Lead step after the upgrade')
   await runLeadSteps(host, 41)
@@ -304,4 +304,52 @@ test('a reclaimed delegation keeps its acceptance and does not re-alert or re-de
   await host.waitFor(() => false, { attempts: 8 }).catch(() => {})
   assert.equal(host.notifications.length, notifications, 'reclaim itself sends no notification')
   assert.equal(recordOf(host, 'd-1').status, 'reclaimed')
+})
+
+test('accept moves through in-retention and only then reclaimed, and the UI groups it as retained', async () => {
+  const host = await loadedHost({ manualTime: true })
+  const receipt = await startResult(host)
+  await runLeadSteps(host, 12)
+  const accepted = await host.callTool('AgentControl', { action: 'accept', delegation_id: receipt.delegation_id, result_version: 1 }, host.root)
+  assert.equal(accepted.state, 'accepted')
+  assert.equal(accepted.status, 'in-retention', 'accept expresses the spec retention state, not accepted-result')
+  let record = recordOf(host, 'd-1')
+  assert.equal(record.status, 'in-retention')
+  assert.equal(record.acceptance.resultVersion, 1, 'the acceptance evidence is kept')
+  const status = await host.callTool('AgentControl', { action: 'status', delegation_id: 'd-1' }, host.root)
+  assert.equal(status.delegation.status, 'in-retention')
+  assert.equal(status.delegation.retention.state, 'pending')
+  assert.equal(status.delegation.retention.remaining_lead_steps, 38)
+
+  // The panel groups the record as handled/retained (not lost or pending review).
+  const view = await host.callTool('AgentControl', { action: 'status' }, host.root)
+  assert.equal(view.total, 1, 'in-retention stays in the active view until reclaimed')
+
+  await runLeadSteps(host, 37)
+  assert.equal(recordOf(host, 'd-1').status, 'in-retention')
+  await runLeadSteps(host, 1)
+  await host.waitFor(() => recordOf(host, 'd-1').status === 'reclaimed')
+  record = recordOf(host, 'd-1')
+  assert.equal(record.status, 'reclaimed')
+  assert.equal(record.acceptance.resultVersion, 1, 'the acceptance evidence survives the reclaim')
+})
+
+test('close moves through in-retention and keeps the real failure until reclaimed', async () => {
+  const host = await loadedHost({ manualTime: true })
+  const receipt = await host.callTool('Agent', { ...AGENT_ARGS, name: 'failed-worker' }, host.root)
+  const child = host.activations.at(-1).child
+  host.settleChild(child.id, { output: [], stopReason: 'error', diagnostic: 'boom' })
+  await host.waitFor(() => recordOf(host, 'd-1').result.version === 1)
+  const closed = await host.callTool('AgentControl', { action: 'close', delegation_id: receipt.delegation_id, result_version: 1 }, host.root)
+  assert.equal(closed.state, 'closed')
+  assert.equal(closed.status, 'in-retention', 'close expresses the retention state while the failure is retained')
+  assert.equal(closed.outcome, 'failure')
+  const record = recordOf(host, 'd-1')
+  assert.equal(record.status, 'in-retention')
+  assert.equal(record.result.outcome, 'failure', 'the failure is never rewritten as success')
+  assert.equal(record.closure.resultVersion, 1)
+  await runLeadSteps(host, 50)
+  await host.waitFor(() => recordOf(host, 'd-1').status === 'reclaimed')
+  assert.equal(recordOf(host, 'd-1').result.outcome, 'failure')
+  assert.equal(recordOf(host, 'd-1').closure.resultVersion, 1)
 })

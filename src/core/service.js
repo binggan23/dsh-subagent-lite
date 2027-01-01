@@ -5987,6 +5987,22 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
   }
 
   /** Transition a reviewed temporary record to `reclaimed` when retention elapsed. */
+  /**
+   * A reviewed result whose minimum retention has not elapsed yet is expressed
+   * as the spec's `in-retention` state (not left as the review status): the
+   * review transition stays in the record's evidence/transitions, and the
+   * retention block drives grouping until `reclaimed`.
+   */
+  function enterRetention(record, { at }) {
+    return applyTransition(record, {
+      to: STATUS.IN_RETENTION,
+      at,
+      reason: 'retention-waiting',
+      callerScope: 'lite',
+      evidence: { kind: 'retention-waiting', ref: String(record.result.version) },
+    }).record
+  }
+
   async function reclaimOnReview(record, { at, leadSteps, reason }) {
     if (reclaimDecision(record, leadSteps).reclaim !== true) return record
     const transitioned = applyTransition(record, {
@@ -6811,8 +6827,17 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         acceptedAt: at,
       }
       // Both conditions now hold? Then this temporary delegation is logically
-      // reclaimed immediately; otherwise it stays visible in retention.
-      const acceptedFinal = await reclaimOnReview(accepted, { at, leadSteps, reason: 'accepted-and-retention-elapsed' })
+      // reclaimed immediately; otherwise it enters the explicit retention
+      // state the spec names (`in-retention`) instead of staying `accepted-result`.
+      // Persistent agents are never auto-reclaimed and carry no retention
+      // phase, so they stay `accepted-result`; a temporary result waiting out
+      // its minimum retention is expressed as `in-retention`.
+      const acceptedReviewed = accepted.lifetime !== 'temporary'
+        ? accepted
+        : reclaimDecision(accepted, leadSteps).reclaim === true
+          ? accepted
+          : enterRetention(accepted, { at })
+      const acceptedFinal = await reclaimOnReview(acceptedReviewed, { at, leadSteps, reason: 'accepted-and-retention-elapsed' })
       try {
         await store.write(TABLES.delegations, key, acceptedFinal)
       } catch (error) {
@@ -6910,7 +6935,10 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         closedAt: at,
       }
       closed.waitReason = null
-      const closedFinal = await reclaimOnReview(closed, { at, leadSteps, reason: 'closed-and-retention-elapsed' })
+      const closedReviewed = reclaimDecision(closed, leadSteps).reclaim === true
+        ? closed
+        : enterRetention(closed, { at })
+      const closedFinal = await reclaimOnReview(closedReviewed, { at, leadSteps, reason: 'closed-and-retention-elapsed' })
       try {
         await store.write(TABLES.delegations, key, closedFinal)
       } catch (error) {
