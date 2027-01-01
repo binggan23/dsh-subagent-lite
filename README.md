@@ -94,12 +94,15 @@ Gated records leave the ready FIFO, arm no reminders, and are never dispatched b
 - a **live run** is adopted as evidence (no second creation or send), and its native end settles the result once;
 - a **native run that ended** while Lite was down is restored from the host evidence (stop reason + output when available) without restarting;
 - **delivery unknown** (child exists but no proven prompt/message acceptance, or a run with no stop reason) stays `needs-verification`; the unproven queued message copy is cleared and reported, and a later explicit `resume` message starts a new instruction;
+- **native facts unreadable** is never proof of non-creation: the item stays `needs-verification` (`disposition: native-facts-unavailable`, no requeue, no resend) and the Lead retries `resume {delegation_id, confirm: true}` once the member/session catalog is readable, at which point absence can be proven and the request requeued;
 - **provably not created** is revalidated and re-queued for a fresh attempt (new attempt id, new reserved child id);
 - a **bound task claim** is reconciled from the native owner/revision (`claimed` observed, or `unverified` — never re-claimed).
 
 Pending payload copies follow a strict hygiene rule: work text and queued resume messages are stored only until the host accepts them or the request is cancelled/failed, and are cleared then. A payload that is gone but whose delivery is unproven is reported (`PAYLOAD_UNAVAILABLE`) and never reconstructed or guessed.
 
 **Restart ordering.** Plugin activation runs the reconciliation before registering the tools; it reads the durable delegation table plus native facts (`subagents.listDescendants`, `agents.get`, the optional test seam `liteSessionFacts` for run facts, `agentTeams.getTask`, and a `sessionPersistence.stat` existence fallback). Run ids/terminal run outputs are not exposed by the installed host, so without the seam recovery proves what it can and asks the Lead to verify the rest; live-host verification is T09/T10.
+
+**Fail-closed startup.** Reconciliation is only considered complete after every persisted record was classified and its recovery gate written. If the delegation table cannot be read, a record is malformed, or a recovery write fails, dispatch stays blocked (the pump returns, new `Agent`/`resume` calls are rejected with `RECOVERY_UNRESOLVED`, gated records stay in storage) and `status` surfaces `recovery_status: { reconciled: false, error: { code, detail, at, delegations } }` plus a `RECOVERY_UNRESOLVED` notice. No record is dropped. The next Lead action (`status`, `resume`, or a new `Agent`) retries the reconciliation; only a fully successful pass re-enables dispatch, and it still never auto-dispatches pre-restart work.
 
 ## Capability notices and degradation (T06)
 

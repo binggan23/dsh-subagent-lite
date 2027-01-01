@@ -203,6 +203,7 @@ const CONTROL_OUTPUT_SCHEMA = {
     recovery_category: { type: 'string' },
     capabilities: { type: 'object' },
     notices: { type: 'array', items: { type: 'object' } },
+    recovery_status: { type: 'object' },
   },
 }
 

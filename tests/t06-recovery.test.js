@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { AGENT_ARGS, completed, loadedHost, restart, settle } from './support.js'
 
 function recordOf(host, delegationId) {
-  return host.storage.records('delegations').find(record => record.delegationId === delegationId)
+  return host.storage.records('delegations').find(record => record !== null && typeof record === 'object' && record.delegationId === delegationId)
 }
 
 test('a restart does not auto-start a provably unstarted request; the Lead confirms it in a batch', async () => {
@@ -236,4 +236,106 @@ test('a waiting handoff after a restart resumes normally with a Lead message', a
   assert.match(host.messageCalls[0].content[0].text, /Keep the public API\./)
   assert.equal(recordOf(host, 'd-1').status, 'running')
   assert.equal(recordOf(host, 'd-1').childSessionId, child.id)
+})
+
+test('a failed startup reconciliation keeps dispatch blocked and surfaces the error until a retry succeeds', async () => {
+  const host = await loadedHost({ capacityLimit: 1 })
+  const root = host.root
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'holder' }, root)
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'queued' }, root)
+  const startsBefore = host.startCalls.length
+  host.storage.failNextList({ table: 'delegations', times: 100 })
+
+  await restart(host)
+  const freshRoot = host.root
+  // The holder was running: its native end settles it, but the pump must not
+  // dispatch anything while startup classification is unresolved.
+  host.settleChild(host.activations[0].child.id, completed('holder done'))
+  await settle()
+  assert.equal(recordOf(host, 'd-2').status, 'waiting-capacity')
+  assert.equal(recordOf(host, 'd-2').recovery, undefined, 'nothing was classified while reads fail')
+  assert.equal(host.startCalls.length, startsBefore, 'no dispatch while reconciliation is blocked')
+
+  // New work is rejected explicitly, never silently accepted/started.
+  await assert.rejects(
+    host.callTool('Agent', { ...AGENT_ARGS, name: 'new-work' }, freshRoot),
+    (error) => {
+      assert.equal(error.code, 'RECOVERY_UNRESOLVED')
+      assert.match(error.message, /reconcil/i)
+      return true
+    },
+  )
+  assert.equal(host.startCalls.length, startsBefore)
+  assert.equal(host.storage.records('delegations').length, 2, 'no record was lost or added')
+
+  // Status surfaces the unresolved reconciliation and its error; the records
+  // are still readable and the error names the failed read.
+  const status = await host.callTool('AgentControl', { action: 'status', delegation_id: 'd-2' }, freshRoot)
+  assert.equal(status.recovery_status.reconciled, false)
+  assert.equal(status.recovery_status.error.code, 'RECOVERY_READ_FAILED')
+  assert.equal(status.notices.some(notice => notice.code === 'RECOVERY_UNRESOLVED'), true)
+  assert.equal(status.delegation.status, 'waiting-capacity')
+  const api = await host.ctx.subagentLite.recoveryStatus()
+  assert.equal(api.reconciled, false)
+
+  // A Lead action (status) retries; once storage is readable it reconciles and
+  // classifies every record, re-gating pre-restart work.
+  host.storage.clearListFailures()
+  const healed = await host.callTool('AgentControl', { action: 'status', delegation_id: 'd-2' }, freshRoot)
+  assert.equal(healed.recovery_status.reconciled, true)
+  assert.equal(healed.recovery_status.error, undefined)
+  assert.equal(recordOf(host, 'd-2').recovery.state, 'pending-confirmation')
+  assert.equal(recordOf(host, 'd-1').recovery.category, 'possibly-executed', 'the holder was running when the process stopped')
+  assert.equal(host.startCalls.length, startsBefore, 'the successful retry still does not auto-dispatch')
+
+  // The Lead can now confirm the gated request normally.
+  const confirmed = await host.callTool('AgentControl', { action: 'resume', delegation_ids: ['d-2'] }, freshRoot)
+  assert.equal(confirmed.state, 'confirmed')
+  await host.waitFor(() => host.activations.length === 2)
+  assert.equal(recordOf(host, 'd-2').status, 'running')
+})
+
+test('a classification failure on one record keeps dispatch blocked and names the bad record', async () => {
+  const host = await loadedHost({ capacityLimit: 1 })
+  const root = host.root
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'holder' }, root)
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'queued' }, root)
+  const map = host.storage.tableMap('delegations')
+  map.set(`${root.id}__bad`, { delegationId: 'bad', treeId: root.id })
+  const startsBefore = host.startCalls.length
+
+  await restart(host)
+  const freshRoot = host.root
+  // The valid records were still classified and gated, but dispatch stays
+  // blocked until every record is reconciled.
+  assert.equal(recordOf(host, 'd-2').recovery.state, 'pending-confirmation')
+  const queuedBefore = host.storage.records('delegations').find(record => record?.delegationId === 'd-2')
+  host.settleChild(host.activations[0].child.id, completed('holder done'))
+  await settle()
+  assert.equal(host.startCalls.length, startsBefore)
+  assert.equal(recordOf(host, 'd-2').status, 'waiting-capacity')
+
+  const status = await host.callTool('AgentControl', { action: 'status', delegation_id: 'd-2' }, freshRoot)
+  assert.equal(status.recovery_status.reconciled, false)
+  assert.equal(status.recovery_status.error.code, 'RECOVERY_RECORD_INVALID')
+  assert.equal(status.recovery_status.error.delegations[0].delegation_id, 'bad')
+  assert.equal(status.recovery_status.error.delegations[0].code, 'RECOVERY_RECORD_INVALID')
+  assert.equal(status.notices.some(notice => notice.code === 'RECOVERY_UNRESOLVED'), true)
+  assert.equal(queuedBefore.status, 'waiting-capacity', 'the record was not lost')
+
+  await assert.rejects(
+    host.callTool('AgentControl', { action: 'resume', delegation_ids: ['d-2'] }, freshRoot),
+    (error) => {
+      assert.equal(error.code, 'RECOVERY_UNRESOLVED')
+      return true
+    },
+  )
+
+  // Once the malformed record is removed, a retry reconciles and the gated
+  // request still waits for the Lead.
+  map.delete(`${freshRoot.id}__bad`)
+  const healed = await host.callTool('AgentControl', { action: 'status', delegation_id: 'd-2' }, freshRoot)
+  assert.equal(healed.recovery_status.reconciled, true)
+  assert.equal(recordOf(host, 'd-2').recovery.state, 'pending-confirmation')
+  assert.equal(host.startCalls.length, startsBefore)
 })

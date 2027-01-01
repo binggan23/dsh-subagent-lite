@@ -170,6 +170,8 @@ export function createFakeHost(options = {}) {
   let interruptFailure = null
   let sendFailure = null
   let notificationFailure = null
+  let listDescendantsFailures = 0
+  let listDescendantsFailure = null
   /** Native run ledger per child session (survives plugin restarts). */
   const runsByChild = new Map()
   let disposed = false
@@ -1092,6 +1094,10 @@ export function createFakeHost(options = {}) {
       }
     },
     async listDescendants(rootSessionId) {
+      if (listDescendantsFailures > 0) {
+        listDescendantsFailures -= 1
+        throw listDescendantsFailure ?? hostError('SubagentError', 'SUBAGENT_CONTROL_QUERY_UNAVAILABLE', 'native descendant catalog is unavailable')
+      }
       // Durable descendant catalog: walk the recorded parent/child edges from
       // the requested root. Activity is derived from live unsettled runs.
       let root = agentsById.get(rootSessionId)
@@ -1742,6 +1748,17 @@ export function createFakeHost(options = {}) {
       }
       return enabled === true
     },
+    /** Make the next descendant catalog reads fail (native facts unavailable). */
+    failNextListDescendants(error, times = 1) {
+      listDescendantsFailure = error instanceof Error ? error : hostError('SubagentError', 'SUBAGENT_CONTROL_QUERY_UNAVAILABLE', String(error))
+      listDescendantsFailures = times
+      return host
+    },
+    clearListDescendantsFailure() {
+      listDescendantsFailures = 0
+      listDescendantsFailure = null
+      return host
+    },
     /** Make the next Lead notification (root.followup) fail explicitly. */
     failNextNotification(error) {
       notificationFailure = error instanceof Error ? error : hostError('Error', 'NOTIFY_FAILED', String(error))
@@ -1912,6 +1929,7 @@ function createFakeStorage(options) {
   /** Domain name -> table map, surviving close()/open() like a durable backend. */
   const durableTables = new Map()
   const failureRules = []
+  const listFailureRules = []
   const openCalls = []
   let writeHold = null
   const storage = {
@@ -1933,6 +1951,15 @@ function createFakeStorage(options) {
      * decided its record state. Tests use it to interleave a caller abort with
      * an in-flight result write.
      */
+    /** Make the next table reads (`store.list`) fail, like a broken backend. */
+    failNextList(rule = {}) {
+      listFailureRules.push({ table: rule.table, remaining: rule.times ?? 1, code: rule.code ?? 'storage-list-failed' })
+      return storage
+    },
+    clearListFailures() {
+      listFailureRules.length = 0
+      return storage
+    },
     holdNextWrite(rule = {}) {
       let release
       let markStarted
@@ -1981,12 +2008,24 @@ function createFakeStorage(options) {
     return undefined
   }
 
+  function nextListFailure(table) {
+    for (const rule of listFailureRules) {
+      if (rule.table !== undefined && rule.table !== table) continue
+      rule.remaining -= 1
+      if (rule.remaining <= 0) listFailureRules.splice(listFailureRules.indexOf(rule), 1)
+      return rule
+    }
+    return undefined
+  }
+
   function makeTable(name, map) {
     return {
       get(key) {
         return map.get(key)
       },
       entries() {
+        const rule = nextListFailure(name)
+        if (rule !== undefined) throw storageError(rule.code, `simulated list failure for table ${name}`)
         return map.entries()
       },
       keys() {
