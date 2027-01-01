@@ -485,3 +485,35 @@ test('cancel withdraws a resume queued behind a running execution without stoppi
   assert.match(notificationText(host.notifications[0]), /work finished/)
   assert.equal(host.storage.records('delegations')[0].status, 'pending-acceptance')
 })
+
+test('stop is run-scoped: a newer native run for the child is never interrupted by a stale stop', async () => {
+  const host = await loadedHost()
+  const root = host.root
+  const started = await host.callTool('Agent', { ...AGENT_ARGS, name: 'run-worker' }, root)
+  const child = host.activations[0].child
+  assert.equal(started.execution_id, 'r-1-1')
+  assert.equal(host.storage.records('delegations')[0].execution.nativeRunId, 'run-1')
+
+  // Between Lite's check and the host interrupt, the child starts a newer run
+  // (a native message wakes it). The requested execution id is now stale.
+  host.emit('subagent/start', { runId: 'run-2', id: child.id, parentSessionId: root.id, provider: 'spawn', local: true })
+  await expectLiteError(
+    host.callTool('AgentControl', { action: 'stop', delegation_id: started.delegation_id, execution_id: 'r-1-1' }, root),
+    'STALE_EXECUTION',
+    /newer run|current native run/i,
+  )
+
+  assert.equal(host.interruptCalls.length, 0, 'no interrupt was sent for the newer run')
+  const record = host.storage.records('delegations')[0]
+  assert.equal(record.status, 'running', 'the record is not left stopping')
+  assert.equal(record.stop, null)
+  assert.equal(record.evidence.some(entry => entry.kind === 'stop-run-stale' && entry.ref === 'run-2'), true, 'the skipped stop is recorded as evidence')
+
+  // A stop for the execution the child actually runs now still interrupts.
+  host.emit('subagent/start', { runId: 'run-3', id: child.id, parentSessionId: root.id, provider: 'spawn', local: true })
+  await expectLiteError(
+    host.callTool('AgentControl', { action: 'stop', delegation_id: started.delegation_id, execution_id: 'r-1-1' }, root),
+    'STALE_EXECUTION',
+  )
+  assert.equal(host.interruptCalls.length, 0)
+})

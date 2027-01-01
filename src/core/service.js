@@ -5769,6 +5769,47 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
   }
 
   /**
+   * Is the child's current native run still the one this execution owns?
+   * `mismatched` is true only when the host could report a run identity and it
+   * differs from the record's bound run; an unreadable host reports
+   * `available: false` and the caller keeps its best available guard.
+   */
+  async function currentRunMismatch({ record, childSessionId, executionId }) {
+    const boundRunId = record.execution?.nativeRunId
+      ?? boundRuns.get(tokenOf(record.treeId, record.delegationId, executionId))
+      ?? record.lastStop?.runId
+      ?? null
+    if (boundRunId === null || boundRunId === undefined) return { available: false, mismatched: false, observedRunId: null }
+    if (typeof host.nativeFacts !== 'function') return { available: false, mismatched: false, observedRunId: null }
+    let facts
+    try {
+      facts = await host.nativeFacts({
+        treeId: record.treeId,
+        childSessionId,
+        reservedChildId: null,
+        taskId: record.task?.teamTaskId ?? null,
+      })
+    } catch {
+      return { available: false, mismatched: false, observedRunId: null }
+    }
+    const session = facts?.session
+    const observed = []
+    if (session !== null && session !== undefined && session.available === true) {
+      const fromFacts = session.activeRunId ?? session.lastRunId ?? null
+      if (typeof fromFacts === 'string' && fromFacts !== '') observed.push(fromFacts)
+    }
+    // Fallback guard: the latest `subagent/start` observed for this child
+    // (available even when the host exposes no run facts).
+    const latest = latestMemberRun(childSessionId)
+    if (latest !== null && typeof latest.runId === 'string' && latest.runId !== '') observed.push(latest.runId)
+    if (observed.length === 0) {
+      return { available: session?.available === true, mismatched: false, observedRunId: null }
+    }
+    const mismatchedId = observed.find(id => id !== boundRunId) ?? null
+    return { available: true, mismatched: mismatchedId !== null, observedRunId: mismatchedId ?? observed[0] }
+  }
+
+  /**
    * Shared stop path for AgentControl stop and for interrupting a foreground
    * wait. It persists `stopping` before the host interrupt and only asks the
    * host to stop the exact execution. A rejected interrupt reverts to
@@ -5792,6 +5833,29 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       await store.write(TABLES.delegations, key, stopping)
     } catch (error) {
       return { state: 'storage-failed', record, error }
+    }
+    // For a Lite-started run the native run id is bound; re-read the child's
+    // current run immediately before interrupting so a newer run (a native
+    // message waking the same child between the check and the interrupt) is
+    // never cancelled by a stale stop. Hosts that cannot report run identity
+    // keep the best available guard (see docs/COMPATIBILITY.md).
+    const runGuard = await currentRunMismatch({ record, childSessionId: record.childSessionId, executionId })
+    if (runGuard.mismatched === true) {
+      const reverted = applyTransition(stopping, {
+        to: STATUS.RUNNING,
+        at: now(),
+        reason: 'stop-run-stale',
+        callerScope: 'lite',
+        evidence: { kind: 'stop-run-stale', ref: runGuard.observedRunId ?? null },
+      }).record
+      reverted.stop = null
+      reverted.waitReason = null
+      try {
+        await store.write(TABLES.delegations, key, reverted)
+      } catch {
+        // The persisted stopping record stays; T06 reconciles.
+      }
+      return { state: 'stale-run', record: reverted, observedRunId: runGuard.observedRunId ?? null }
     }
     try {
       await host.interrupt(caller, record.childSessionId, executionId)
@@ -6672,6 +6736,9 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       const outcome = await stopExecutionLocked({ record, key, caller, executionId: input.executionId, by: scope })
       if (outcome.state === 'stale') {
         throw new LiteError('STALE_EXECUTION', `Execution ${input.executionId} is not the current execution of delegation ${record.delegationId} (current: ${record.execution.id ?? 'none'}). Nothing was stopped and no newer execution or other member was affected.`)
+      }
+      if (outcome.state === 'stale-run') {
+        throw new LiteError('STALE_EXECUTION', `Execution ${input.executionId} of delegation ${record.delegationId} is no longer the child's current native run (now ${outcome.observedRunId ?? 'unknown'}); a newer run started, so the stop was NOT sent and nothing was stopped. Target the current execution or leave the newer run alone.`)
       }
       if (outcome.state === 'storage-failed') {
         throw new LiteError('STORAGE_WRITE_FAILED', `Could not record the stop request for ${record.delegationId} (${describeError(outcome.error)}); the host interrupt was not sent.`, { cause: outcome.error })
