@@ -1023,6 +1023,16 @@ export async function apply(ctx, config = {}) {
 
   const registered = []
   let serviceForCleanup
+  /**
+   * T09: the shutdown pass promise. The host disposes effects concurrently
+   * (reverse registration order, `Promise.all` in cordis `_unload`), so
+   * storage close and timer disposal must explicitly wait for the pass rather
+   * than rely on being invoked after it. The shutdown effect is registered
+   * last, so on a real unload it is invoked first and sets this before either
+   * of the other effects runs; in the fake host's sequential teardown it has
+   * already resolved by then.
+   */
+  let shutdownPromise = null
   try {
     const roleFs = readService(ctx, 'liteRoleFs')
       ?? readService(ctx, 'roleFs')
@@ -1154,8 +1164,11 @@ export async function apply(ctx, config = {}) {
       }
     }, 'subagent-lite:capabilities'))
     registered.push(installManagedMode(ctx, logger))
-    registered.push(ctx.effect(() => () => storage.close(), 'subagent-lite:storage'))
-    registered.push(ctx.effect(() => () => service.dispose(), 'subagent-lite:timers'))
+    // Wait for the T09 shutdown pass (if the plugin got that far) before
+    // closing the store or cancelling timers, so its durable writes still land.
+    const afterShutdown = () => Promise.resolve(shutdownPromise).catch(() => {}).then(() => undefined)
+    registered.push(ctx.effect(() => () => afterShutdown().then(() => storage.close()), 'subagent-lite:storage'))
+    registered.push(ctx.effect(() => () => afterShutdown().then(() => service.dispose()), 'subagent-lite:timers'))
     serviceByContext.set(ctx, service)
     const userApi = {
       approveRoleTrust: async ({ roleName, fingerprint, projectRoot, approvedBy } = {}) => {
@@ -1210,11 +1223,16 @@ export async function apply(ctx, config = {}) {
     registered.push(ctx.effect(() => ctx.provide('subagentLite', userApi), 'subagent-lite:user-api'))
     registered.push(ctx.effect(() => ctx.provide('subagentLiteService', service), 'subagent-lite:service'))
     registered.push(ctx.effect(() => ctx.provide('subagentLiteEnforcement', enforcement), 'subagent-lite:enforcement'))
-    // T09 shutdown runs FIRST on unload (effects dispose in reverse order):
-    // stop accepting new work, freeze waiting/queued work durably, request safe
-    // stops and keep recovery evidence BEFORE any registration is removed and
-    // before the native creation entry is restored.
-    registered.push(ctx.effect(() => () => service.shutdown({ reason: 'disabled' }), 'subagent-lite:shutdown'))
+    // T09 shutdown: registered last, so cordis invokes it first on unload
+    // (reverse registration order, concurrently). Its synchronous prefix sets
+    // `accepting = false` before any other disposer body runs; storage close
+    // and timer disposal above await the returned promise, so the durable
+    // freeze/stop writes and recovery evidence land before the store is closed.
+    // The native creation entry is restored only by removing registrations.
+    registered.push(ctx.effect(() => () => {
+      shutdownPromise = service.shutdown({ reason: 'disabled' })
+      return shutdownPromise
+    }, 'subagent-lite:shutdown'))
     // T08: exact Fetch routes for the global panel and the settings page. The
     // connection service is optional: without it Lite tools still run and no
     // UI API is exposed.

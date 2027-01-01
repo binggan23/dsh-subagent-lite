@@ -77,7 +77,7 @@ The core talks to the host only through ports injected into `createLiteService`:
 - `ids.reserveChildId()` — reserves the child session id persisted before a creation and passed as `startActivation({childId})` (a UUID from `node:crypto` in the adapter, a deterministic counter in tests);
 - `scheduler.setTimeout(fn, ms)` (returns a cancel function) — injected so tests use a manual clock/scheduler; the plugin provides unref'd Node timers and disposes them on unload;
 
-**Unload / disable / upgrade (T09).** `service.shutdown({reason})` is registered as the *last* plugin effect, so it runs **first** on unload (effects dispose in reverse), before tools, guards, listeners, routes, prompt sections and the storage handle go away:
+**Unload / disable / upgrade (T09).** `service.shutdown({reason})` is registered as the *last* plugin effect, so cordis invokes it **first** on unload (`DisposableList.clear()` reverses registration order). Cordis disposes effects **concurrently** (`Promise.all`), not sequentially, so the shutdown pass sets `accepting = false` in its synchronous prefix (before its first await) and the storage-close and timer-disposal effects explicitly await its promise; tool/guard/listener/route/prompt-section removal is concurrent but can only remove registrations, never accept work. The pass:
 
 1. `accepting = false` synchronously — no new delegation, continuation, dispatch or pump pass; `Agent`/`AgentControl` refuse with `PLUGIN_STOPPING` and read-only actions (`roles`, `status`, `result`) still answer.
 2. Waiting/queued work (`pending-validation`, `accepted`, `waiting-dependency`, `waiting-capacity`) is frozen durably with `frozen.reason: "plugin-stopped"` / `code: "PLUGIN_STOPPED"`, removed from the tree queue and left needing the Lead's explicit confirmation; `isPluginStopFreeze(record)` lets a later `resume` treat that freeze as confirmable instead of as a pre-existing recovery gate.
@@ -86,6 +86,8 @@ The core talks to the host only through ports injected into `createLiteService`:
 5. The pass is **non-blocking**: it takes no tree lock and awaits no host call, so a hung `startActivation`/`sendMessage` can never deadlock or delay unload (regression fixed in T09).
 
 A crash is different: no effect runs, so nothing is frozen/stopped and the next start classifies the surviving `running`/`starting` records as possibly-executed (fake host: `host.crash()` vs `host.dispose()`).
+
+The shutdown effect is exercised by the fake host's sequential reverse teardown; the real host's concurrent disposal is why storage close and timer disposal wait on `shutdownPromise` (verified against `node_modules/@deepseek-ai/cordis/src/fiber.ts` `_unload` and `utils.ts` `DisposableList.clear`).
 - `log(level, message, error)` — adapter-supplied logging.
 
 Tool handlers are the only public entry: they resolve the caller (`ctx.subagents.rootOf(agent)`), validate arguments, and call the service. Tests call the registered definitions through `apply(fakeCtx)` and the fake host's `callTool`, which enforces per-agent restrictions and guards and validates the tool's declared output schema like the real pipeline does.

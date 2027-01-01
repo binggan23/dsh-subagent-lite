@@ -424,11 +424,13 @@ test('the three cleanup actions stay independent and preserve native sessions an
 })
 
 test('an unload freeze does not make leftover work removable by cleanup', async () => {
+  const { apply } = await import('../index.js')
   const host = await loadedHost({ capacityLimit: 1 })
   await host.callTool('Agent', { ...AGENT_ARGS, name: 'holder' }, host.root)
   await host.callTool('Agent', { ...AGENT_ARGS, name: 'queued' }, host.root)
-  const service = host.ctx.subagentLiteService
   await host.dispose()
+  await apply(host.ctx)
+  const service = host.ctx.subagentLiteService
 
   const plan = await service.cleanupPlan({ projectRoot: host.projectRoot, treeIds: [host.root.id] })
   assert.equal(plan.eligible, false, 'frozen plugin-stopped work still blocks a full cleanup')

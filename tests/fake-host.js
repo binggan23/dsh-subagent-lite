@@ -2191,7 +2191,14 @@ export function createFakeHost(options = {}) {
       // `restart()` followed by another unload) must each release what the
       // latest apply registered.
       disposed = true
-      for (const dispose of disposers.splice(0).reverse()) await dispose()
+      // Mirror cordis `Fiber._unload`: disposers run concurrently, in reverse
+      // registration order (`DisposableList.clear()` reverses). Effects that
+      // must observe another disposer's completion have to await it
+      // explicitly — ordering alone is not a guarantee.
+      await Promise.all(disposers.splice(0).reverse().map(async (dispose) => {
+        await Promise.resolve()
+        await dispose()
+      }))
       manualTimers.clear()
     },
     /**
@@ -2450,20 +2457,42 @@ function createFakeStorage(options) {
     for (const name of Object.keys(spec.tables ?? {})) {
       if (!tables.has(name)) tables.set(name, new Map())
     }
-    return {
+    const domain = {
       spec,
       name: spec.name,
       tables,
       closed: false,
       table(name) {
         if (!tables.has(name)) throw new Error(`fake-host: unknown table ${name}`)
-        if (!handles.has(name)) handles.set(name, makeTable(name, tables.get(name)))
+        if (!handles.has(name)) {
+          const table = makeTable(name, tables.get(name))
+          // Mirror the host: a closed domain rejects reads/writes with
+          // `DomainError('closed')` (`dsh-storage-domain/src/domain.ts`).
+          const guard = () => {
+            if (!domain.closed) return
+            const error = new Error(`domain '${spec.name}' is closed`)
+            error.name = 'DomainError'
+            error.code = 'closed'
+            throw error
+          }
+          handles.set(name, {
+            get: (key) => { guard(); return table.get(key) },
+            entries: () => { guard(); return table.entries() },
+            keys: () => { guard(); return table.keys() },
+            get size() { return table.size },
+            put: async (key, value) => { guard(); return table.put(key, value) },
+            delete: async (key) => { guard(); return table.delete(key) },
+            deleteMany: async (keys) => { guard(); return table.deleteMany(keys) },
+            update: async (key, fn) => { guard(); return table.update(key, fn) },
+          })
+        }
         return handles.get(name)
       },
       async close() {
         this.closed = true
       },
     }
+    return domain
   }
 
   const storageDomain = {
