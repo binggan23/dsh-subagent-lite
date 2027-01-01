@@ -74,6 +74,13 @@ import {
 
 const PUMP_TICK_MS = 5 * 60 * 1000
 const FORK_QUEUE_WARNING = 'This Fork inherits the Lead conversation history at its actual start; messages added while it waits in the queue may be included. The currently unfinished step and its tool batch are excluded; the role hard constraints are re-checked at start.'
+/**
+ * B1-Fork: a Fork child cannot carry a Lite-owned agent preset (the fork
+ * provider sets `agentPreset:false`), so the fail-closed protection a Spawn gets
+ * does not apply. The Lead is warned on every Fork receipt instead of being
+ * left to discover it.
+ */
+const FORK_PROTECTION_WARNING = 'A Fork child cannot carry the Lite preset: after this plugin is unloaded or disconnected, a cold resume of it may run wider than its role (live constraints still hold while loaded). Use Spawn for fail-closed cold resume.'
 const MAX_UNSTARTED_CEILING = 1000
 const MAX_REMINDER_MS = 30 * 24 * 60 * 60 * 1000
 /** T07 bounds: retention steps, auto-stop rechecks and the persisted recheck list. */
@@ -1159,11 +1166,19 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
 
   function capabilityView(snapshot) {
     if (snapshot === null || snapshot === undefined) return undefined
+    const optional = (snapshot.optional ?? []).slice(0, 8).map(item => ({ id: item.id, ok: item.ok === true, detail: typeof item.detail === 'string' ? item.detail.slice(0, 240) : '' }))
+    const presetItem = optional.find(item => item.id === 'preset-protection')
     return {
       mode: snapshot.mode,
       checked_at: snapshot.checkedAt ?? null,
       critical: (snapshot.critical ?? []).slice(0, 8).map(item => ({ id: item.id, ok: item.ok === true, detail: typeof item.detail === 'string' ? item.detail.slice(0, 240) : '' })),
-      optional: (snapshot.optional ?? []).slice(0, 8).map(item => ({ id: item.id, ok: item.ok === true, detail: typeof item.detail === 'string' ? item.detail.slice(0, 240) : '' })),
+      optional,
+      // B1 follow-up: named availability of the fail-closed Spawn protection, so
+      // a caller reads it without scanning the optional list.
+      preset_protection: {
+        available: presetItem?.ok === true,
+        detail: presetItem?.detail ?? 'the preset-protection capability was not reported',
+      },
       auto_stop_allowed: snapshot.autoStopAllowed === true,
       notices: (snapshot.notices ?? []).slice(0, 8).map(notice => ({
         code: notice.code,
@@ -2269,7 +2284,45 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     if (capability !== null && capability.ok === false) {
       throw new LiteError(capability.code ?? 'CAPABILITY_UNAVAILABLE', capability.message ?? 'This host cannot start the requested delegation safely.')
     }
-    return { role: latest, projectRoot, provider, modelPlan, grant, preload, knownSkills: facts.knownSkills, knownTools: facts.knownTools ?? [] }
+    const preset = await resolvePresetPlan(caller, provider)
+    return { role: latest, projectRoot, provider, modelPlan, grant, preload, knownSkills: facts.knownSkills, knownTools: facts.knownTools ?? [], preset }
+  }
+
+  /**
+   * B1 follow-up: resolve the preset protection this dispatch gets.
+   *
+   * This is optional hardening, never a precondition: a host without a preset
+   * registry, a preset-free tree, or an undeclarable parent preset must still
+   * start the Spawn. The result is recorded and surfaced, never silently
+   * dropped, and a Fork is always `fork-gap` (its provider cannot carry one).
+   */
+  async function resolvePresetPlan(caller, provider) {
+    if (typeof host.resolvePreset !== 'function') {
+      return {
+        state: provider === 'fork' ? 'fork-gap' : 'unprotected',
+        reason: provider === 'fork'
+          ? 'a Fork child inherits the parent context and its provider cannot carry an agent preset'
+          : 'the host adapter exposes no preset resolution, so this Spawn cannot be preset-protected',
+      }
+    }
+    let resolved
+    try {
+      resolved = await host.resolvePreset(caller, provider)
+    } catch (error) {
+      return { state: provider === 'fork' ? 'fork-gap' : 'unprotected', reason: `the Lite preset could not be resolved: ${describeError(error)}` }
+    }
+    if (resolved === undefined || resolved === null) {
+      return { state: provider === 'fork' ? 'fork-gap' : 'unprotected', reason: 'the host returned no preset decision' }
+    }
+    const state = resolved.state === 'protected'
+      ? 'protected'
+      : resolved.state === 'fork-gap' ? 'fork-gap' : 'unprotected'
+    return {
+      state,
+      ...(resolved.parentId === undefined || resolved.parentId === null ? {} : { parentId: resolved.parentId }),
+      ...(resolved.presetId === undefined || resolved.presetId === null ? {} : { presetId: resolved.presetId }),
+      ...(resolved.reason === undefined || resolved.reason === null ? {} : { reason: resolved.reason }),
+    }
   }
 
   /** Map a plan failure to the freeze reason the Lead sees. */
@@ -2291,6 +2344,46 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
 
   function forkWarningFor(record) {
     return record.request?.inheritContext === true ? FORK_QUEUE_WARNING : undefined
+  }
+
+  /**
+   * B1-Fork honesty: a Fork cannot be preset-protected. This returns the bounded
+   * warning for every Fork receipt/status so the gap is never a silent fact.
+   */
+  function forkProtectionWarningFor(record) {
+    return record.request?.inheritContext === true ? FORK_PROTECTION_WARNING : undefined
+  }
+
+  /** Persisted form of the preset decision (`PRESET_STATES` in the model). */
+  function presetRecordOf(preset) {
+    if (preset === undefined || preset === null) {
+      return { state: 'unknown', parentId: null, presetId: null, reason: null }
+    }
+    const state = preset.state === 'protected' || preset.state === 'fork-gap' || preset.state === 'unprotected'
+      ? preset.state
+      : 'unknown'
+    return {
+      state,
+      parentId: typeof preset.parentId === 'string' ? preset.parentId : null,
+      presetId: typeof preset.presetId === 'string' ? preset.presetId : null,
+      reason: typeof preset.reason === 'string' ? preset.reason : null,
+    }
+  }
+
+  /**
+   * The receipt/status fields for preset protection. `preset_protection` is
+   * true only when the child actually recorded a Lite-owned preset; a Fork says
+   * `fork-gap` and carries the bounded `fork_protection_warning` instead of
+   * pretending it is protected.
+   */
+  function presetFieldsOf(record) {
+    const preset = record.preset
+    if (preset === undefined || preset === null || preset.state === 'unknown') return {}
+    const fields = { preset_protection: preset.state === 'protected' }
+    if (preset.state === 'protected' && typeof preset.presetId === 'string') fields.preset_id = preset.presetId
+    fields.preset_state = preset.state
+    if (preset.state === 'unprotected' && typeof preset.reason === 'string') fields.preset_unprotected_reason = preset.reason
+    return fields
   }
 
   function taskFieldsOf(record) {
@@ -2337,6 +2430,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     starting.waitReason = null
     starting.frozen = null
     starting.openTasks = []
+    starting.preset = presetRecordOf(plan.preset)
     starting.delivery = { ...starting.delivery, state: 'pending-delivery', messageId: null, updatedAt: at, intentAt: at }
     if (record.task.teamTaskId !== null && record.task.teamTaskId !== undefined) {
       starting.taskClaim = {
@@ -2386,6 +2480,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         knownSkills: plan.knownSkills,
         task: record.task.teamTaskId === null || record.task.teamTaskId === undefined ? null : { ...record.task },
         delegationId,
+        agentPreset: plan.preset?.state === 'protected' ? plan.preset.presetId : undefined,
       })
     } catch (error) {
       // The old process died while the host call was outstanding: it must not
@@ -7790,6 +7885,9 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     if (taskBlocksView(record).length > 0) view.task_blocks = taskBlocksView(record)
     if (record.taskClaim !== undefined && record.taskClaim !== null) view.task_claim = taskClaimView(record)
     if (record.recovery !== undefined && record.recovery !== null) view.recovery = recoveryView(record.recovery)
+    Object.assign(view, presetFieldsOf(record))
+    const forkProtection = forkProtectionWarningFor(record)
+    if (forkProtection !== undefined) view.fork_protection_warning = forkProtection
     const retention = retentionView(record, leadSteps)
     if (retention !== undefined) view.retention = retention
     const watchdog = watchdogView(record.watchdog)
@@ -7805,10 +7903,13 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
 
   function resultView(record, leadSteps) {
     const retention = retentionView(record, leadSteps)
+    const forkProtection = forkProtectionWarningFor(record)
     const base = {
       action: 'result',
       delegation_id: record.delegationId,
       status: record.status,
+      ...presetFieldsOf(record),
+      ...(forkProtection === undefined ? {} : { fork_protection_warning: forkProtection }),
       ...(record.recovery !== undefined && record.recovery !== null ? { recovery: recoveryView(record.recovery) } : {}),
       ...(retention === undefined ? {} : { retention }),
       ...(watchdogView(record.watchdog) === undefined ? {} : { watchdog: watchdogView(record.watchdog) }),
@@ -7948,6 +8049,9 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       receipt.message = `Delegation ${record.delegationId} was converted to background: ${reason === 'waiting-dependency' ? 'its team task dependencies are not complete yet' : reason === 'waiting-capacity' ? 'no subagent slot is available in this tree' : `it is ${record.status}`}. Queue reason: ${reason}; next: ${nextActorOf(record.status)}. It stays queued and its eventual result is delivered once as a background notification.`
     }
     if (pointerOf(record) !== null) receipt.ready_at = pointerOf(record)
+    Object.assign(receipt, presetFieldsOf(record))
+    const forkProtection = forkProtectionWarningFor(record)
+    if (forkProtection !== undefined) receipt.fork_protection_warning = forkProtection
     const warning = forkWarningFor(record)
     if (warning !== undefined) receipt.warning = warning
     if (record.frozen !== null && record.frozen !== undefined) {
@@ -7996,6 +8100,9 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       if (record.frozen?.detail !== null && record.frozen?.detail !== undefined) receipt.frozen_detail = record.frozen.detail
       receipt.message = queueMessageFor(record, 'frozen')
     }
+    Object.assign(receipt, presetFieldsOf(record))
+    const forkProtection = forkProtectionWarningFor(record)
+    if (forkProtection !== undefined) receipt.fork_protection_warning = forkProtection
     const warning = forkWarningFor(record)
     if (warning !== undefined) receipt.warning = warning
     return receipt

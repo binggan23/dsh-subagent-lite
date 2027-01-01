@@ -71,6 +71,11 @@ const AGENT_OUTPUT_SCHEMA = {
     queue_reason: { type: 'string' },
     converted_to_background: { type: 'boolean' },
     warning: { type: 'string' },
+    fork_protection_warning: { type: 'string' },
+    preset_protection: { type: 'boolean' },
+    preset_id: { type: 'string' },
+    preset_state: { type: 'string' },
+    preset_unprotected_reason: { type: 'string' },
     ready_at: { type: 'number' },
     waiting_since: { type: 'number' },
     frozen_reason: { type: 'string' },
@@ -172,6 +177,11 @@ const CONTROL_OUTPUT_SCHEMA = {
     queue_reason: { type: 'string' },
     converted_to_background: { type: 'boolean' },
     warning: { type: 'string' },
+    fork_protection_warning: { type: 'string' },
+    preset_protection: { type: 'boolean' },
+    preset_id: { type: 'string' },
+    preset_state: { type: 'string' },
+    preset_unprotected_reason: { type: 'string' },
     ready_at: { type: 'number' },
     waiting_since: { type: 'number' },
     frozen_reason: { type: 'string' },
@@ -225,6 +235,9 @@ function renderAgentReceipt(_args, value) {
   if (value.child_session_id !== undefined) lines.push(`Child session: ${value.child_session_id}.`)
   if (value.execution_id !== undefined) lines.push(`Execution: ${value.execution_id}.`)
   if (value.warning !== undefined) lines.push(`Warning: ${value.warning}`)
+  if (value.preset_protection === true) lines.push(`Cold-resume: protected by preset ${value.preset_id ?? '(derived)'} (fails closed if the plugin unloads).`)
+  else if (value.preset_state === 'unprotected' && value.preset_unprotected_reason !== undefined) lines.push(`Cold-resume: NOT protected (${value.preset_unprotected_reason}).`)
+  if (value.fork_protection_warning !== undefined) lines.push(`Fork warning: ${value.fork_protection_warning}`)
   if (value.error_code !== undefined) lines.push(`Error: ${value.error_code}${value.error !== undefined ? ` - ${value.error}` : ''}.`)
   if (value.result_version !== undefined) lines.push(`Result: ${value.outcome ?? 'unknown'} (version ${value.result_version}${value.stop_reason !== undefined ? `, ${value.stop_reason}` : ''}).`)
   if (value.task_claim !== undefined) lines.push(`Task claim: ${value.task_claim.state}${value.task_claim.code !== undefined ? ` (${value.task_claim.code})` : ''}${value.task_claim.persistence !== undefined ? `; persistence ${value.task_claim.persistence}` : ''}.`)
@@ -275,6 +288,15 @@ function renderWatchdogLines(watchdog, view) {
   return lines
 }
 
+function renderPresetLines(view) {
+  if (view === undefined || view === null) return []
+  const lines = []
+  if (view.preset_protection === true) lines.push(`Cold-resume: protected by preset ${view.preset_id ?? '(derived)'} (fails closed if the plugin unloads).`)
+  else if (view.preset_state === 'unprotected' && view.preset_unprotected_reason !== undefined) lines.push(`Cold-resume: NOT protected (${view.preset_unprotected_reason}).`)
+  if (view.fork_protection_warning !== undefined) lines.push(`Fork warning: ${view.fork_protection_warning}`)
+  return lines
+}
+
 function renderControlReceipt(_args, value) {
   const lines = []
   if (value.action === 'roles') {
@@ -300,6 +322,7 @@ function renderControlReceipt(_args, value) {
       }
       lines.push(...renderRetentionLines(value.delegation.retention))
       lines.push(...renderWatchdogLines(value.delegation.watchdog, value.delegation))
+      lines.push(...renderPresetLines(value.delegation))
     } else {
       lines.push(`${value.total ?? 0} active delegation(s)${value.truncated === true ? `, showing ${value.delegations?.length ?? 0}` : ''}${value.reclaimed_total !== undefined ? `; ${value.reclaimed_total} logically reclaimed` : ''}:`)
       for (const item of value.delegations ?? []) lines.push(`- ${renderDelegationLine(item)}`)
@@ -327,6 +350,7 @@ function renderControlReceipt(_args, value) {
     }
     lines.push(...renderRetentionLines(value.retention))
     lines.push(...renderWatchdogLines(value.watchdog, value))
+    lines.push(...renderPresetLines(value))
   } else if (value.action === 'handoff') {
     lines.push(`Handoff: ${value.state}; delegation ${value.delegation_id}, status ${value.status}, execution ${value.execution_id ?? 'unknown'}.`)
     if (value.question !== undefined) lines.push(`Question for the Lead:\n${value.question}`)

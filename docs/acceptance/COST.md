@@ -52,8 +52,8 @@ Hidden native creation tools in managed mode: `subagent`, `subagent_fork`.
 
 | configuration | tool calls | receipt chars | receipt rendered chars | notification chars | child prompt chars | role body in Lead context | Lead context chars | model-service calls |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| built-in role | 1 | 467 | 382 | 434 | 14 | false | 2256 | {} |
-| 100 custom roles | 1 | 453 | 368 | 427 | 94 | false | 2221 | {} |
+| built-in role | 1 | 630 | 490 | 434 | 14 | false | 2527 | {} |
+| 100 custom roles | 1 | 616 | 476 | 427 | 94 | false | 2492 | {} |
 
 - The role instruction body appears only in the child's prompt
   (94 chars), never in the Lead's system

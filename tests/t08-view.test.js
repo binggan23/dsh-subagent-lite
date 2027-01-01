@@ -356,3 +356,35 @@ test('a reviewed result in its minimum retention is grouped as handled and label
   assert.equal(delegationEntry({ ...retained, status: STATUS.ACCEPTED_RESULT }).wait_kind, 'accepted-result')
   assert.equal(delegationEntry({ ...retained, status: STATUS.CLOSED }).wait_kind, 'closed')
 })
+
+test('a delegation entry carries preset protection and the Fork gap for the panel', () => {
+  const protectedEntry = delegationEntry(record({
+    preset: { state: 'protected', parentId: 'standard', presetId: 'lite:standard', reason: null },
+  }))
+  assert.equal(protectedEntry.preset_protection, true)
+  assert.equal(protectedEntry.preset_state, 'protected')
+  assert.equal(protectedEntry.preset_id, 'lite:standard')
+  assert.equal(protectedEntry.fork_protection_warning, undefined, 'a Spawn is not a Fork')
+
+  const unprotected = delegationEntry(record({
+    delegationId: 'd-2',
+    preset: { state: 'unprotected', parentId: null, presetId: null, reason: 'no agent-preset registry' },
+  }))
+  assert.equal(unprotected.preset_protection, false)
+  assert.equal(unprotected.preset_state, 'unprotected')
+  assert.match(unprotected.preset_unprotected_reason, /no agent-preset registry/)
+
+  const fork = delegationEntry(record({
+    delegationId: 'd-3',
+    request: { name: null, inheritContext: true, runInBackground: true },
+    preset: { state: 'fork-gap', parentId: null, presetId: null, reason: 'a Fork cannot carry a preset' },
+  }))
+  assert.equal(fork.preset_protection, false)
+  assert.equal(fork.preset_state, 'fork-gap')
+  assert.equal(fork.fork_protection_warning, true, 'the panel must be able to warn about the Fork gap')
+
+  // A record written before this field existed carries no claim either way.
+  const legacy = delegationEntry(record({ delegationId: 'd-4', preset: undefined }))
+  assert.equal(legacy.preset_protection, undefined)
+  assert.equal(legacy.fork_protection_warning, undefined)
+})

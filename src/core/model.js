@@ -82,6 +82,19 @@ export const RECOVERY_STATES = Object.freeze(['pending-confirmation', 'needs-ver
 
 export const RECOVERY_REQUIRES = Object.freeze(['lead-confirmation', 'item-verification', 'none'])
 
+/**
+ * Preset-protection state of a delegation.
+ *
+ * `protected` — the child session was created under a Lite-owned preset, so the
+ * host refuses its cold resume once that preset is unregistered (fail-closed).
+ * `unprotected` — no preset could be applied (`reason` says why); the Spawn still
+ * works, but after unload a cold resume may run wider than the role.
+ * `fork-gap` — the request is a Fork, which cannot carry a preset at all
+ * (`agentPreset: false` on the fork provider); a warned, documented gap.
+ * `unknown` — the record predates this field (an older build wrote it).
+ */
+export const PRESET_STATES = Object.freeze(['protected', 'unprotected', 'fork-gap', 'unknown'])
+
 /** Host tools replaced by the managed creation entry while managed mode is active. */
 export const NATIVE_CREATE_TOOL_NAMES = Object.freeze(['subagent', 'subagent_fork'])
 
@@ -438,6 +451,16 @@ export function parseDelegationRecord(value) {
       if (item.ref !== undefined) assertNullableString(item.ref, `recovery.evidence[${index}].ref`)
       if (item.at !== undefined) assertNullableNumber(item.at, `recovery.evidence[${index}].at`)
     }
+  }
+
+  // B1 follow-up: how this delegation was protected for a cold resume. Older
+  // records have no such field; they read as `unknown` and are never rewritten.
+  if (value.preset !== undefined && value.preset !== null) {
+    const preset = assertRecord(value.preset, 'preset')
+    assertOneOf(preset.state, PRESET_STATES, 'preset.state')
+    assertNullableString(preset.parentId, 'preset.parentId')
+    assertNullableString(preset.presetId, 'preset.presetId')
+    if (preset.reason !== undefined) assertNullableString(preset.reason, 'preset.reason')
   }
 
   assertArray(value.taskReturns, 'taskReturns')
@@ -835,6 +858,7 @@ export function createDelegationRecord({ delegationId, treeId, role, lifetime, r
     resumeBaseStatus: null,
     resumeBaseDelivery: null,
     resumeRequestSeq: 0,
+    preset: { state: 'unknown', parentId: null, presetId: null, reason: null },
     taskReturns: [],
     evidence: [],
     transitions: [],

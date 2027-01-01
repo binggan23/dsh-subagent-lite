@@ -178,7 +178,7 @@ test('the dictionaries are complete in zh and en and cover every stable id the p
     assert.equal(key in zh, true, key)
     assert.equal(key in en, true, key)
   }
-  for (const code of ['CAPABILITY_SUBAGENTS_UNAVAILABLE', 'CAPABILITY_TOOL_BOUNDARY_UNAVAILABLE', 'CAPABILITY_STORAGE_UNAVAILABLE', 'TEAMS_UNAVAILABLE', 'UI_SLOTS_UNAVAILABLE', 'MONITORING_SIGNALS_INSUFFICIENT']) {
+  for (const code of ['CAPABILITY_SUBAGENTS_UNAVAILABLE', 'CAPABILITY_TOOL_BOUNDARY_UNAVAILABLE', 'CAPABILITY_STORAGE_UNAVAILABLE', 'TEAMS_UNAVAILABLE', 'UI_SLOTS_UNAVAILABLE', 'MONITORING_SIGNALS_INSUFFICIENT', 'PRESET_PROTECTION_UNAVAILABLE']) {
     assert.equal(`notice.${code}` in zh, true, code)
     assert.equal(`notice.${code}` in en, true, code)
   }
@@ -192,6 +192,17 @@ test('the dictionaries are complete in zh and en and cover every stable id the p
   assert.match(zh['settings.queue.nativeNote'], /并发/)
   assert.equal('settings.autoStop.note' in zh, true)
   assert.equal('settings.trust.reviewReadOnly' in zh, true)
+  // B1 follow-up: every preset state and both protection rows are localized.
+  for (const state of ['protected', 'unprotected', 'fork-gap', 'unknown']) {
+    assert.equal(`preset.state.${state}` in zh, true, `preset.state.${state}`)
+    assert.equal(`preset.state.${state}` in en, true, `preset.state.${state}`)
+  }
+  for (const key of ['detail.preset', 'detail.forkWarning', 'preset.reason', 'preset.forkWarning']) {
+    assert.equal(key in zh, true, key)
+    assert.equal(key in en, true, key)
+  }
+  assert.match(zh['preset.forkWarning'], /Fork/)
+  assert.match(en['preset.forkWarning'], /Fork/)
 })
 
 test('the stylesheet is scoped to the Lite root and uses no global selectors or host class names', () => {
