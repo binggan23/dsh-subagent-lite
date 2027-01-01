@@ -199,6 +199,11 @@ test('a Watchdog-confirmed abnormal stop settles through the T05 task-return sea
   assert.equal(settled.result.failureKind, 'watchdog-stop-confirmed')
   assert.equal(host.getTask('task-1').ownerId ?? null, null, 'the failed member task was returned')
   assert.equal(settled.taskReturns.at(-1).outcome, 'returned')
+  assert.equal(settled.lastStop.requestedBy, 'watchdog', 'the outcome remembers the Watchdog stop')
+  const resultNotice = host.notifications.find(note => /failed \(aborted\)/.test(notificationText(note)))
+  assert.notEqual(resultNotice, undefined, 'the failure result is delivered once')
+  assert.match(notificationText(resultNotice), /Watchdog requested this stop/)
+  assert.match(notificationText(resultNotice), /task-1: returned/)
 })
 
 test('a Lead-requested stop keeps task ownership and is not a Watchdog-confirmed return', async () => {
@@ -464,4 +469,50 @@ test('child steps never count as Lead steps and counters are per tree', async ()
   host.leadStep(rootA)
   await host.waitFor(() => host.storage.records('counters').some(item => item.treeId === rootA.id && item.leadSteps === 1))
   assert.equal(host.storage.records('counters').find(item => item.treeId === rootB.id)?.leadSteps, 1)
+})
+
+test('one alert covers the whole stalled episode even when the anomaly kind changes', async () => {
+  const host = await loadedHost({ manualTime: true })
+  await host.callTool('Agent', { ...AGENT_ARGS, name: 'mixed-worker' }, host.root)
+  const child = host.activations[0].child
+  host.clock.advance(20 * MINUTE)
+  await host.waitFor(() => host.notifications.length === 1)
+  assert.equal(recordOf(host, 'd-1').watchdog.alert.kind, 'no-progress')
+
+  // A very long tool call begins after the alert: it is the same stalled
+  // episode, so it must not produce a second alert.
+  const call = host.startToolCall(child, 'bash')
+  host.clock.advance(50 * MINUTE)
+  await host.waitFor(() => false, { attempts: 12 }).catch(() => {})
+  assert.equal(host.notifications.length, 1, 'still one alert for one episode')
+
+  // Real progress (the tool result) clears it; only then can a new kind alert.
+  host.finishToolCall(child, call.callId)
+  await host.waitFor(() => recordOf(host, 'd-1').watchdog.alert === null)
+  host.startToolCall(child, 'bash')
+  host.clock.advance(45 * MINUTE)
+  await host.waitFor(() => host.notifications.length === 2)
+  assert.equal(recordOf(host, 'd-1').watchdog.alert.kind, 'same-tool')
+})
+
+test('the result view exposes the same bounded retention and watchdog state as status', async () => {
+  const host = await loadedHost({ manualTime: true })
+  const receipt = await host.callTool('Agent', { ...AGENT_ARGS, name: 'viewed-worker' }, host.root)
+  host.clock.advance(20 * MINUTE)
+  await host.waitFor(() => host.notifications.length === 1)
+  const status = await host.callTool('AgentControl', { action: 'status', delegation_id: 'd-1' }, host.root)
+  assert.equal(status.delegation.watchdog.alert.kind, 'no-progress')
+  assert.equal(typeof status.delegation.watchdog.last_progress_at, 'number')
+  const result = await host.callTool('AgentControl', { action: 'result', delegation_id: 'd-1' }, host.root)
+  assert.equal(result.state, 'unfinished')
+  assert.equal(result.watchdog.alert.kind, 'no-progress', 'the unfinished result carries the Watchdog state')
+
+  host.settleActivation(0, completed('done'))
+  await host.waitFor(() => recordOf(host, 'd-1').status === 'pending-acceptance')
+  const finalResult = await host.callTool('AgentControl', { action: 'result', delegation_id: 'd-1' }, host.root)
+  assert.equal(finalResult.state, 'final')
+  assert.equal(finalResult.watchdog?.alert, undefined, 'a settled execution has no outstanding alert')
+  assert.equal(finalResult.retention.state, 'review-required')
+  assert.equal(finalResult.retention.remaining_lead_steps, 50)
+  assert.equal(finalResult.execution_id, receipt.execution_id)
 })

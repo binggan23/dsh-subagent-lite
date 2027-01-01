@@ -136,11 +136,14 @@ export function evaluateWatchdog({ state, settings, at }) {
   return { waitKind: null, anomaly: null }
 }
 
-/** True when the persisted alert already covers this anomaly of this execution. */
-export function alertCovers(watchdog, executionId, anomaly) {
+/**
+ * True when this execution already has an outstanding alert. One alert covers
+ * the whole stalled episode until real progress (or a recognized wait) clears
+ * it; a kind change inside the same episode never re-alerts.
+ */
+export function alertCovers(watchdog, executionId) {
   if (watchdog === null || watchdog === undefined || watchdog.alert === null || watchdog.alert === undefined) return false
-  if (watchdog.executionId !== executionId) return false
-  return watchdog.alert.kind === anomaly.kind
+  return watchdog.executionId === executionId
 }
 
 /** Whether the auto-stop gate is satisfied for a persisted alert. */

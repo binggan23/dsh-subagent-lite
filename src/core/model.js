@@ -378,6 +378,12 @@ export function parseDelegationRecord(value) {
     assertNumber(stop.requestedAt, 'stop.requestedAt')
     assertString(stop.requestedBy, 'stop.requestedBy')
   }
+  if (value.lastStop !== undefined && value.lastStop !== null) {
+    const lastStop = assertRecord(value.lastStop, 'lastStop')
+    assertString(lastStop.executionId, 'lastStop.executionId')
+    assertNumber(lastStop.requestedAt, 'lastStop.requestedAt')
+    assertString(lastStop.requestedBy, 'lastStop.requestedBy')
+  }
   if (value.cancelled !== undefined && value.cancelled !== null) {
     const cancelled = assertRecord(value.cancelled, 'cancelled')
     assertNumber(cancelled.at, 'cancelled.at')
@@ -826,6 +832,7 @@ export function createDelegationRecord({ delegationId, treeId, role, lifetime, r
     taskBlocks: [],
     handoff: null,
     stop: null,
+    lastStop: null,
     acceptance: null,
     closure: null,
     resumeQueue: [],

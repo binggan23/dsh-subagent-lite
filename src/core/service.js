@@ -1196,6 +1196,14 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         max_unstarted_per_tree: DEFAULT_SETTINGS.maxUnstartedPerTree,
         capacity_wait_reminder_ms: DEFAULT_SETTINGS.capacityWaitReminderMs,
         dependency_wait_reminder_ms: DEFAULT_SETTINGS.dependencyWaitReminderMs,
+        retention_min_lead_steps: DEFAULT_SETTINGS.retentionMinLeadSteps,
+        watchdog_check_ms: DEFAULT_SETTINGS.watchdogCheckMs,
+        watchdog_no_progress_ms: DEFAULT_SETTINGS.watchdogNoProgressMs,
+        watchdog_same_tool_ms: DEFAULT_SETTINGS.watchdogSameToolMs,
+        watchdog_auto_stop_enabled: DEFAULT_SETTINGS.watchdogAutoStopEnabled,
+        watchdog_auto_stop_min_wait_ms: DEFAULT_SETTINGS.watchdogAutoStopMinWaitMs,
+        watchdog_auto_stop_checks: DEFAULT_SETTINGS.watchdogAutoStopChecks,
+        stop_escalation_ms: DEFAULT_SETTINGS.stopEscalationMs,
       },
       // T07: minimum Lead-step retention and Watchdog/auto-stop/escalation.
       retention_min_lead_steps: retentionMinOf(record),
@@ -3514,6 +3522,10 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         },
       ],
     }
+    // Keep the stop request that produced this outcome readable to the notice
+    // and to `status` (a Watchdog stop is reported as such), but it is no
+    // longer an active stop: the execution has ended.
+    const stopForResult = next.stop === null || next.stop === undefined ? null : { ...next.stop }
     next.stop = null
     next.waitReason = null
     next.frozen = null
@@ -3543,6 +3555,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       reclaimedAt: null,
     }
     next.watchdog = emptyWatchdogBlock()
+    next.lastStop = stopForResult
     next.task = { ...next.task, text: null }
     if (next.recovery !== undefined && next.recovery !== null
       && !['confirmed', 'restored', 'not-required'].includes(next.recovery.state)) {
@@ -3748,9 +3761,13 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     if (Array.isArray(record.openTasks) && record.openTasks.length > 0) {
       lines.push(`Still in progress and owned by this member after its normal end (not auto-completed and not returned): ${record.openTasks.map(task => `${task.taskId}@r${task.revision ?? '?'}`).join(', ')}.`)
     }
+    if ((record.lastStop ?? record.stop) !== null && (record.lastStop ?? record.stop) !== undefined
+      && (record.lastStop ?? record.stop).requestedBy === 'watchdog') {
+      lines.push('The Watchdog requested this stop after the alert and the required rechecks; it is not end evidence by itself, and the recorded outcome is the real one.')
+    }
     lines.push(success
-      ? `Review the result with AgentControl {"action":"result","delegation_id":"${record.delegationId}"}; acceptance is still required.`
-      : `Investigate with AgentControl {"action":"result","delegation_id":"${record.delegationId}"}; nothing is retried automatically.`)
+      ? `Review the result with AgentControl {"action":"result","delegation_id":"${record.delegationId}"}; acceptance is still required, and the delegation leaves the active view only after both acceptance and the minimum Lead-step retention.`
+      : `Investigate with AgentControl {"action":"result","delegation_id":"${record.delegationId}"}; nothing is retried automatically. A temporary failure with no successful result can be closed with AgentControl close after review.`)
     return boundText(lines.join('\n'), LIMITS.NOTIFICATION_MAX)
   }
 
@@ -5670,7 +5687,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         return
       }
       const anomaly = verdict.anomaly
-      const alreadyAlerted = alertCovers(next.watchdog, record.execution.id, anomaly)
+      const alreadyAlerted = alertCovers(next.watchdog, record.execution.id)
       if (alreadyAlerted) {
         // Auto-stop recheck: count the checks after the alert while the same
         // execution is still stalled; never re-alert.
@@ -6957,6 +6974,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       status: record.status,
       ...(record.recovery !== undefined && record.recovery !== null ? { recovery: recoveryView(record.recovery) } : {}),
       ...(retention === undefined ? {} : { retention }),
+      ...(watchdogView(record.watchdog) === undefined ? {} : { watchdog: watchdogView(record.watchdog) }),
     }
     const actor = nextActorOf(record.status)
     if (record.status === STATUS.NEEDS_VERIFICATION) {
