@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 import { AGENT_ARGS, completed, expectLiteError, failed, loadedHost, notificationText, restart, settle } from './support.js'
 import { scenario, trustedRole, roleFile, roleList, roleEntry, recordOf, treeOf } from './acceptance/harness.js'
-import { applyTransition, createDelegationRecord, delegationKey } from '../src/core/model.js'
+import { applyTransition, createDelegationRecord } from '../src/core/model.js'
 
 async function applyPlugin(host) {
   const { apply } = await import('../index.js')
@@ -495,7 +495,7 @@ test('A07: the 101st waiting request is refused, capacity/dependency reminders f
       seeded = applyTransition(seeded, { to: 'accepted', at: 1000, reason: 'acceptance-committed', callerScope: 'lead', evidence: { kind: 'acceptance-committed', ref: null } }).record
       seeded = applyTransition(seeded, { to: 'waiting-capacity', at: 1000, reason: 'ready-queued', callerScope: 'lite', evidence: { kind: 'ready-queued', ref: `d-${index}` } }).record
       seeded.waitReason = { kind: 'capacity', since: 1000, readyAt: 1000, reminderSentAt: null, reminder: 'pending' }
-      limitHost.storage.tableMap('delegations').set(delegationKey(treeId, `d-${index}`), seeded)
+      limitHost.seedDelegation(seeded)
     }
     const before = limitHost.facts()
     await expectLiteError(limitHost.callTool('Agent', { ...AGENT_ARGS, name: 'overflow' }, limitHost.root), 'QUEUE_LIMIT_REACHED', /limit|100/i)

@@ -1871,6 +1871,18 @@ export function createFakeHost(options = {}) {
       sessionTitles.set(sessionId, title)
     },
     /**
+     * Seed (or replace) one delegation record in the open Lite store without
+     * going through the tools. Tests that need a record the public tools would
+     * not produce (a pre-filled queue, a legacy record) use this instead of
+     * poking `storage.tableMap('delegations')` and the core builders directly.
+     */
+    seedDelegation(record) {
+      const table = storage.tableMap('delegations')
+      if (table === undefined) throw new Error('fake-host: seedDelegation needs an open Lite storage domain')
+      table.set(`${record.treeId}__${record.delegationId}`, structuredClone(record))
+      return record
+    },
+    /**
      * Simulate a real process restart for the Lite role sessions: the
      * process-wide role-session registry is empty and every live Agent has lost
      * the scope Lite installed on its own fiber (the host restores a child's

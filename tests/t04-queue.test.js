@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { AGENT_ARGS, completed, expectLiteError, loadedHost, notificationText } from './support.js'
-import { applyTransition, createDelegationRecord, delegationKey } from '../src/core/model.js'
+import { applyTransition, createDelegationRecord } from '../src/core/model.js'
 
 test('a background delegation at full capacity waits in the tree ready queue and starts when a slot frees', async () => {
   const host = await loadedHost({ capacityLimit: 1 })
@@ -217,7 +217,7 @@ test('the default unstarted limit rejects the 101st request with no side effects
     record = applyTransition(record, { to: 'accepted', at: 1000, reason: 'acceptance-committed', callerScope: 'lead', evidence: { kind: 'acceptance-committed', ref: null } }).record
     record = applyTransition(record, { to: 'waiting-capacity', at: 1000, reason: 'ready-queued', callerScope: 'lite', evidence: { kind: 'ready-queued', ref: delegationId } }).record
     record.waitReason = { kind: 'capacity', since: 1000, readyAt: 1000, reminderSentAt: null, reminder: 'pending' }
-    host.storage.tableMap('delegations').set(delegationKey(treeId, delegationId), record)
+    host.seedDelegation(record)
   }
   const before = { delegations: host.storage.records('delegations').length, startCalls: host.startCalls.length, notifications: host.notifications.length, agents: host.facts().agentCount }
   await expectLiteError(

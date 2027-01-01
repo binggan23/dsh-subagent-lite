@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { AGENT_ARGS, completed, expectLiteError, loadedHost, notificationText } from './support.js'
-import { applyTransition, createDelegationRecord, createTreeRecord, delegationKey } from '../src/core/model.js'
+import { applyTransition, createDelegationRecord, createTreeRecord } from '../src/core/model.js'
 
 const NOW = 1_000
 
@@ -41,7 +41,7 @@ function seedQueued(host, { delegationId = 'd-1', status = 'waiting-capacity', q
     }).record
     record.waitReason = { kind: status === 'waiting-capacity' ? 'capacity' : 'dependency' }
   }
-  host.storage.tableMap('delegations').set(delegationKey(treeId, delegationId), record)
+  host.seedDelegation(record)
   if (queue) {
     const existing = host.storage.tableMap('trees').get(treeId)
     const tree = existing === undefined
