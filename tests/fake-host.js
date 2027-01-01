@@ -404,6 +404,7 @@ export function createFakeHost(options = {}) {
     }
     agent.ctx = agentCtx(agent)
     agentsById.set(agentId, agent)
+    if (options.workspaces !== false && workspaceList.length > 0) workspaceList[0].sessions.add(agentId)
     agentParents.set(agent, parent)
     agentRoots.set(agent, parent === null ? agent : rootOfAgent(parent))
     if (parent !== null) {
@@ -1514,12 +1515,117 @@ export function createFakeHost(options = {}) {
     },
   }
 
+  // ---- T08: exact Fetch routes (owner-only in the real host) --------------
+  const fetchRoutes = new Map()
+  const connection = {
+    fetch: {
+      register(route) {
+        if (route === null || typeof route !== 'object' || typeof route.path !== 'string') {
+          throw new Error('fake-host: fetch route requires a path')
+        }
+        if (fetchRoutes.has(route.path)) throw new Error(`fake-host: duplicate fetch route ${route.path}`)
+        fetchRoutes.set(route.path, route)
+        const dispose = () => {
+          if (fetchRoutes.get(route.path) === route) fetchRoutes.delete(route.path)
+        }
+        disposers.push(dispose)
+        return dispose
+      },
+    },
+  }
+
+  function routeRequest(method, target, body, options = {}) {
+    const url = new URL(target, 'http://127.0.0.1')
+    const route = fetchRoutes.get(url.pathname)
+    if (route === undefined) return Promise.resolve({ status: 404, body: { error: { code: 'ROUTE_NOT_FOUND', message: `no route ${url.pathname}` } } })
+    if (!route.methods.includes(method)) return Promise.resolve({ status: 405, body: { error: { code: 'METHOD_NOT_ALLOWED', message: `${method} not allowed` } } })
+    const init = { method, headers: { ...(options.headers ?? {}) } }
+    if (body !== undefined) {
+      init.headers = { 'content-type': 'application/json', ...init.headers }
+      init.body = typeof body === 'string' ? body : JSON.stringify(body)
+    }
+    const request = new Request(url, init)
+    return Promise.resolve(route.fetch(request)).then(async (response) => {
+      const text = await response.text()
+      let parsed = null
+      try {
+        parsed = text === '' ? null : JSON.parse(text)
+      } catch {
+        parsed = { raw: text }
+      }
+      return { status: response.status, headers: Object.fromEntries(response.headers.entries()), body: parsed }
+    })
+  }
+
+  // ---- T08: native workspace registry + session titles --------------------
+  const workspaceArchived = new Set()
+  const sessionTitles = new Map()
+  const workspaceList = (
+    Array.isArray(options.workspaces)
+      ? options.workspaces.map(item => ({ ...item, sessions: new Set(item.sessions ?? []) }))
+      : [{ id: 'ws-1', title: 'Fake Project', defaultEnvironmentId: 'env-1', sessions: new Set() }]
+  )
+  const workspaceRegistry = {
+    get archivedSessionIds() {
+      return [...workspaceArchived]
+    },
+    list() {
+      return workspaceList.map(workspace => ({
+        id: workspace.id,
+        title: workspace.title,
+        defaultEnvironmentId: workspace.defaultEnvironmentId,
+        sessionIds: [...workspace.sessions],
+        getSessionHeaders() {
+          return [...workspace.sessions]
+            .map(id => agentsById.get(id)?.session.header)
+            .filter(header => header !== undefined)
+        },
+      }))
+    },
+    resolveBySession(sessionId) {
+      for (const workspace of workspaceList) {
+        if (workspace.sessions.has(sessionId)) {
+          return {
+            id: workspace.id,
+            title: workspace.title,
+            defaultEnvironmentId: workspace.defaultEnvironmentId,
+            sessionIds: [...workspace.sessions],
+          }
+        }
+      }
+      return undefined
+    },
+    environments: {
+      mainDirectory() {
+        return projectRoot
+      },
+    },
+  }
+  const sessionQuery = {
+    async readTitleSnapshots(ids) {
+      return [...ids].map((sessionId) => {
+        const title = sessionTitles.get(sessionId)
+        return {
+          sessionId,
+          status: 'fulfilled',
+          value: {
+            session: agentsById.get(sessionId)?.session.header ?? { id: sessionId },
+            ...(title === undefined ? {} : { title: { title, eventSeq: 1, updatedAt: 1, messageSeqs: [], source: 'user' } }),
+          },
+        }
+      })
+    },
+  }
+
   // ---- ctx ---------------------------------------------------------------
   const services = {
     ...(hasTools ? { tools } : {}),
     ...(hasSubagents ? { subagents } : {}),
     ...(hasStorage ? { storageDomain } : {}),
     ...(hasTeams ? { agentTeams } : {}),
+    ...(options.connection === false ? {} : { connection }),
+    ...(options.workspaces === false ? {} : { workspaceRegistry }),
+    sessionQuery,
     agents: agentsService,
     workingDirectory,
     skills: skillService,
@@ -1574,8 +1680,14 @@ export function createFakeHost(options = {}) {
         if (ctx[name] === value) delete ctx[name]
       }
     },
-    inject() {
-      return undefined
+    inject(names, callback) {
+      const required = Array.isArray(names) ? names : [names]
+      const usable = required.every(name => services[name] !== undefined || ctx[name] !== undefined)
+      if (typeof callback === 'function' && usable) {
+        const result = callback(ctx)
+        if (typeof result === 'function') disposers.push(result)
+      }
+      return () => {}
     },
   }
 
@@ -1606,6 +1718,35 @@ export function createFakeHost(options = {}) {
     clock,
     scheduler,
     conversation,
+    fetchRoutes,
+    connection,
+    workspaceRegistry,
+    routeRequest,
+    /** Simulate the user archiving a Session (access is withdrawn). */
+    archiveSession(sessionId) {
+      workspaceArchived.add(sessionId)
+    },
+    unarchiveSession(sessionId) {
+      workspaceArchived.delete(sessionId)
+    },
+    /** Simulate a Session title readable by the native query service. */
+    setSessionTitle(sessionId, title) {
+      sessionTitles.set(sessionId, title)
+    },
+    /** Simulate a workspace leaving the native registry. */
+    removeWorkspace(workspaceId) {
+      const index = workspaceList.findIndex(workspace => workspace.id === workspaceId)
+      if (index >= 0) workspaceList.splice(index, 1)
+    },
+    /** Simulate a Lead tree losing its live root agent entirely. */
+    removeAgent(agentId) {
+      const agent = agentsById.get(agentId)
+      if (agent === undefined) return
+      agentsById.delete(agentId)
+      const rootIndex = rootList.indexOf(agent)
+      if (rootIndex >= 0) rootList.splice(rootIndex, 1)
+      emit('agent/disposed', { agent })
+    },
     get projectRoot() {
       return projectRoot
     },

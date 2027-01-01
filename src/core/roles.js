@@ -254,6 +254,14 @@ export function createRoleCatalog({ store, rolesFs, clock, log = () => {} }) {
         role.reason = `Project role "${role.name}" is untrusted. A user must approve it before it can be used or override a same-name user role.`
         continue
       }
+      // The approved definition stays attached for the read-only trust review
+      // (T08). It is never part of the model-facing roleView.
+      role.approval = {
+        fingerprint: record.fingerprint,
+        scope: record.scope,
+        bodyDigest: record.bodyDigest,
+        approvedAt: record.approvedAt,
+      }
       if (record.fingerprint === role.fingerprint) {
         role.trust = 'trusted'
         role.available = true
