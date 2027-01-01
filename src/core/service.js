@@ -255,6 +255,8 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
   // ---- restart recovery (T06) --------------------------------------------
 
   let startupPromise = null
+  /** Last startup reconciliation failure (bounded); null once reconciliation succeeded. */
+  let startupReconcileError = null
 
   function emptyNativeFacts() {
     return { available: false, member: null, session: null, task: null }
@@ -282,13 +284,44 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     }
   }
 
-  /** Ensure pre-restart work was classified exactly once for this instance. */
+  /**
+   * Ensure pre-restart work was classified exactly once for this instance.
+   * Fail-closed: dispatch stays blocked until every persisted record was
+   * classified and its recovery gate recorded successfully. A failure never
+   * marks the reconciliation as done; the next Lead action or pump retries.
+   */
   async function reconcileStartup() {
+    if (startupReconciled) return
     if (startupPromise === null) {
-      startupPromise = runStartupRecovery().catch((error) => {
-        log('error', 'subagent-lite: restart recovery classification failed', error)
-        startupReconciled = true
-      })
+      startupPromise = (async () => {
+        try {
+          const result = await runStartupRecovery()
+          if (result.ok === true) {
+            startupReconciled = true
+            startupReconcileError = null
+          } else {
+            startupReconcileError = {
+              code: result.code ?? 'RECOVERY_CLASSIFICATION_FAILED',
+              detail: result.detail ?? 'restart reconciliation did not finish',
+              at: now(),
+              delegations: (result.failures ?? []).slice(0, 20),
+            }
+            log('error', `subagent-lite: restart reconciliation failed (${startupReconcileError.code}); dispatch stays blocked until it succeeds`, { failures: startupReconcileError.delegations })
+          }
+        } catch (error) {
+          // Any unexpected error keeps dispatch blocked; it never unblocks the
+          // not-yet-classified records.
+          startupReconcileError = {
+            code: 'RECOVERY_CLASSIFICATION_FAILED',
+            detail: describeError(error),
+            at: now(),
+            delegations: [],
+          }
+          log('error', 'subagent-lite: restart reconciliation threw; dispatch stays blocked', error)
+        } finally {
+          startupPromise = null
+        }
+      })()
     }
     return startupPromise
   }
@@ -298,48 +331,104 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     try {
       all = await store.list(TABLES.delegations)
     } catch (error) {
-      // Storage is unreadable: block dispatch instead of pretending nothing exists.
+      // Storage is unreadable: block dispatch instead of pretending nothing
+      // exists. The next call/retry lists again.
       log('warn', 'subagent-lite: could not list delegations for restart recovery; new dispatch stays blocked until the store is readable', error)
-      startupPromise = null
-      return
+      return {
+        ok: false,
+        code: 'RECOVERY_READ_FAILED',
+        detail: `the delegation table could not be read: ${describeError(error)}`,
+        failures: [],
+      }
     }
+    const failures = []
     for (const record of all) {
-      const key = delegationKey(record.treeId, record.delegationId)
-      const facts = await nativeFactsFor(record)
-      const classification = classifyRecovery(record, facts)
-      const at = now()
-      const next = structuredClone(record)
-      next.recovery = buildRecoveryBlock(classification, at)
-      if (classification.category === 'possibly-executed' && next.delivery.state === 'pending-delivery') {
-        next.delivery = recoveredDeliveryState(record, facts)
-        if (next.delivery.state === 'unknown' && !next.recovery.evidence.some(item => item.kind === 'delivery-unknown')) {
-          next.recovery.evidence.push({ kind: 'delivery-unknown', detail: 'the dispatch intent was persisted but the host acceptance of the prompt/message could not be proven; it will not be resent', ref: null })
-        }
-      }
-      if (classification.category === 'terminal') {
-        // A pending result notification across a restart is unproven delivery:
-        // never resend it; the Lead can read the persisted result instead.
-        if (next.result?.notification === 'pending-delivery') {
-          next.result = { ...next.result, notification: 'unknown', notifiedAt: null }
-        }
-        if (next.handoff?.notification === 'pending-delivery') {
-          next.handoff = { ...next.handoff, notification: 'unknown', notifiedAt: null }
-        }
-      }
-      next.updatedAt = at
-      try {
-        await persistRecord(key, next)
-      } catch (error) {
-        log('warn', `subagent-lite: could not record the restart recovery classification for ${record.delegationId}`, error)
+      if (record === null || typeof record !== 'object'
+        || typeof record.delegationId !== 'string' || typeof record.treeId !== 'string'
+        || record.execution === null || record.execution === undefined) {
+        failures.push({
+          delegation_id: record !== null && typeof record === 'object' && typeof record.delegationId === 'string' ? record.delegationId : null,
+          code: 'RECOVERY_RECORD_INVALID',
+          detail: 'a stored delegation record is malformed and could not be classified',
+        })
         continue
       }
-      if (isRecoveryGated(next)) {
-        // Gated work never waits in the ready FIFO behind new work: it is
-        // re-entered with a fresh ready time only after Lead confirmation.
-        await removeQueueEntry(record.treeId, record.delegationId)
+      try {
+        const key = delegationKey(record.treeId, record.delegationId)
+        const facts = await nativeFactsFor(record)
+        const classification = classifyRecovery(record, facts)
+        const at = now()
+        const next = structuredClone(record)
+        next.recovery = buildRecoveryBlock(classification, at)
+        if (classification.category === 'possibly-executed' && next.delivery.state === 'pending-delivery') {
+          next.delivery = recoveredDeliveryState(record, facts)
+          if (next.delivery.state === 'unknown' && !next.recovery.evidence.some(item => item.kind === 'delivery-unknown')) {
+            next.recovery.evidence.push({ kind: 'delivery-unknown', detail: 'the dispatch intent was persisted but the host acceptance of the prompt/message could not be proven; it will not be resent', ref: null })
+          }
+        }
+        if (classification.category === 'terminal') {
+          // A pending result notification across a restart is unproven delivery:
+          // never resend it; the Lead can read the persisted result instead.
+          if (next.result?.notification === 'pending-delivery') {
+            next.result = { ...next.result, notification: 'unknown', notifiedAt: null }
+          }
+          if (next.handoff?.notification === 'pending-delivery') {
+            next.handoff = { ...next.handoff, notification: 'unknown', notifiedAt: null }
+          }
+        }
+        next.updatedAt = at
+        try {
+          await persistRecord(key, next)
+        } catch (error) {
+          failures.push({ delegation_id: record.delegationId, code: 'RECOVERY_WRITE_FAILED', detail: describeError(error) })
+          continue
+        }
+        if (isRecoveryGated(next)) {
+          // Gated work never waits in the ready FIFO behind new work: it is
+          // re-entered with a fresh ready time only after Lead confirmation.
+          await removeQueueEntry(record.treeId, record.delegationId)
+        }
+      } catch (error) {
+        failures.push({ delegation_id: record.delegationId, code: 'RECOVERY_CLASSIFICATION_FAILED', detail: describeError(error) })
       }
     }
-    startupReconciled = true
+    if (failures.length > 0) {
+      return {
+        ok: false,
+        code: failures[0].code,
+        detail: `${failures.length} delegation(s) could not be classified: ${failures[0].detail}`,
+        failures,
+      }
+    }
+    return { ok: true, failures: [] }
+  }
+
+  function recoveryStatusView() {
+    return {
+      reconciled: startupReconciled === true,
+      ...(startupReconcileError === null ? {} : {
+        error: {
+          code: startupReconcileError.code,
+          detail: String(startupReconcileError.detail ?? '').slice(0, 240),
+          at: startupReconcileError.at,
+          delegations: (startupReconcileError.delegations ?? []).slice(0, 10).map(item => ({
+            delegation_id: item.delegation_id ?? null,
+            code: item.code,
+            detail: String(item.detail ?? '').slice(0, 240),
+          })),
+        },
+      }),
+    }
+  }
+
+  function recoveryNotices() {
+    if (startupReconciled) return []
+    return [{
+      code: 'RECOVERY_UNRESOLVED',
+      severity: 'error',
+      capability: 'recovery',
+      message: `Restart reconciliation of saved delegations has not completed (${startupReconcileError?.code ?? 'RECOVERY_PENDING'}): dispatch stays blocked until it succeeds; saved records are kept and a Lead action retries it.`,
+    }]
   }
 
   function recoveryConfirmed(record, at, disposition, extra = {}) {
@@ -637,6 +726,41 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         return next
       } catch (error) {
         throw new LiteError('STORAGE_WRITE_FAILED', `Could not record the verification of ${record.delegationId} (${describeError(error)}). Nothing was started or resent.`, { cause: error })
+      }
+    }
+
+    // 0. Unreadable native facts are never proof of non-creation. Keep the
+    // record unverified (no requeue, no resend, no recreation) and let the
+    // Lead retry the confirmation once the catalog is readable.
+    if (facts.available !== true) {
+      base.recovery = { ...recoveryConfirmed(record, at, 'native-facts-unavailable'), resumeAllowed: false }
+      base.delivery = { ...base.delivery, intentAt: null }
+      let next = base
+      if (base.status !== STATUS.NEEDS_VERIFICATION) {
+        next = applyTransition(base, {
+          to: STATUS.NEEDS_VERIFICATION,
+          at,
+          reason: 'recovery-native-facts-unavailable',
+          callerScope: 'lead',
+          evidence: { kind: 'recovery-native-facts-unavailable', ref: childId ?? null },
+        }).record
+      }
+      next.updatedAt = at
+      await persist(next)
+      return {
+        action: 'resume',
+        state: 'needs-verification',
+        delegation_id: record.delegationId,
+        status: next.status,
+        role: record.role.name,
+        lifetime: record.lifetime,
+        background: true,
+        next_actor: nextActorOf(next.status),
+        ...taskFieldsOf(next),
+        ...(next.member.name !== null && next.member.name !== undefined ? { member_name: next.member.name } : {}),
+        ...(next.childSessionId !== null ? { child_session_id: next.childSessionId } : {}),
+        ...(next.execution.id !== null ? { execution_id: next.execution.id } : {}),
+        message: `Delegation ${record.delegationId} was checked, but the native member/session catalog is unreadable, so it is NOT proven that nothing was created. Nothing was recreated, resent or requeued; the record stays needs-verification. Retry AgentControl resume {delegation_id:"${record.delegationId}", confirm:true} once the catalog is readable.`,
       }
     }
 
@@ -2103,6 +2227,9 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
   async function pumpLocked(treeId, context = {}) {
     if (disposed) return
     if (!startupReconciled) await reconcileStartup()
+    // Fail closed: without a successful classification of pre-restart work no
+    // dispatch (queued or direct) is allowed.
+    if (!startupReconciled) return
     const caller = callersByTree.get(treeId)
     if (caller === undefined) return
     const settings = await readSettings()
@@ -2336,6 +2463,11 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
   async function createDelegation(rawArgs, caller, signal) {
     assertLead(caller, 'create delegations')
     const args = validateAgentArgs(rawArgs)
+    if (!startupReconciled) await reconcileStartup()
+    if (!startupReconciled) {
+      const error = startupReconcileError
+      throw new LiteError('RECOVERY_UNRESOLVED', `Restart reconciliation of saved delegations has not completed (${error?.code ?? 'RECOVERY_PENDING'}: ${error?.detail ?? 'reconciliation has not run yet'}). Dispatch is paused until it succeeds; nothing was started or accepted. Make storage readable and retry (AgentControl status retries reconciliation).`)
+    }
     const provider = args.inheritContext ? 'fork' : 'spawn'
     const capability = host.checkStart({
       provider,
@@ -4128,6 +4260,11 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     const treeId = caller.rootId
     callersByTree.set(treeId, caller)
     return withTreeLock(treeId, async () => {
+      if (!startupReconciled) await reconcileStartup()
+      if (!startupReconciled) {
+        const error = startupReconcileError
+        throw new LiteError('RECOVERY_UNRESOLVED', `Restart reconciliation of saved delegations has not completed (${error?.code ?? 'RECOVERY_PENDING'}: ${error?.detail ?? 'reconciliation has not run yet'}). Nothing was confirmed, started or resent. Make storage readable and retry (AgentControl status retries reconciliation).`)
+      }
       if (Array.isArray(input.delegationIds) && input.delegationIds.length > 0) {
         return confirmRecoveryBatch({ caller, treeId, ids: input.delegationIds })
       }
@@ -4136,6 +4273,14 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
       const message = typeof input.message === 'string'
         ? input.message.trim()
         : (typeof input.question === 'string' ? input.question.trim() : '')
+      if (record.recovery !== undefined && record.recovery !== null
+        && record.recovery.state === 'confirmed'
+        && record.recovery.disposition === 'native-facts-unavailable'
+        && record.status === STATUS.NEEDS_VERIFICATION
+        && input.confirm === true) {
+        // The Lead retries the item verification once the native catalog is readable.
+        return confirmPossiblyExecuted({ caller, record, key, treeId, confirm: true })
+      }
       if (isRecoveryGated(record)) {
         if (record.recovery.category === 'unstarted') {
           return confirmUnstarted({ caller, record, key, treeId, message })
@@ -5493,6 +5638,7 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
   async function delegationStatus(caller, delegationId) {
     assertLead(caller, 'query delegation status')
     const treeId = caller.rootId
+    if (!startupReconciled) await reconcileStartup()
     if (delegationId !== undefined && delegationId !== null) {
       const record = await store.read(TABLES.delegations, delegationKey(treeId, delegationId))
       if (record === undefined) {
@@ -5508,10 +5654,10 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         message: `Delegation ${delegationId} is ${record.status}; next: ${nextActorOf(record.status)}.`,
       }
       const capabilities = capabilityView(capabilitySnapshot)
-      if (capabilities !== undefined) {
-        view.capabilities = capabilities
-        view.notices = capabilities.notices
-      }
+      const notices = [...(capabilities?.notices ?? []), ...recoveryNotices()].slice(0, 12)
+      if (capabilities !== undefined) view.capabilities = capabilities
+      view.notices = notices
+      view.recovery_status = recoveryStatusView()
       return view
     }
     let all
@@ -5534,10 +5680,10 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
         : `${inTree.length} delegation(s) in this tree${inTree.length > shown.length ? `; showing the newest ${shown.length}` : ''}.`,
     }
     const capabilities = capabilityView(capabilitySnapshot)
-    if (capabilities !== undefined) {
-      listView.capabilities = capabilities
-      listView.notices = capabilities.notices
-    }
+    const notices = [...(capabilities?.notices ?? []), ...recoveryNotices()].slice(0, 12)
+    if (capabilities !== undefined) listView.capabilities = capabilities
+    listView.notices = notices
+    listView.recovery_status = recoveryStatusView()
     return listView
   }
 
@@ -6075,6 +6221,9 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
     reconcileOnStartup: reconcileStartup,
     setCapabilities,
     getCapabilities,
+    getRecoveryStatus() {
+      return { ...recoveryStatusView(), ...(startupReconciled ? {} : { retry: 'AgentControl status retries reconciliation' }) }
+    },
     planContinuation,
     noteNativeStart,
     noteNativeEnd,

@@ -1112,6 +1112,7 @@ export async function apply(ctx, config = {}) {
       updateSettings: async (patch) => service.updateSettings(patch),
       capabilities: async () => service.getCapabilities(),
       notices: async () => service.getCapabilities()?.notices ?? [],
+      recoveryStatus: async () => service.getRecoveryStatus(),
     }
     registered.push(ctx.effect(() => ctx.provide('subagentLite', userApi), 'subagent-lite:user-api'))
     registered.push(ctx.effect(() => ctx.provide('subagentLiteService', service), 'subagent-lite:service'))
