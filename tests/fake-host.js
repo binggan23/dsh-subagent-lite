@@ -197,6 +197,23 @@ export function createFakeHost(options = {}) {
   let listDescendantsFailure = null
   /** Native run ledger per child session (survives plugin restarts). */
   const runsByChild = new Map()
+  /**
+   * Agent-preset registry (fake). Definitions are registered by id; the
+   * disposer unregisters. A session records the preset it was created under,
+   * and a cold resume refuses a recorded preset that is no longer registered —
+   * the fail-closed restore the real host performs (`retain` throws
+   * `agent-preset/not-found`, `restoreTarget` wraps it as NOT_RESUMABLE).
+   */
+  const presetDefinitions = new Map()
+  const presetRegistrations = []
+  const sessionPresets = new Map()
+  /** Preset each live Agent is composed under, keyed by the Agent's ctx. */
+  const composedPresets = new WeakMap()
+  const rootPreset = options.rootPreset === undefined ? null : options.rootPreset
+  const rootPresetPlugins = options.rootPresetPlugins ?? [
+    { id: 'tool-fs', name: '@deepseek-ai/dsh-tool-fs' },
+    { id: 'tool-bash', name: '@deepseek-ai/dsh-tool-bash' },
+  ]
   let disposed = false
   let sendSeq = 0
   const conversation = []
@@ -1055,6 +1072,12 @@ export function createFakeHost(options = {}) {
     if (spec.delivery !== 'caller' && spec.delivery !== 'parent') {
       throw hostError('SubagentError', 'UNSUPPORTED_CAPABILITY', 'invalid delivery')
     }
+    // The real manager writes the selected preset into the child session header
+    // and appends `agent-preset/selected`; a provider without `agentPreset`
+    // support rejects the request (Fork: `agentPreset:false`).
+    if (spec.agentPreset !== undefined && chosen.capabilities?.agentPreset !== true) {
+      throw hostError('SubagentError', 'UNSUPPORTED_CAPABILITY', `provider "${spec.provider}" does not support an agent preset`)
+    }
     if (!Array.isArray(spec.prompt) || typeof spec.label !== 'string' || spec.label === '') {
       throw hostError('SubagentError', 'UNSUPPORTED_CAPABILITY', 'prompt and label are required')
     }
@@ -1094,6 +1117,13 @@ export function createFakeHost(options = {}) {
     if (spec.childId !== undefined) childSeq += 1
     const path = pathOf(parent) === '' ? name : `${pathOf(parent)}/${name}`
     const child = addAgent({ id: childId, parent, memberName: path })
+    // The real manager persists the selected preset into the child session
+    // header before announcing the child; restore reads it back by session id.
+    if (spec.agentPreset !== undefined) {
+      sessionPresets.set(childId, spec.agentPreset)
+      composedPresets.set(child.ctx, spec.agentPreset)
+      child.session.header.agentPreset = spec.agentPreset
+    }
     emit('agent/created', { agent: child, source: 'startup' })
     spec.inheritedHistory = chosen.inheritsParentContext === true ? inheritedHistoryOf(parent) : []
     const activation = publishActivation({ spec, parent, child, name: path, childId })
@@ -1163,6 +1193,14 @@ export function createFakeHost(options = {}) {
       if (runningForRoot(targetRoot) >= capacityLimit) {
         throw hostError('SubagentError', 'ACTIVATION_LIMIT_REACHED', `subagent limit reached (active child limit: ${capacityLimit})`)
       }
+      // FAIL CLOSED. The host restores a session under its recorded preset and
+      // refuses when that definition is no longer registered: `retain` throws
+      // `agent-preset/not-found` and `restoreTarget` wraps it as NOT_RESUMABLE.
+      // Nothing is started; the child keeps its stored history but no grants.
+      const recordedPreset = sessionPresets.get(targetId)
+      if (recordedPreset !== undefined && recordedPreset !== null && !presetDefinitions.has(recordedPreset)) {
+        throw hostError('SubagentError', 'NOT_RESUMABLE', `agent preset ${recordedPreset} is unavailable, so child session ${targetId} cannot be restored`)
+      }
       const call = { senderId: sender.id, targetId, content, messageId, coldResume: true }
       const parent = agentParents.get(target)
       const previous = [...activations].reverse().find(item => item.child === target)
@@ -1172,6 +1210,7 @@ export function createFakeHost(options = {}) {
         prompt: content,
         parent,
         delivery: 'caller',
+        ...(recordedPreset === undefined || recordedPreset === null ? {} : { agentPreset: recordedPreset }),
         inheritedHistory: [],
       }
       emit('agent/created', { agent: target, source: 'resume' })
@@ -1238,6 +1277,94 @@ export function createFakeHost(options = {}) {
     },
     async drainDescendants() {},
   }
+
+  // ---- agent preset registry (fake) --------------------------------------
+  /**
+   * The real registry activates a definition eagerly and rejects a mount whose
+   * rows leak or fail. This fake keeps the two contracts Lite depends on: a
+   * registered definition is restorable, and an unregistered one is refused at
+   * cold-resume time instead of reviving the session with wider grants.
+   */
+  const agentPresets = {
+    /** Recorded preset id of a Session, or null (host `presetForSession`). */
+    presetForSession(session) {
+      const id = session?.id ?? session
+      return sessionPresets.get(id) ?? null
+    },
+    /** Preset id a live Agent is composed under (host `composedPreset`). */
+    composedPreset(ctx) {
+      return composedPresets.get(ctx)
+    },
+    /** Register a definition; the disposer unregisters it (host `register`). */
+    async register(definition) {
+      if (definition === undefined || definition === null || typeof definition.id !== 'string' || definition.id === '') {
+        throw hostError('RemoteError', 'agent-preset/invalid', 'a preset definition needs an id')
+      }
+      if (presetDefinitions.has(definition.id)) {
+        throw hostError('RemoteError', 'agent-preset/duplicate', `agent preset ${definition.id} is already registered`)
+      }
+      const stored = {
+        id: definition.id,
+        name: definition.name,
+        description: definition.description,
+        plugins: (definition.plugins ?? []).map(row => structuredClone(row)),
+      }
+      presetDefinitions.set(definition.id, stored)
+      presetRegistrations.push({ id: definition.id, at: presetRegistrations.length })
+      let disposedDefinition = false
+      return async () => {
+        if (disposedDefinition) return
+        disposedDefinition = true
+        presetDefinitions.delete(definition.id)
+      }
+    },
+    /** The definition of a registered preset, or undefined. */
+    definitionOf(id) {
+      return presetDefinitions.get(id)
+    },
+    /** Registered preset ids, in registration order. */
+    registeredIds() {
+      return [...presetDefinitions.keys()]
+    },
+    /** Register count for one id across the whole process (leak assertions). */
+    registrationCount(id) {
+      return presetRegistrations.filter(entry => entry.id === id).length
+    },
+  }
+
+  /**
+   * Profile configuration rows the way the installed web app declares presets:
+   * one `@deepseek-ai/dsh-agent-preset` row per preset id, `config.plugins`
+   * holding the child rows verbatim. `configEditor.configuration()` returns
+   * `[{ entry, inherited, override, inserted }]`.
+   */
+  function presetRowsOf() {
+    if (rootPreset === null) return []
+    return [{
+      entry: {
+        options: {
+          id: `preset-${rootPreset}`,
+          name: '@deepseek-ai/dsh-agent-preset',
+          // Declared rows keep their values as written (see the seeding above).
+          config: { id: rootPreset, plugins: rootPresetPlugins },
+        },
+      },
+      inherited: {},
+      override: {},
+      inserted: true,
+    }]
+  }
+
+  const configEditor = options.configEditor === false
+    ? undefined
+    : {
+        configuration() {
+          return presetRowsOf()
+        },
+        entries() {
+          return presetRowsOf().map(row => row.entry)
+        },
+      }
 
   // ---- agents service ----------------------------------------------------
   const agentsService = {
@@ -1915,6 +2042,8 @@ export function createFakeHost(options = {}) {
         }
       },
     },
+    ...(configEditor === undefined ? {} : { configEditor }),
+    ...(options.agentPresets === false ? {} : { agentPresets }),
   }
 
   const baseServiceNames = new Set(Object.keys(services))
@@ -2055,6 +2184,33 @@ export function createFakeHost(options = {}) {
       const rootIndex = rootList.indexOf(agent)
       if (rootIndex >= 0) rootList.splice(rootIndex, 1)
       emit('agent/disposed', { agent })
+    },
+    /** The preset a child session records (host `presetForSession`). */
+    presetOf(sessionId) {
+      return sessionPresets.get(sessionId) ?? null
+    },
+    /** Every registered preset definition, for derivation/leak assertions. */
+    registeredPresets() {
+      return [...presetDefinitions.values()].map(entry => structuredClone(entry))
+    },
+    /** Registered presets owned by dsh-subagent-lite (the derived ones). */
+    litePresetIds() {
+      return [...presetDefinitions.keys()].filter(id => id.startsWith('lite:'))
+    },
+    /**
+     * Call the native `sendMessage` path directly, bypassing Lite: this is the
+     * cold resume a user or another plugin can trigger while Lite is unloaded.
+     */
+    async callNativeSendMessage(sender, targetId, text) {
+      return subagents.sendMessage(sender, targetId, [{ type: 'text', text }], {})
+    },
+    /** Register count of one derived preset id across the process. */
+    presetRegistrationCount(id) {
+      return agentPresets.registrationCount(id)
+    },
+    /** The registrations in arrival order (`register` called once per lifecycle). */
+    presetRegistrationLog() {
+      return presetRegistrations.map(entry => entry.id)
     },
     get projectRoot() {
       return projectRoot
@@ -2437,7 +2593,21 @@ export function createFakeHost(options = {}) {
   // `team:policy` section exists first and Lite has something to override.
   registerNativePromptSections()
   const initialRoots = options.roots ?? 1
-  for (let index = 0; index < initialRoots; index++) addRoot()
+  // The delegating root runs under a preset its profile declares (a web-app
+  // preset row). Without one the host is preset-free and Lite must degrade.
+  if (rootPreset !== null) {
+    // The Loader keeps a declared row's values as they are (a `!!js` expression
+    // can resolve to a function), so this fixture must not assume clonability.
+    presetDefinitions.set(rootPreset, { id: rootPreset, plugins: rootPresetPlugins })
+  }
+  for (let index = 0; index < initialRoots; index++) {
+    const root = addRoot()
+    if (rootPreset !== null) {
+      sessionPresets.set(root.id, rootPreset)
+      composedPresets.set(root.ctx, rootPreset)
+      root.session.header.agentPreset = rootPreset
+    }
+  }
   return host
 }
 

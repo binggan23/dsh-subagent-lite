@@ -10,6 +10,7 @@ import { NATIVE_CREATE_TOOL_NAMES } from '../core/model.js'
 import { createRoleCatalog } from '../core/roles.js'
 import { createLiteService } from '../core/service.js'
 import { createModelResolver } from './model.js'
+import { createPresetManager } from './preset.js'
 import { createRoleEnforcement } from './enforcement.js'
 import { createRoleFileSystem } from './roles-fs.js'
 import { boundText } from '../shared/text.js'
@@ -514,6 +515,37 @@ function createHostPort(ctx, runtime = {}) {
     },
 
     /**
+     * B1 follow-up: resolve (and lazily register) the Lite-owned preset that
+     * bounds a Spawn child after this plugin is unloaded.
+     *
+     * Never throws and never blocks a delegation: a missing registry, a
+     * preset-free tree or an undeclarable parent preset only means the request
+     * goes out unprotected and the record says so.
+     *
+     * @param {{ root?: object }} caller - the delegating root (tree Lead).
+     * @param {'spawn'|'fork'} provider - resolved provider of this request.
+     * @returns `{ state, parentId?, presetId?, reason? }`.
+     */
+    async resolvePreset(caller, provider) {
+      if (provider !== SPAWN_PROVIDER) {
+        // A Fork's provider sets `agentPreset:false`; the host would reject a
+        // preset outright. This stays an explicit, warned gap (B1-Fork).
+        return { state: 'fork-gap', reason: 'a Fork child inherits the parent context and its provider cannot carry an agent preset' }
+      }
+      const presetManager = runtime.presets
+      if (presetManager === undefined || presetManager === null) {
+        return { state: 'unprotected', reason: 'the plugin has no preset manager for this activation' }
+      }
+      const rootAgent = agentOf(caller)
+      try {
+        return await presetManager.presetForRoot(rootAgent)
+      } catch (error) {
+        warn(ctx?.logger, 'subagent-lite: could not resolve the Lite preset for this Spawn', error)
+        return { state: 'unprotected', reason: `the Lite preset could not be resolved: ${describeError(error)}` }
+      }
+    },
+
+    /**
      * Capability check for continuing an existing child session. Unlike a new
      * start this needs the host sendMessage path and the tool boundaries, but
      * no live provider (a Fork-origin session resumes without a fork provider).
@@ -634,6 +666,11 @@ function createHostPort(ctx, runtime = {}) {
           signal,
           delivery: request.delivery,
           ...(request.agentOptions === undefined ? {} : { agentOptions: request.agentOptions }),
+          // B1 follow-up: a Spawn child records this preset in its session
+          // header, so the host restores it from the Lite definition and
+          // refuses the cold resume once that definition is unregistered. A
+          // Fork never carries one (its provider sets `agentPreset:false`).
+          ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }),
         })
       } catch (error) {
         if (enforcement !== undefined && intent !== null) enforcement.abortStart(intent)
@@ -973,6 +1010,13 @@ function buildCapabilitySnapshot(ctx, runtime = {}) {
   const teamsOk = teams !== undefined && teams !== null && typeof teams.getTask === 'function'
   const uiOk = seam?.uiSlots !== false
   const monitoringOk = seam?.monitoring !== false
+  // B1 follow-up: Spawn children get a Lite-owned preset so their cold resume
+  // fails closed after unload. It is optional hardening: when it is unavailable
+  // managed mode keeps working and results/status say "unprotected".
+  const presetManager = runtime.presets
+  const presetCapability = presetManager !== undefined && typeof presetManager.capability === 'function'
+    ? presetManager.capability()
+    : { id: 'preset-protection', ok: false, detail: 'the preset manager is not installed for this activation, so Spawn children cannot record a Lite-owned preset' }
 
   const critical = [
     { id: 'subagents', ok: subagentsOk, detail: subagentsOk ? 'subagent service with a continuable spawn provider is available' : 'the host subagents service or its continuable spawn provider is unavailable' },
@@ -981,6 +1025,7 @@ function buildCapabilitySnapshot(ctx, runtime = {}) {
   ]
   const optional = [
     { id: 'teams', ok: teamsOk, detail: teamsOk ? 'native Agent Teams is available' : 'native Agent Teams is unavailable; task-bound delegations are disabled' },
+    presetCapability,
     { id: 'ui-slots', ok: uiOk, detail: uiOk ? 'the panel/settings UI enhancement is enabled' : 'UI slots are unavailable; only the UI enhancement is disabled' },
     { id: 'monitoring', ok: monitoringOk, detail: monitoringOk ? 'monitoring signals are available' : 'monitoring signals are insufficient; auto-stop must stay disabled' },
   ]
@@ -990,6 +1035,7 @@ function buildCapabilitySnapshot(ctx, runtime = {}) {
   if (!storageOk) notices.push({ code: 'CAPABILITY_STORAGE_UNAVAILABLE', severity: 'error', capability: 'storage', message: 'Managed delegation is off because reliable Lite storage could not be opened; the native delegation entry is unchanged.' })
   if (!teamsOk) notices.push({ code: 'TEAMS_UNAVAILABLE', severity: 'warning', capability: 'teams', message: 'Native Agent Teams is unavailable; task-bound delegations are disabled, ordinary delegations still work.' })
   if (!uiOk) notices.push({ code: 'UI_SLOTS_UNAVAILABLE', severity: 'warning', capability: 'ui-slots', message: 'The host UI slots for the Lite panel/settings are missing; only that enhancement is disabled.' })
+  if (presetCapability.ok !== true) notices.push({ code: 'PRESET_PROTECTION_UNAVAILABLE', severity: 'warning', capability: 'preset-protection', message: `Spawn children cannot be preset-protected (${presetCapability.detail}); they still run, but after unload a cold resume of such a child may run wider than its role.` })
   if (!monitoringOk) notices.push({ code: 'MONITORING_SIGNALS_INSUFFICIENT', severity: 'warning', capability: 'monitoring', message: 'Monitoring signals are insufficient; Watchdog auto-stop must stay disabled (autoStopAllowed=false).' })
   const allCritical = critical.every(item => item.ok === true)
   return {
@@ -1012,6 +1058,10 @@ function capabilityPublicView(snapshot) {
     critical: (snapshot.critical ?? []).slice(0, 8).map(item),
     optional: (snapshot.optional ?? []).slice(0, 8).map(item),
     auto_stop_allowed: snapshot.autoStopAllowed === true,
+    preset_protection: (() => {
+      const item = (snapshot.optional ?? []).find(entry => entry.id === 'preset-protection')
+      return { available: item?.ok === true, detail: typeof item?.detail === 'string' ? item.detail : '' }
+    })(),
     notices: (snapshot.notices ?? []).slice(0, 8).map(notice => ({
       code: notice.code,
       severity: notice.severity ?? 'warning',
@@ -1128,6 +1178,21 @@ export async function apply(ctx, config = {}) {
       ?? createRoleFileSystem()
     const catalog = createRoleCatalog({ store: storage.port, rolesFs: roleFs, clock: { now: () => Date.now() } })
     const runtime = { storageOpened: true }
+    // B1 follow-up: the Lite-owned presets that keep a Spawn child's role hard
+    // constraints in force after this plugin is unloaded. Registration is lazy
+    // (one derived preset per parent preset) and `close()` runs from a teardown
+    // effect below, so unloading unregisters them and every cold resume of a
+    // child that recorded one fails closed instead of running wider.
+    runtime.presets = createPresetManager({
+      agentPresets: readService(ctx, 'agentPresets'),
+      configEditor: readService(ctx, 'configEditor'),
+      log: (level, message, error) => {
+        const target = logger !== undefined && logger !== null && typeof logger[level] === 'function' ? logger[level] : undefined
+        if (target === undefined) warn(logger, message, error)
+        else if (error === undefined) target.call(logger, message)
+        else target.call(logger, message, error)
+      },
+    })
     const hostPort = createHostPort(ctx, runtime)
     const projectRootOf = (caller, signal) => hostPort.projectRoot(caller, signal)
     let enforcement
@@ -1180,6 +1245,15 @@ export async function apply(ctx, config = {}) {
       })
     } catch (error) {
       warn(logger, 'subagent-lite: could not reattach the role enforcement of live managed children', error)
+    }
+    // B1 follow-up: re-register the derived presets that existing managed
+    // children recorded, so re-enabling restores the fail-closed property for
+    // them instead of leaving their cold resume refused until a new Spawn
+    // happens to derive the same id. Idempotent per parent preset.
+    try {
+      await runtime.presets.restoreFromRecords(await service.managedChildRecords())
+    } catch (error) {
+      warn(logger, 'subagent-lite: could not restore the Lite presets of existing managed children', error)
     }
     await service.setCapabilities(buildCapabilitySnapshot(ctx, runtime))
     runtime.onTaskAuthorizationLost = (info) => {
@@ -1253,6 +1327,11 @@ export async function apply(ctx, config = {}) {
       }
     }, 'subagent-lite:capabilities'))
     registered.push(installManagedMode(ctx, logger))
+    // B1 follow-up: unregister every Lite-owned preset on unload. This runs
+    // before the shutdown pass matters (it writes nothing), and it is
+    // registered as an ordinary effect so `ctx.effect` releases it on disable
+    // exactly like the tools and guards above.
+    registered.push(ctx.effect(() => () => runtime.presets.close(), 'subagent-lite:presets'))
     // Wait for the T09 shutdown pass (if the plugin got that far) before
     // closing the store or cancelling timers, so its durable writes still land.
     const afterShutdown = () => Promise.resolve(shutdownPromise).catch(() => {}).then(() => undefined)

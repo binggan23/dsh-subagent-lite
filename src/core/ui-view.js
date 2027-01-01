@@ -262,6 +262,17 @@ export function delegationEntry(record, { leadSteps = null, queue = [], sessionA
       }
     }
   }
+  // B1 follow-up: cold-resume protection, so the panel can show whether this
+  // delegation's child is fail-closed and warn about the Fork gap.
+  if (record.preset !== null && record.preset !== undefined && record.preset.state !== 'unknown') {
+    entry.preset_protection = record.preset.state === 'protected'
+    entry.preset_state = record.preset.state
+    if (typeof record.preset.presetId === 'string' && record.preset.presetId !== '') entry.preset_id = bounded(record.preset.presetId, UI_LIMITS.detail)
+    if (typeof record.preset.reason === 'string' && record.preset.reason !== '') entry.preset_unprotected_reason = bounded(record.preset.reason, UI_LIMITS.diagnostic)
+  }
+  if (record.request?.inheritContext === true) {
+    entry.fork_protection_warning = true
+  }
   if (record.acceptance !== null && record.acceptance !== undefined) entry.accepted_version = record.acceptance.resultVersion
   if (record.closure !== null && record.closure !== undefined) entry.closed_version = record.closure.resultVersion
   if (record.result?.stopReason !== null && record.result?.stopReason !== undefined) entry.error_code = String(record.result.stopReason).slice(0, 60)

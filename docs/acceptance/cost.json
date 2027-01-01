@@ -226,23 +226,23 @@
   "delegation": {
     "builtin_role": {
       "tool_calls": 1,
-      "receipt_chars": 467,
-      "receipt_rendered_chars": 382,
+      "receipt_chars": 630,
+      "receipt_rendered_chars": 490,
       "notification_chars": 434,
       "child_prompt_chars": 14,
       "role_body_in_lead_context": false,
-      "lead_context_chars": 2256,
+      "lead_context_chars": 2527,
       "llm_calls": {},
       "no_completion_api_on_host": true
     },
     "hundred_roles": {
       "tool_calls": 1,
-      "receipt_chars": 453,
-      "receipt_rendered_chars": 368,
+      "receipt_chars": 616,
+      "receipt_rendered_chars": 476,
       "notification_chars": 427,
       "child_prompt_chars": 94,
       "role_body_in_lead_context": false,
-      "lead_context_chars": 2221,
+      "lead_context_chars": 2492,
       "llm_calls": {},
       "no_completion_api_on_host": true
     }

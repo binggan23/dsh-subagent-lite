@@ -1463,18 +1463,19 @@ test('A18: the panel and settings entries are independent, follow host chrome, a
 // A19 — disable/upgrade failure/uninstall/cleanup
 // ---------------------------------------------------------------------------
 
-test('A19: unload restores the native entry, upgrade failure leaves data and native entry intact, cleanup refuses unresolved work and preserves native facts; cold resume after unload is the documented blocker', async () => {
+test('A19: unload restores the native entry, upgrade failure leaves data and native entry intact, cleanup refuses unresolved work and preserves native facts; a Spawn child fails closed', async () => {
   await scenario('A19', {
     title: 'Disable/upgrade-failure/uninstall: no replacement creation entry, no auto re-dispatch, no permission widening; cleanup blocks on unresolved work and preserves native facts',
-    pass: 'Unload refuses new work and restores native tools; a failed storage open registers nothing and keeps data; cleanup is blocked while unresolved; native sessions and role files are never deleted',
+    pass: 'Unload refuses new work and restores native tools; a failed storage open registers nothing and keeps data; cleanup is blocked while unresolved; native sessions and role files are never deleted; a Spawn child records a Lite preset that is unregistered on unload, so its cold resume is refused instead of running wider',
     source: 'A19 / Q72–73',
     unverified: [
-      { part: 'Cold resume of a disposed managed child after unload keeps the recorded role grant', reason: 'release blocker B1: the loaded host has no post-restore restriction hook for an unloaded plugin (tests/t09-lifecycle.test.js pins the gap)' },
+      { part: 'Cold resume of a disposed SUBAGENT-LITE SPAWN child after unload keeps the recorded role grant on a real host', reason: 'the fail-closed path is verified on the fake host (tests/t11-preset-protection.test.js, and this scenario), but the formal 0.4.x real-uninstall run is still unverified' },
+      { part: 'Cold resume of a FORK child after unload keeps the recorded role grant', reason: 'release blocker B1 (Fork half): a fork provider sets agentPreset:false, so a Fork cannot carry the Lite preset; every Fork receipt/status now warns instead (fork_protection_warning)' },
       { part: 'Hot disable/upgrade/uninstall inside a real host process', reason: 'no bundle installation or profile change is authorized in this phase; unload is modelled by the fake host' },
     ],
   }, async (record) => {
     // Graceful disable: no new work, native entry back, running work keeps its grant.
-    const host = await loadedHost()
+    const host = await loadedHost({ rootPreset: 'standard' })
     record.identity({ treeId: host.root.id })
     await trustedRole(host, { name: 'readonly', tools: ['read'] })
     const receipt = await host.callTool('Agent', { ...AGENT_ARGS, role: 'readonly', name: 'managed-child' }, host.root)
@@ -1483,6 +1484,9 @@ test('A19: unload restores the native entry, upgrade failure leaves data and nat
     const waiter = await host.callTool('Agent', { ...AGENT_ARGS, role: 'readonly', name: 'waiting-child' }, host.root)
     record.identity({ delegationId: waiter.delegation_id })
     assert.equal(waiter.status, 'running')
+    // End the first execution so a later message is a genuine COLD resume.
+    host.settleActivation(0, completed('managed child done'))
+    await host.waitFor(() => host.storage.records('delegations').find(item => item.delegationId === receipt.delegation_id)?.result.version === 1)
     await host.dispose()
     assert.equal(host.hasTool('Agent'), false, 'the managed entry is gone, not replaced with a new creation entry')
     assert.equal(host.hasTool('AgentControl'), false)
@@ -1493,6 +1497,18 @@ test('A19: unload restores the native entry, upgrade failure leaves data and nat
     assert.equal(host.visibleToolNames(child).includes('write'), false, 'the live child keeps its role mask after unload')
     await assert.rejects(host.callToolBypassingMask('write', {}, child), error => error.code === 'ROLE_TOOL_DENIED')
     assert.equal(host.sideEffects.writes, 0)
+    // B1 follow-up: the Spawn child recorded a Lite-owned preset, and unload
+    // unregistered it, so a cold resume is refused instead of running wider.
+    assert.equal(receipt.preset_protection, true, 'the Spawn recorded the derived preset')
+    assert.deepEqual(host.litePresetIds(), [], 'unload unregistered the Lite-owned preset')
+    const resumedBefore = host.activations.length
+    await assert.rejects(
+      host.callNativeSendMessage(host.root, receipt.child_session_id, 'resume while unloaded'),
+      error => /unavailable/i.test(error.message),
+    )
+    assert.equal(host.activations.length, resumedBefore, 'the refused cold resume started nothing')
+    record.native('cold-resume-refused', { preset: receipt.preset_id, reason: 'agent preset is unavailable' })
+    record.saw('unload unregistered the derived preset, so a cold resume of that child was refused with no native start')
     record.native('unload', { tools_removed: ['Agent', 'AgentControl'], native_restored: ['subagent', 'subagent_fork'] })
     record.saw('unload removed Lite registrations and restored the native entry; the live child kept its role constraint')
 
