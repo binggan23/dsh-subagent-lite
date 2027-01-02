@@ -14,22 +14,42 @@
 | A2 | 行为回归 | 证明全部测试通过 | `npm test` | 全部通过，0 失败 | 无 | 已跑：465/465 ✅ |
 | A3 | 端到端验收 | 证明 30 个场景通过且证据可复现 | `npm run acceptance`（连跑两次） | 30 通过 0 失败；未验证项带原因；两次证据字节一致 | 无 | 已跑 ✅ |
 | A4 | 客户端入口语法 | 证明 `client.js` 可解析 | `node --check client.js` | 退出码 0 | 无 | 已跑 ✅ |
-| A5 | 真机启动与工具替换 | 证明插件能装起来并接管创建入口 | 建临时 profile（如 `/tmp/lite-verify`）→ 装 bundle → 启动 Web | 插件出现在列表；`Agent`/`AgentControl` 可见；原生 `subagent`/`subagent_fork` 对 Lead 不可见 | 授权：装临时 profile | |
-| A6 | 停用/重启用/卸载 | 证明停用流程安全且原生入口恢复 | 在临时 profile 依次禁用、启用、卸载 | 停止接单、冻结排队、可控执行停止并保留归属；卸载后原生入口恢复；重复启停无重复注册 | 授权：装临时 profile | |
-| A7 | Spawn 冷恢复失败关闭 | 证明卸载后 Spawn 子会话不会以更宽权限恢复 | 卸载后从原生消息续聊一个 Spawn 子会话 | 恢复被拒绝（`NOT_RESUMABLE`），没有以更宽权限启动 | 授权：装临时 profile | |
-| A8 | 存储损坏保护 | 证明旧数据不被覆盖、不自动启动 | 写坏存储域版本/记录后启用 | 打开失败；旧数据不变；不自动启动；原生入口不变 | 授权：装临时 profile | |
-| A9 | 正式 0.4.x 宿主复测 | 证明在正式 0.4.x 能跑 | 用一个正式 0.4.x 安装，重跑 A1–A8 | 与 A1–A8 的应出现现象一致 | 人类提供：正式 0.4.x 的安装路径 + 授权临时 profile | |
-| A10 | 真实浏览器界面 | 证明面板与设置页可用、无越权、可访问 | 在真实客户端打开侧栏面板和设置页；切主题、窄屏、键盘、触屏、读屏、200% 缩放、中英文 | 两个入口独立；不出现无权项目的计数/动作；焦点可回；对比度达标；不影响宿主全局样式 | 人类提供：可用的浏览器控制（截图/键盘/触屏） + 授权临时 profile | |
-| A11 | 真实模型走查 | 证明 Lead 真按新指引派单、角色限制真生效 | 让 Lead 用 `Agent` 派一份只读角色任务 | Lead 调 `Agent` 而不是隐藏工具；只读角色写不了文件；结果只通知一次 | 人类提供：模型凭据 + 授权临时 profile | |
-| A12 | Teams 认领/中断时序 | 证明真实 Teams 时序下人机不串 | 建带依赖的任务让 Lead 派单；中途请求停止 | 先认领后开工；停止中仍占名额；结束证据到达前不归还 | 人类提供：Teams 可用的临时 profile + 模型凭据 | |
-| A13 | Fork 缺口复现 ⛔ | 确认 B1 剩余的 Fork 缺口 | 卸载插件后从原生历史续聊一个 **Fork** 子会话 | 以父级 preset 恢复（比角色更宽）——已知缺口；记录并交人类判定 | 授权：装临时 profile | |
+| A5 | 真机启动与工具替换 | 证明插件能装起来并接管创建入口 | 建临时 profile（如 `/tmp/lite-verify`）→ 装 bundle → 启动 Web | 插件出现在列表；`Agent`/`AgentControl` 可见；原生 `subagent`/`subagent_fork` 对 Lead 不可见 | 授权：装临时 profile | ✅ 2027-01-02（临时 profile，0.4.0-rc.2 + profile 内精确版本豁免；见「临时实测记录」） |
+| A6 | 停用/重启用/卸载 | 证明停用流程安全且原生入口恢复 | 在临时 profile 依次禁用、启用、卸载 | 停止接单、冻结排队、可控执行停止并保留归属；卸载后原生入口恢复；重复启停无重复注册 | 授权：装临时 profile | ❌ 2027-01-02（部分）：卸载/禁用的原生入口恢复、重复启停无重复注册通过；「停止接单/冻结排队/可控停止并保留归属」在真实宿主未实测 |
+| A7 | Spawn 冷恢复失败关闭 | 证明卸载后 Spawn 子会话不会以更宽权限恢复 | 卸载后从原生消息续聊一个 Spawn 子会话 | 恢复被拒绝（`NOT_RESUMABLE`），没有以更宽权限启动 | 授权：装临时 profile | ✅ 2027-01-02：原生 `send_message` 拒绝（`subagent "…" is unavailable`，`SubagentError NOT_RESUMABLE`）；无新执行、无更宽启动 |
+| A8 | 存储损坏保护 | 证明旧数据不被覆盖、不自动启动 | 写坏存储域版本/记录后启用 | 打开失败；旧数据不变；不自动启动；原生入口不变 | 授权：装临时 profile | ✅ 2027-01-02：`invalid-record`、`read_only:true`/`degraded`、记录字节未变、无自动启动、原生 `subagent`/`subagent_fork` 完整保留 |
+| A9 | 正式 0.4.x 宿主复测 | 证明在正式 0.4.x 能跑 | 用一个正式 0.4.x 安装，重跑 A1–A8 | 与 A1–A8 的应出现现象一致 | 人类提供：正式 0.4.x 的安装路径 + 授权临时 profile | ❌ 2027-01-02（阻塞）：不存在正式 0.4.x（npm `latest`/`next`=0.4.0-rc.2、`alpha`=0.4.1-alpha.2；git 标签止于 `dsh-v0.4.1-alpha.2`；本机仅 0.4.0-rc.2） |
+| A10 | 真实浏览器界面 | 证明面板与设置页可用、无越权、可访问 | 在真实客户端打开侧栏面板和设置页；切主题、窄屏、键盘、触屏、读屏、200% 缩放、中英文 | 两个入口独立；不出现无权项目的计数/动作；焦点可回；对比度达标；不影响宿主全局样式 | 人类提供：可用的浏览器控制（截图/键盘/触屏） + 授权临时 profile | ❌ 2027-01-02（部分）：侧栏面板与设置页、深色主题、窄屏、200% 缩放、焦点回退、对比度（最低 8.06:1）通过；读屏、触屏目标、中英文切换未测 |
+| A11 | 真实模型走查 | 证明 Lead 真按新指引派单、角色限制真生效 | 让 Lead 用 `Agent` 派一份只读角色任务 | Lead 调 `Agent` 而不是隐藏工具；只读角色写不了文件；结果只通知一次 | 人类提供：模型凭据 + 授权临时 profile | ❌ 2027-01-02：Lead 调 `Agent` 且结果只通知一次，但**角色工具授权在真实宿主为空**（`captured.tools=[]`），显式 `tools` 列表的角色一律 invalid，子代理被拒绝所有业务工具（见「阻断缺陷」） |
+| A12 | Teams 认领/中断时序 | 证明真实 Teams 时序下人机不串 | 建带依赖的任务让 Lead 派单；中途请求停止 | 先认领后开工；停止中仍占名额；结束证据到达前不归还 | 人类提供：Teams 可用的临时 profile + 模型凭据 | ❌ 2027-01-02（部分）：依赖任务阻塞正确、按 `task_id` 派单后先认领（task-1 rev2 `in_progress`，owner=agent-1）再开工、停止后 `running→stopping→failed` 且保留归属；停止中名额与结束证据时序未逐帧观测 |
+| A13 | Fork 缺口复现 ⛔ | 确认 B1 剩余的 Fork 缺口 | 卸载插件后从原生历史续聊一个 **Fork** 子会话 | 以父级 preset 恢复（比角色更宽）——已知缺口；记录并交人类判定 | 授权：装临时 profile | ✅ 2027-01-02（按预期复现）：卸载后 `send_message` 成功续聊，子会话头 `agentPreset: "standard"`（父级 preset，比角色更宽）；记录 `preset.state: "fork-gap"` |
 
 ## 人类进行（只有这些）
 
 | 编号 | 内容 | 目的 | 步骤 | 应出现现象 | 结果 |
 |---|---|---|---|---|---|
-| H1 | 提供环境 | 让 AI 能跑 A9–A12 | 给正式 0.4.x 安装路径；给浏览器控制；给模型凭据；授权临时 profile | AI 能开始跑 A9–A12 | |
+| H1 | 提供环境 | 让 AI 能跑 A9–A12 | 给正式 0.4.x 安装路径；给浏览器控制；给模型凭据；授权临时 profile | AI 能开始跑 A9–A12 | ✅ 2027-01-02（用户授权 AI 自行定位；浏览器控制、模型凭据、临时 profile 均已找到并跑通；**正式 0.4.x 不存在**，见 A9） |
 | H2 | 发布判定 | 决定能否放行 | 看结果表：未验证项、Fork 缺口（A13）、任何 ❌ | 全部 ✅ 才放行；有未验证项或 Fork 缺口 = 阻断 | |
 | H3 | 复核签字 | 对结论负责 | 签名 + 日期 + 宿主版本 | 记录在下方 | |
 
 签字：____________　日期：____________　宿主版本：____________
+
+## 2027-01-02 临时实测记录（研究环境，非验收）
+
+只在 `/tmp` 下做，正式 profile（`~/.dsh`）与 3080 端口的 Web 未改动。
+
+- 宿主：`DSH 0.4.0-rc.2`（研究环境，**不是**正式 0.4.x）。`DSH_HOME=/tmp/lite-verify` 建临时 profile `lite-verify`，用 `dsh plugin --profile lite-verify add /home/cookie/dsh-subagent-lite` 安装；为了让 0.4.0-rc.2 装载该 bundle，只在**临时 profile** 内加了精确版本豁免 `dsh-subagent-lite@0.1.0` @ `0.4.0-rc.2`（未申请全局豁免、未改 manifest）。Web 起在 `--port 3099`。
+- 模型走查：临时 profile 复制了本机 `wk` 路由与凭据（只在 `/tmp` 的临时副本内），Lead 用 `deepseek-v4.1-flash`。
+- 证据落点（均在 `/tmp`，属临时物）：宿主日志 `/tmp/lite-verify-web.log`、会话/委派存储 `/tmp/lite-verify/storages/subagent_lite/`、截图 `/tmp/a10-*.png` 与 `/tmp/shot-*.png`、验证用补丁副本 `/tmp/lite-plugin-test`。临时凭据副本已删除，正式 profile 未被触碰。
+
+### 阻断缺陷（A11/A12 暴露）：真实宿主上角色工具授权为空
+
+现象：`AgentControl roles` 把任何显式 `tools: [...]` 的角色判为 `invalid`（「Tool "bash" is not a known host tool」）；`tools: all`/继承型角色虽可用，但子代理被拒绝**所有**业务工具（`Tool 'read' is not allowed by role 'readonly-check'`），委派记录里 `role.captured.tools = []`。
+
+根因：`src/host/plugin.js` 的 `roleFacts()` 调用 `ctx.tools.getAll()` 时没有传 Agent 作用域；`src/host/enforcement.js` 的 `toolNamesNow()` 也一样。真实宿主里业务工具挂在 **agent preset** 的作用域上，无参 `getAll()` 只读 unscoped root，返回空。fake host 的 `getAll()` 忽略作用域并返回整个注册表，所以 T10 测试看不出。
+
+验证：在临时副本 `/tmp/lite-plugin-test` 把两处改为 `tools.getAll(caller.agent)` / `tools.getAll(agent)` 后，`roles` 全部恢复可用（除管理工具 `Agent` 外），子代理 `captured.tools` 充实为 26 个业务工具，只读角色可正常读文件。仓库代码未改，待修。
+
+### A9 阻塞的原因
+
+2027-01-02 时不存在「正式 0.4.x」：`npm view @deepseek-ai/dsh versions` 最新为 `0.4.0-rc.2`（`latest`/`next` 同一版本，`alpha` 为 `0.4.1-alpha.2`）；`deepseek-harness` 仓库远端标签止于 `dsh-v0.4.1-alpha.2`；全盘扫描只找到 `0.4.0-rc.2`。发布后再补跑 A1–A8。
