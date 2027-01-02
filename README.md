@@ -5,6 +5,7 @@
 [![Stargazers][stars-shield]][stars-url]
 [![Issues][issues-shield]][issues-url]
 [![Check][check-shield]][check-url]
+[![License][license-shield]][license-url]
 [![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
 
 [![Logo](assets/readme/hero.svg)](https://github.com/binggan23/dsh-subagent-lite)
@@ -200,3 +201,5 @@ Released under the [MIT Non-Commercial License](LICENSE): use, modify and share 
 [issues-url]: https://github.com/binggan23/dsh-subagent-lite/issues
 [check-shield]: https://github.com/binggan23/dsh-subagent-lite/actions/workflows/check.yml/badge.svg?branch=dev
 [check-url]: https://github.com/binggan23/dsh-subagent-lite/actions/workflows/check.yml
+[license-shield]: https://img.shields.io/badge/license-MIT--NC-4D6BFE?style=flat-square
+[license-url]: https://github.com/binggan23/dsh-subagent-lite/blob/dev/LICENSE

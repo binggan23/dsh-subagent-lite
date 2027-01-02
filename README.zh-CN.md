@@ -5,6 +5,7 @@
 [![星标][stars-shield]][stars-url]
 [![议题][issues-shield]][issues-url]
 [![检查][check-shield]][check-url]
+[![许可][license-shield]][license-url]
 [![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
 
 [![Logo](assets/readme/hero.svg)](https://github.com/binggan23/dsh-subagent-lite)
@@ -204,3 +205,5 @@ npm run acceptance  # 场景闸门与已提交证据
 [issues-url]: https://github.com/binggan23/dsh-subagent-lite/issues
 [check-shield]: https://github.com/binggan23/dsh-subagent-lite/actions/workflows/check.yml/badge.svg?branch=dev
 [check-url]: https://github.com/binggan23/dsh-subagent-lite/actions/workflows/check.yml
+[license-shield]: https://img.shields.io/badge/license-MIT--NC-4D6BFE?style=flat-square
+[license-url]: https://github.com/binggan23/dsh-subagent-lite/blob/dev/LICENSE
