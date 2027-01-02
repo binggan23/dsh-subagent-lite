@@ -1,0 +1,28 @@
+name: Check
+
+on:
+  pull_request:
+  push:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      # No DSH installation on a bare runner, so verify:compat checks the
+      # manifest shape and reports the candidate matrix as SKIPPED rather than
+      # claiming a compatibility result it did not measure.
+      - name: Test, client syntax, compatibility manifest
+        run: npm run check
+
+      - name: Acceptance gate (scenarios, evidence, measurements)
+        run: npm run acceptance

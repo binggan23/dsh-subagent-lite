@@ -1,6 +1,6 @@
 # dsh-subagent-lite — implementation notes
 
-Authority: `docs/spec.md` > tickets > design docs/ADRs > `.notes/implementation-conventions.md`. This file records the non-obvious seams of the current build so later tickets extend one state model.
+Authority: `docs/spec.md` > tickets > design docs/ADRs > [implementation conventions](agents/implementation-conventions.md). This file records the non-obvious seams of the current build so later changes extend one state model.
 
 ## Module map
 

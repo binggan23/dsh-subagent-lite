@@ -35,4 +35,17 @@ Before designing, implementing, reviewing, or testing UI, read the [frontend con
 
 When a decision, term, or requirement is unclear, consult [the complete Grill log](docs/grilllog/2026-12-30-dsh-subagent-lite.md) before asking the user again. For DSH behavior or compatibility claims, read the [native-runtime research](docs/research/global-delegation.md) and [compatibility contract](docs/design/compatibility.md), then verify against the installed runtime. Use the [community comparison](docs/research/subagent-comparison.md) for alternatives, not as test evidence.
 
-The design phase is complete and the repository currently contains design documents only. Do not start plugin implementation, install or enable a DSH bundle, or change the DSH profile unless the user explicitly authorizes the implementation phase. Before implementation, collapse the design documents into one executable spec and dependency-ordered tickets; preserve the ADRs as the rationale for hard-to-reverse decisions.
+### Where things are
+
+| Need | Read |
+| --- | --- |
+| Behaviour contract | [docs/spec.md](docs/spec.md) — the source of truth |
+| Cross-cutting technical conventions (fake-host fidelity, ports, storage, tool contracts) | [docs/agents/implementation-conventions.md](docs/agents/implementation-conventions.md) |
+| How it is built, seam by seam | [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) |
+| What a change must keep true, and what is still unverified | [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) |
+| Acceptance evidence and blockers | [docs/acceptance/REPORT.md](docs/acceptance/REPORT.md) |
+| Host API facts of the installed DSH | [docs/research/global-delegation.md](docs/research/global-delegation.md) |
+
+Run `npm run check` (tests, client syntax, compatibility manifest) before reporting done; `npm run acceptance` for the scenario gate.
+
+The plugin is implemented. Do not install or enable the bundle, or change the DSH profile, without an explicit request.

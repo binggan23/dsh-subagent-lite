@@ -27,7 +27,8 @@
     "verify:compat": "node scripts/verify-compat.mjs",
     "acceptance": "node scripts/acceptance.mjs",
     "measure:cost": "node scripts/measure-cost.mjs",
-    "measure:runtime": "node scripts/measure-runtime.mjs"
+    "measure:runtime": "node scripts/measure-runtime.mjs",
+    "check": "npm test && node --check client.js && npm run verify:compat"
   },
   "dsh": {
     "bundle": {
