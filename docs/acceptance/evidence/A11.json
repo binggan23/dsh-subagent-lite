@@ -1,0 +1,92 @@
+{
+  "scenario": "A11",
+  "title": "Transient in-execution retries return no task; a terminal failure returns all confirmable old tasks by revision, reports reassigned/completed conflicts item by item, and never reruns or rolls back",
+  "group": "acceptance",
+  "source": "A11 / Q17,27–28",
+  "pass_condition": "Retry step keeps the task; terminal failure release is a single native CAS write for the confirmable task only, with per-item truth and zero rerun/rollback",
+  "host": {
+    "dsh": "0.4.0-rc.2",
+    "kind": "installed-0.4x",
+    "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+    "detected": "0.4.0-rc.2"
+  },
+  "client": "none",
+  "fake_host": true,
+  "tree": "root-1",
+  "delegations": [
+    "d-1"
+  ],
+  "executions": [
+    "r-1-1"
+  ],
+  "tasks": [
+    {
+      "task_id": "task-1",
+      "revision": 3
+    }
+  ],
+  "native_actions": [
+    {
+      "action": "task-return",
+      "detail": {
+        "items": [
+          {
+            "task": "task-1",
+            "outcome": "returned"
+          },
+          {
+            "task": "task-2",
+            "outcome": "reassigned"
+          },
+          {
+            "task": "task-3",
+            "outcome": "completed"
+          }
+        ]
+      }
+    },
+    {
+      "action": "host-facts",
+      "detail": {
+        "start_calls": 1,
+        "continuation_sends": 0,
+        "cold_resumes": 0,
+        "interrupts": 0,
+        "activations": 1,
+        "task_updates": [
+          {
+            "action": "claim",
+            "task_id": "task-1",
+            "ok": true
+          },
+          {
+            "action": "release",
+            "task_id": "task-1",
+            "ok": true
+          }
+        ],
+        "notifications": 1,
+        "agents_created": 3,
+        "storage_writes": 8,
+        "business_side_effects": {
+          "writes": 0,
+          "commands": 0,
+          "businessCalls": 0,
+          "skillCalls": 0
+        },
+        "routes": [
+          "/api/subagent-lite/state",
+          "/api/subagent-lite/action"
+        ],
+        "timers_pending": 0
+      }
+    }
+  ],
+  "observed": [
+    "transient retries neither returned the task nor failed the execution",
+    "terminal failure returned the confirmable task once, reported conflicts per item and reran nothing"
+  ],
+  "unverified": [],
+  "status": "pass",
+  "reason": "all documented pass conditions verified on the fake host"
+}

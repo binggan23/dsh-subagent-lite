@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "子智能体委派 Lite",
+    "description": "为 DSH 子智能体提供受管委派：稳定的委派编号、可靠的后台结果、状态与角色查询、唯一的受控创建入口、原生 Teams 任务认领与安全的终局失败归还。",
+    "detail": "docs/DETAIL.md"
+  }
+}
