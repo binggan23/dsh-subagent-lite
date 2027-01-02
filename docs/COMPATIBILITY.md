@@ -20,7 +20,7 @@
 | A8 | 存储损坏保护 | 证明旧数据不被覆盖、不自动启动 | 写坏存储域版本/记录后启用 | 打开失败；旧数据不变；不自动启动；原生入口不变 | 授权：装临时 profile | ✅ 2027-01-02：`invalid-record`、`read_only:true`/`degraded`、记录字节未变、无自动启动、原生 `subagent`/`subagent_fork` 完整保留 |
 | A9 | 正式 0.4.x 宿主复测 | 证明在正式 0.4.x 能跑 | 用一个正式 0.4.x 安装，重跑 A1–A8 | 与 A1–A8 的应出现现象一致 | 人类提供：正式 0.4.x 的安装路径 + 授权临时 profile | ❌ 2027-01-02（阻塞）：不存在正式 0.4.x（npm `latest`/`next`=0.4.0-rc.2、`alpha`=0.4.1-alpha.2；git 标签止于 `dsh-v0.4.1-alpha.2`；本机仅 0.4.0-rc.2） |
 | A10 | 真实浏览器界面 | 证明面板与设置页可用、无越权、可访问 | 在真实客户端打开侧栏面板和设置页；切主题、窄屏、键盘、触屏、读屏、200% 缩放、中英文 | 两个入口独立；不出现无权项目的计数/动作；焦点可回；对比度达标；不影响宿主全局样式 | 人类提供：可用的浏览器控制（截图/键盘/触屏） + 授权临时 profile | ❌ 2027-01-02（部分）：侧栏面板与设置页、深色主题、窄屏、200% 缩放、焦点回退、对比度（最低 8.06:1）通过；读屏、触屏目标、中英文切换未测 |
-| A11 | 真实模型走查 | 证明 Lead 真按新指引派单、角色限制真生效 | 让 Lead 用 `Agent` 派一份只读角色任务 | Lead 调 `Agent` 而不是隐藏工具；只读角色写不了文件；结果只通知一次 | 人类提供：模型凭据 + 授权临时 profile | ❌ 2027-01-02：Lead 调 `Agent` 且结果只通知一次，但**角色工具授权在真实宿主为空**（`captured.tools=[]`），显式 `tools` 列表的角色一律 invalid，子代理被拒绝所有业务工具（见「阻断缺陷」） |
+| A11 | 真实模型走查 | 证明 Lead 真按新指引派单、角色限制真生效 | 让 Lead 用 `Agent` 派一份只读角色任务 | Lead 调 `Agent` 而不是隐藏工具；只读角色写不了文件；结果只通知一次 | 人类提供：模型凭据 + 授权临时 profile | ❌ 2027-01-02（已修复待复测）：Lead 调 `Agent` 且结果只通知一次，但当时**角色工具授权在真实宿主为空**（`captured.tools=[]`）；已按「阻断缺陷」修复（`5eade4d`/`7fa2348`），需在临时 profile 重跑 |
 | A12 | Teams 认领/中断时序 | 证明真实 Teams 时序下人机不串 | 建带依赖的任务让 Lead 派单；中途请求停止 | 先认领后开工；停止中仍占名额；结束证据到达前不归还 | 人类提供：Teams 可用的临时 profile + 模型凭据 | ❌ 2027-01-02（部分）：依赖任务阻塞正确、按 `task_id` 派单后先认领（task-1 rev2 `in_progress`，owner=agent-1）再开工、停止后 `running→stopping→failed` 且保留归属；停止中名额与结束证据时序未逐帧观测 |
 | A13 | Fork 缺口复现 ⛔ | 确认 B1 剩余的 Fork 缺口 | 卸载插件后从原生历史续聊一个 **Fork** 子会话 | 以父级 preset 恢复（比角色更宽）——已知缺口；记录并交人类判定 | 授权：装临时 profile | ✅ 2027-01-02（按预期复现）：卸载后 `send_message` 成功续聊，子会话头 `agentPreset: "standard"`（父级 preset，比角色更宽）；记录 `preset.state: "fork-gap"` |
 
@@ -48,7 +48,9 @@
 
 根因：`src/host/plugin.js` 的 `roleFacts()` 调用 `ctx.tools.getAll()` 时没有传 Agent 作用域；`src/host/enforcement.js` 的 `toolNamesNow()` 也一样。真实宿主里业务工具挂在 **agent preset** 的作用域上，无参 `getAll()` 只读 unscoped root，返回空。fake host 的 `getAll()` 忽略作用域并返回整个注册表，所以 T10 测试看不出。
 
-验证：在临时副本 `/tmp/lite-plugin-test` 把两处改为 `tools.getAll(caller.agent)` / `tools.getAll(agent)` 后，`roles` 全部恢复可用（除管理工具 `Agent` 外），子代理 `captured.tools` 充实为 26 个业务工具，只读角色可正常读文件。仓库代码未改，待修。
+验证：在临时副本 `/tmp/lite-plugin-test` 把两处改为 `tools.getAll(caller.agent)` / `tools.getAll(agent)` 后，`roles` 全部恢复可用（除管理工具 `Agent` 外），子代理 `captured.tools` 充实为 26 个业务工具，只读角色可正常读文件。
+
+**已修复（待真机复测）**：仓库已按此修复 —— `roleFacts()` 与 `enforcement` 的 `toolNamesNow()` 改为传入 Agent 作用域；面板/信任/roles 等无调用者路径从同项目 live agent 取作用域，取不到时显式报「host tool scope is unavailable」而不是静默返回空；fake host 的 `tools.getAll(scope)` 也改为按作用域过滤（无 scope 视为空），并加了 `tests/t12-tool-scope.test.js` 回归（未修复时 3 项失败、修复后通过）。提交 `5eade4d`、`7fa2348`。A11/A12 需在临时 profile 上按修正后的代码重跑后改 ✅。
 
 ### A9 阻塞的原因
 
