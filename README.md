@@ -1,172 +1,138 @@
 # dsh-subagent-lite
 
-A managed delegation layer for DeepSeek Harness (DSH) subagents. It adds two model tools, `Agent` and `AgentControl`, on top of DSH's native agent tree, child sessions, subagent capacity, and storage domain. DSH keeps owning sessions, execution, model authorization, messaging, and (later) the Teams board; Lite owns delegation records, role discovery and trust, runtime role enforcement, result delivery, and acceptance.
+[![Contributors][contributors-shield]][contributors-url]
+[![Forks][forks-shield]][forks-url]
+[![Stargazers][stars-shield]][stars-url]
+[![Issues][issues-shield]][issues-url]
+[![Check][check-shield]][check-url]
+[![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
 
-## Status
+[![Logo](assets/readme/hero.svg)](https://github.com/binggan23/dsh-subagent-lite)
 
-This package is under active implementation. The current build (T01–T10) provides:
+### Reliable delegation for DeepSeek Harness subagents
 
-- one managed creation entry, `Agent`, for background delegations and immediate foreground waits, with built-in `general-purpose` and Markdown-defined project/user roles;
-- project/user role discovery under `.dsh/agents_lite/`, per-role diagnostics, built-in protection, whole-definition project precedence, and user-approved project role trust;
-- runtime role enforcement: business-tool whitelists, skill allowlists, preload skills, single-run model/thinking overrides, and per-execution `max_steps`, attached on `agent/created` and re-checked at every restricted tool call;
-- Spawn and native Fork creation (`inherit_context: true`) with the same role enforcement, and explicit rejection when a real Fork cannot be provided;
-- `AgentControl` actions `roles`, `status`, `result`, `cancel`, `stop`, `resume`, `handoff`, `accept`, and `close`, with bounded output, caller scope, and explicit version/execution matching;
-- persistent delegation records written before any host creation, and exactly one sanitized Lead notification per settled background result;
-- per-tree persisted ready FIFOs shared by new delegations and cold resumes (ordered by ready time), capacity waiting admitted only by the host's admission result, dependency waiting for bound Teams tasks, configurable per-tree unstarted limits and capacity/dependency wait reminders, foreground-to-background conversion receipts, dequeue revalidation, and freeze/unfreeze through Lead confirmation;
-- Teams task binding after start: the child claims its authorized task under its own identity with the current native revision, business tools/skills stay blocked until the claim is confirmed (a claim failure/conflict ends the execution with no business side effects and reports the native error code once), and the persisted task snapshot/revision is refreshed after the claim;
-- authorized-task-only board authority: a bound member can only complete its authorized task through `team_task_update`; cross-task targets, reassign, delete, dependency changes, edit, release, reopen and claim are denied, and the old member's business work is blocked and reported when the task is returned, reassigned, completed, or no longer verifiable;
-- terminal-failure task returns across every observable member (Lite-managed and third-party): per item, re-verified tree/project/owner-session/revision/newer-execution/write authority, CAS `release` to unowned `pending`, and itemized `returned` / `reassigned` / `completed` / `conflict` / `unverified` / `skipped` reporting in one Lead notice (also exposed on `AgentControl result`/`status` as `task_returns`); normal end only reminds the Lead about in-progress tasks and never auto-completes or returns them;
-- managed-mode hiding of the native `subagent` / `subagent_fork` tools while native `send_message`, `list_agents`, `wait_agent`, `team_task_list`, `team_task_get`, and the T03 handoff path stay available; management authority (`Agent`, `interrupt_agent`, `team_task_create`, `team_task_update`) is hidden from role-managed subagents except for `team_task_update` on a bound member's own authorized task when its claim is confirmed;
-- explicit delivery uncertainty for initial prompts, cold-resume messages, task claims and result notifications (`pending-delivery` / `received` / `failed` / `unknown`), a reserved child-session id persisted before every creation, and restart recovery that never auto-continues: pre-restart work is classified as provably unstarted, possibly executed, or terminal, is gated behind Lead confirmation (`AgentControl resume` batch `delegation_ids` for unstarted, `confirm: true` for checked possibly-executed items), and restores known terminal results, task returns, acceptance and retention baselines without re-dispatch, re-return or re-accept;
-- a bounded host capability/notice snapshot (critical capabilities gate managed mode; missing Teams, UI slots or monitoring signals only disable that enhancement and surface notices; insufficient monitoring keeps `auto_stop_allowed` false and refuses auto-stop);
-- a Watchdog that checks every 5 minutes while a Lite execution is active, alerts the Lead once per anomaly (20 minutes without visible progress, or 45 minutes of one continuously dispatched tool instead of — never in addition to — the 20-minute rule), excludes known waits (approval/user answer, `wait_agent` teammate waits, handoff and stop-pending), optionally auto-stops verifiable Lite executions only after the alert plus 10 minutes and two further stalled checks, escalates a stop without end evidence once after 5 minutes (never as end evidence), and drives a T05 task return only for a Watchdog-confirmed abnormal stop;
-- minimum retention and logical reclaim for temporary delegations: the latest successful result must be accepted (or a latest failure closed once any earlier success is superseded and can no longer be accepted) AND the minimum Lead-step retention captured when that result was returned must elapse (default 50 Lead steps, 0 still requires accept/close, config changes are not retroactive, a new result resets the count and needs a new acceptance); reclaim sets `reclaimed`, removes the record from the active view, and keeps the native session, history and failure evidence;
-- the global panel and the independent settings page (T08): a `sidebar.panellist` entry with a same-id `main` view and a `settings.section` page, served by two owner-only exact Fetch routes (`GET /api/subagent-lite/state`, `POST /api/subagent-lite/action`); the panel lists only accessible projects and Lead trees, filters by search, groups each delegation once (needs checking / running / waiting / needs review / handled), shows verifiable identities, wait reasons and next actor, and offers only user actions (cancel an undispatched request, request a stop of one exact execution, open a real accessible child session, approve/revoke role trust, save Lite settings, run one of three separately confirmed cleanups). Lead-only model actions (dispatch/create, resume confirmation, accept, close, handoff) are unreachable from the UI route. The settings page keeps retention/queue, Watchdog/auto-stop, read-only role trust with a diff review, and cleanup as separate sections.
+Give every task a role, a queue position, and an evidence-backed result.
+[**DSH developer docs »**](https://deepseek-harness.github.io/deepseek-harness/guide/quickstart)
 
-- lifecycle and compatibility hardening (T09): a graceful unload/disable/upgrade stops accepting new delegations first, freezes waiting/queued work durably with an explicit `plugin-stopped` reason behind Lead confirmation, requests a safe stop for controllable Lite executions while keeping ownership/capacity and never touching third-party work, restores the native creation entry and native collaboration, and never duplicates tools/guards/listeners/routes/timers across repeated enable/disable cycles; the role hard constraint stays on each still-live managed child's own Agent fiber after unload (mask, monotonic guard, budget listeners), is re-adopted and revalidated on re-enable against the latest role/trust facts and the execution's captured start-time grant (the resolved `inherit` set is stored as `role.captured`), and never leaks to new native agents; **Spawn children also fail closed across unload (B1 follow-up):** each Spawn is created under a Lite-owned agent preset derived from the delegating root's preset (stable id `lite:<parentId>`, rows copied verbatim), which the plugin unregisters on teardown, so a cold resume of that child is refused by the host (`NOT_RESUMABLE`) instead of running wider than its role, and re-enabling re-registers the same id so it resumes again. This is optional hardening: a host without the preset registry, a preset-free tree, or an undeclarable parent preset still delegates and reports `preset_protection: false` with the reason (also exposed as the `preset-protection` capability); a **Fork** cannot carry a preset at all, so every Fork receipt, status and result carries a bounded `fork_protection_warning` and the panel shows it (zh/en); a failed storage open (version mismatch, invalid record) leaves the old data untouched, auto-starts nothing, keeps the native entry and surfaces the real error; while managed mode hides the native creation tools, the Teams policy each managed Agent reads (Lead and descendants) is a same-name `team:policy` override registered on that Agent's own scope, so the native sentence pointing at `subagent`/`subagent_fork` is replaced by `member_name` (from `Agent`), `list_agents` or an existing owner, the rest of the native text is preserved verbatim, and unloading restores the native section (B2); `engines.dsh` is `>=0.4.0-0 <0.5.0-0` (the whole 0.4 line, `0.4.0` prereleases included) with a matrix verifier; see [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for what is verified, which other 0.4.x versions are still unverified, and the release blockers.
+[简体中文](README.zh-CN.md) · [Report Bug][issues-url] · [Request Feature][issues-url]
 
-- acceptance evidence (T10): a scenario-driven end-to-end suite covers A01–A19, the cross-module walkthrough, the failure and cancellation branches, and the failure-regression matrix (native vs Lite last-slot race, concurrent resumes, third-party reconcile race, stale-message wake, stop escalation, unfreeze ordering, delivery unknown, restart at every fault window) on the fake host through the public seams, and emits machine-readable per-scenario records; measured cost/runtime numbers and the explicit verdict, unverified parts and release blockers are in [docs/acceptance/REPORT.md](docs/acceptance/REPORT.md) (see also [COST.md](docs/acceptance/COST.md), [RUNTIME.md](docs/acceptance/RUNTIME.md), [SCENARIOS.md](docs/acceptance/SCENARIOS.md)).
+This README covers installing and running the plugin.
 
-Not in this build yet: **full-series acceptance**. `0.4.0-rc.2` (inside the supported 0.4 line) has been loaded live; no other 0.4.x version was, so full-series acceptance is not claimed; the open items and release blockers (other-0.4.x behaviour, live client/accessibility, live claim/interrupt timing, hot disable/upgrade/uninstall, and the **Fork** half of B1 — a Fork child cannot carry the Lite preset) are listed in [docs/acceptance/REPORT.md](docs/acceptance/REPORT.md). The **Spawn** half of B1 is now fail-closed on the verified host semantics; see [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md). B2 (native Teams guidance naming the hidden creation tools) is fixed in the plugin — the managed Agent's own `team:policy` override replaces the stale sentence — but the native source text still hardcodes those names, so the per-version run must still verify the Lead uses `Agent`. The Watchdog calls the T05 reconciliation seam `service.triggerTerminalFailure(...)` (see Teams task binding and returns) and consumes the capability snapshot's `auto_stop_allowed`.
+## Table of Contents
 
-## Install
+- [Getting Started](#getting-started)
+  - [Requirements](#requirements)
+  - [Install](#install)
+- [First Delegation](#first-delegation)
+- [Project Structure](#project-structure)
+- [Architecture](#architecture)
+- [Deploy](#deploy)
+- [Built With](#built-with)
+- [Contributors](#contributors)
+- [Versioning](#versioning)
+- [Copyright](#copyright)
+- [Acknowledgements](#acknowledgements)
 
-The package is a DSH bundle: `package.json` declares `dsh.bundle.patch`, and `cordis.patch.yml` inserts one plugin row (`id: subagent-lite`, `name: dsh-subagent-lite`). Install it into a DSH profile as a local bundle and enable the `subagent-lite` row. Do not copy files into the DSH installation. No runtime npm dependencies or build step are required; the plugin runs from plain ESM `.js` files on Node 24.
+## Getting Started
 
-The plugin row has no configuration yet. It activates only when the host provides all critical capabilities; otherwise it registers nothing and leaves the native creation tools untouched.
+DSH owns the agent tree, child sessions, capacity, messaging, and the Teams board. This bundle adds the managed layer on top: `Agent` to create one delegation, `AgentControl` to inspect and manage it.
 
-## Tools
+### Requirements
 
-### `Agent` (Lead only)
+- DSH `0.4.x` (`engines.dsh`: `>=0.4.0-0 <0.5.0-0`)
+- Node.js 24
+- No runtime dependencies, no build step
 
-Creates one new delegation in the caller's agent tree. Required: `role`, `lifetime`, and at least one work goal (`task` and/or `task_id`). Optional: `name`, `inherit_context`, `run_in_background`, `model`, `thinking`.
+### Install
 
-The call validates the role, trust, model authorization, capabilities and arguments before persisting anything, persists the delegation, re-checks the latest role at the actual start boundary, and then asks the host to create the child. It returns a stable tree-local delegation id (`d-1`, `d-2`, ...), the accepted state, and — only once the host actually created them — the member name, child session id, and Lite execution id. Validation failures, unknown roles, untrusted/invalid roles, unauthorized models, and illegal member names return an actionable error and create nothing, queue nothing, and change no ownership. An explicitly chosen role is never replaced with `general-purpose`.
+```sh
+dsh plugin --profile web add https://github.com/binggan23/dsh-subagent-lite.git
+```
 
-Defaults in this build: background Spawn. A background request is persisted and either started, queued for a free subagent slot, queued for its bound team task dependencies, or frozen; its final result is still delivered to the Lead exactly once. With `run_in_background: false` the call waits synchronously only when it can start immediately and returns the final result or a handoff question as the **one** terminal delivery (no duplicate background notice). If it must wait for capacity or task dependencies, the call returns an immediate **background-conversion receipt** (`converted_to_background: true`, `queue_reason: "waiting-capacity" | "waiting-dependency"`, the next actor, and the message "converted to background"); it never hangs. The eventual result is delivered once as a background notification.
+The patch inserts one `subagent-lite` row. Verify the composed profile without starting it:
 
-- `inherit_context: true` starts a real native Fork (provider `fork`) with the same role enforcement. If the host has no genuine Fork provider (continuable, inheriting the parent context) or the provider cannot apply the requested role model override, the combination is rejected explicitly and never changed into Spawn. A Fork inherits the Lead conversation history at its **actual start** (the native fork point excludes the currently unfinished step and its tool batch), so a queued Fork may include messages added while it waited; the submission receipt carries that warning. A queued Fork whose provider disappears at dequeue is frozen as `fork-unavailable` and is never converted to Spawn.
-- `task_id` requires the native Agent Teams board and locates a task on **this tree's** board only; a `task` text is supplementary and never creates or owns a task. The board is read at submission and again at every dequeue: an unknown, deleted, completed, or already-owned task rejects with no side effects; a pending task whose `blockedBy` dependencies are incomplete waits in the separate dependency-waiting set (no capacity, no ready-queue entry, no task owner reserved). Creating a task or writing a role name into it never dispatches work. Duplicate concurrent delegations for the same task are rejected; queuing never reserves ownership. Upstream task completion moves the request into the ready FIFO with a **new** ready time, without waiting for Lead acceptance. Task edits, ownership changes, completion, or deletion while waiting freeze the request for Lead review rather than claiming over a new owner.
-- After the child is created, Lite performs the native claim itself (`updateTask` with the child as caller and the current revision) and confirms the child is the task owner before any business tool/skill may run. Until then business calls are denied with `TASK_CLAIM_PENDING`; a claim failure/conflict (`TEAM_TASK_ALREADY_CLAIMED`, `TEAM_TASK_STALE_REVISION`, `TEAM_TASK_BLOCKED`, `TEAM_TASK_DELETED`, `TEAM_DISABLED`, ...) keeps business calls blocked with `TASK_CLAIM_FAILED`, records the native code/diagnostic, safely requests the idle execution to stop, and reports once (the direct tool receipt or one Lead notification for a queued start). The claim is never retried blindly against a changed revision; a persistence-unknown claim is confirmed by re-reading the task.
-- The per-tree unstarted limit (default 100 accepted-but-unstarted requests, configurable) rejects a new request with `QUEUE_LIMIT_REACHED` before any write when exceeded. Validation failures, unknown roles, untrusted/invalid roles, unauthorized models, illegal member names, queue-limit rejections, duplicate-task rejections, and missing Teams capability create nothing, queue nothing, and change no ownership.
-- `model` and `thinking` are single-run overrides. `model` is `provider/model` or a plain model id resolved against the current provider (the role provider when the role names one, otherwise the inherited provider). An explicit model without `thinking` uses that model's default effort and never inherits the parent effort. The override is validated against the host subagent model allowlist (when that setting service exists), the host model catalog, and `ctx.llm.resolveCallConfig`, and is never persisted as a default or applied to later runs.
-- When the Lead does not override, role-level `model`/`thinking` defaults are carried for this execution.
+```sh
+dsh --profile web --dump-config
+```
 
-### `AgentControl` (Lead only, except `handoff` for a subagent's own work)
+Or install from the UI: **Plugins → Add plugin → paste the repository URL → Install**.
 
-- `roles`: bounded role name, description, source, availability, trust state (`builtin`, `not-required`, `untrusted`, `trusted`, `stale`, `invalid`), `effective`, and — for roles with a valid definition — the authorization fingerprint the user approves. Role instructions are never returned. Usable dedicated roles are listed before `general-purpose`.
-- `status`: one delegation (with `delegation_id`) or a bounded list of the newest 20 in this tree. Shows the real state, the next actor, wait metadata (`wait_reason`, `waiting_since`, `ready_at`, `reminder_sent_at`), freeze metadata (`frozen_reason`, `frozen_code`, `frozen_detail`), delivery state, claim/return details (`task_claim`, `task_returns`, `open_tasks`, `task_blocks`), the restart `recovery` block (`category`, `state`, `requires`, `evidence`, and `verify` — what the Lead must check) and the bounded `capabilities`/`notices` snapshot, and only identifiers that actually exist. A delegation waiting for creation never shows a member name or child session; a queued resume keeps its existing child session and a pending-delivery message. A reserved child-session id is internal and is never shown before the host confirms creation.
-- `result`: distinguishes `unfinished`, `unknown` (needs verification), `unavailable`, and `final` outcomes, with a sanitized, bounded summary or failure diagnostic and the identifiers needed to investigate. Final failure results expose `failure_kind`, `task_claim` and the bounded `task_returns` items (task id, revision, outcome, reason, time, evidence); normal completion exposes still-in-progress `open_tasks`.
+Because the package ships plain ESM with no `prepare` script, the install needs no `allowBuilds` authorization.
 
-- `cancel`: revokes only a request that has not been dispatched. A cancel that races a start returns the real state (`starting`/`running`) as `not-cancelled` and never becomes a stop. Cancelling a queued new delegation removes its FIFO entry, clears the stored prompt and leaves no child session (its record closes with a cancelled marker). Cancelling a queued resume withdraws only that resume request, restores the delegation's previous status and delivery state, and clears the extra message text; the existing child session is kept. A resume queued **behind a running or stopping execution** can likewise be withdrawn on its own (`cancellation: "queued-resume"`): the execution keeps its slot, ownership and stop state and is never stopped by cancel. The panel offers cancel for that case (`can.cancel`) while stop stays a separate, exact-execution action.
-- `stop`: targets one active execution by `execution_id`. A successful host interrupt only enters `stopping`; capacity and ownership stay with the execution until the host confirms it ended, then it settles by the real outcome (`completed` = success, `aborted`/`error`/`refusal`/`max-tokens` = failure). A stale execution id never affects a newer execution or another member. The host interrupt is session-scoped, so immediately before sending it Lite re-reads the child's current native run (the `liteSessionFacts` run facts when the host exposes them, plus the latest `subagent/start` observed for that child) and refuses with `STALE_EXECUTION` — recording `stop-run-stale` evidence and leaving the record running — when a newer run is active, instead of cancelling it.
-- `handoff` (subagent only): the calling subagent may hand back only its own current work. It records the pending question, ends that execution through the host turn conclusion, moves to `waiting-lead`, keeps the delegation, child session and task ownership, and releases the slot only when the host confirms the end. It is not success/acceptance and starts no retention.
-- `resume` (Lead only): continues the same delegation and child session as a new execution after a handoff reply (`message`) or a cold resume. It re-reads the latest role/trust/host authorization/model through the continuation seam, resets the per-execution step budget, and records a new execution id while preserving the delegation id and child session. Concurrent resumes are serialized per delegation and, at capacity, join the same tree ready FIFO as new delegations (ordered by ready time) with the message kept as `pending-delivery` until the host inbox accepts it. A cold resume calls the host's `sendMessage` on the existing child session; no new child or member is created. For a **frozen** delegation, `resume` is the Lead's explicit confirmation: without a message it only unfreezes and re-queues the request with a new ready time (it creates no execution); a message is rejected for a never-started delegation and appended as a new queued resume for one with a child session. If the condition has not recovered, the call fails and the request stays frozen. After a **restart**, `resume` is also the Lead's recovery confirmation: `delegation_ids: [...]` batch-confirms only provably-unstarted requests (anything that may have executed is rejected with `NOT_BATCH_CONFIRMABLE` and nothing changes); `delegation_id` + `confirm: true` individually confirms a checked possibly-executed request after reviewing the native evidence shown by `status`. Each confirmed request is revalidated (project, role trust, model, task authorization) before it re-enters the ready queue with a new ready time; a failed revalidation keeps it frozen. A payload whose stored text is gone is reported (`PAYLOAD_UNAVAILABLE`) and never reconstructed or resent.
-- `accept` (Lead only): accepts the latest successful result only when `result_version` matches; a stale version, a failure result, an active execution, or another tree is rejected. Repeating the same acceptance is idempotent and writes nothing. The accepted temporary delegation then has status `in-retention` until its minimum retention elapses (then `reclaimed`); a persistent acceptance stays `accepted-result`.
-- `close` (Lead only): closes a temporary delegation whose latest result is a failure/refusal/output-limit/step-budget-exhausted. A success from an earlier execution that a newer result superseded no longer blocks close (it can no longer be accepted, and stays in the execution history and `closure.supersededSuccessVersions`). Close preserves the real failure, diagnostic and native failed session reference, never rewrites the outcome as success, and does not complete or return Teams tasks. The closed temporary delegation then has status `in-retention` until its minimum retention elapses (then `reclaimed`). Persistent, running, latest-successful, stale and cross-tree closes are rejected.
+## First Delegation
 
-## Scheduling, waiting, and freezing
-
-- **One ready FIFO per root tree.** New delegations and cold resumes compete for the tree's shared native capacity in the same persisted FIFO ordered by ready time (ties keep insertion order). Different trees never share ordering or capacity, and a resident member's ordinary native messaging is never queued.
-- **Capacity admission uses the host result.** Lite never reserves a slot by hand: it asks the host to start and treats `ACTIVATION_LIMIT_REACHED` as "keep the request queued", retrying on `subagent/end` events, capacity changes, new local work, the periodic pump tick, and settings changes. A native execution racing Lite for the last slot therefore cannot be overcommitted and the Lite request is not lost. A foreground request that loses that race converts to background instead of persisting a failure.
-- **Foreground interruption only stops its own execution.** Aborting the caller of a foreground wait requests a stop of that exact execution through the normal stop path (`stopping`, host interrupt, capacity and ownership retained, end-evidence rules); no background or unrelated execution is stopped. The stop settles by the real outcome and is delivered once as a background notification. A caller abort racing the result write falls back to the same single delivery.
-- **Dependency waiting.** A bound team task that is not ready waits outside the ready queue with no capacity and no owner reserved. The native `team/task`/`team/mode` session events (and the pump tick) trigger a re-read of the board; when the blocker completes, the request enters the ready queue with a new ready time.
-- **Reminders.** Waiting for capacity reminds the Lead once after 30 minutes by default; waiting for dependencies reminds once after 120 minutes. A reminder never drops the request, and each new waiting phase gets its own one-shot reminder. Both thresholds and the per-tree unstarted limit are configurable through Lite-owned settings (see Settings). A request frozen at dequeue (project switch, Teams disabled, lost role/trust/model authorization, or a changed task) is reported to the Lead once with the delegation id, the reason and the next step, so a frozen background request is never only visible by polling `status`.
-- **Freeze and confirmation.** A project switch, Teams being turned off (for task-bound work), lost role/trust/model authorization, or a task whose owner/status/revision changed while waiting freezes only the affected waiting/queued delegations. They are never migrated to another project or downgraded to plain work, and they remain visible with the missing condition. After the condition recovers, the Lead must confirm explicitly with `AgentControl resume` (no message); the request then re-enters the ready FIFO with a **new** ready time, so it cannot use its old priority. Other delegations keep running or waiting.
-- **Dequeue revalidation.** Every dispatch re-reads the latest role/trust/authorization/model, project, capability availability, and task owner/readiness/revision from the native board. A never-dispatched request that fails revalidation is frozen for the Lead; a direct submission that fails its start-time recheck still returns a failure receipt.
-- **Persistence.** The ready queue lives in the per-tree `trees` record; wait metadata (`readyAt`, wait reason, reminder state), the freeze reason, and the task snapshot live on the delegation record. Resume request ids are monotonically increasing per delegation so removing one replied message never withdraws a newer one. A failed ready-queue write leaves the waiting record as the durable retry source: the next pump reconciles the missing FIFO entry (idempotently) instead of stranding the request. One process restart reconciliation is T06.
-
-## Delivery uncertainty, fault windows and restart recovery (T06)
-
-Every external action is preceded by a durable intent and followed by a durable outcome.
-
-- **Initial prompt.** The dispatch intent (`starting`, execution id/attempt, reserved child-session id) is persisted before `startActivation({childId})`. `delivery.state` is `pending-delivery` until the host accepts; a full-capacity rejection is a provable non-delivery and returns to the ready FIFO (retried when capacity changes); a rejection with a provably pre-dispatch code (`NO_PROVIDER`, `UNAUTHORIZED`, `UNSUPPORTED_CAPABILITY`, `INVALID_AGENT_NAME`, `DUPLICATE_AGENT_NAME`, `EXEC_HOST_CWD_UNSUPPORTED`, validation errors, `MODEL_*`) is reported once (`failed`, with the host code/detail) and never retried; **any other host error is ambiguous** (`DUPLICATE_CHILD` even proves a child with that id exists), so the reserved child id and the stored prompt are preserved, the record becomes `needs-verification` with a `possibly-executed` recovery block, and the Lead verifies before anything is retried; a crash between host acceptance and the outcome write leaves a delivery that recovery can only prove from native facts (see below).
-- **Cold-resume message.** The queued message stays stored (`resumeQueue`) and `pending-delivery` until `sendMessage` returns its inbox id (`received`); a provably pre-dispatch rejection clears the queue entry and records `failed`; any other send error is ambiguous, so the queued message and the pre-send run baseline are kept and the record becomes `needs-verification` for the Lead to verify; a crash with an unproven acceptance leaves `unknown` and is never resent. A new run baseline (`execution.priorRunId`) is captured before the send so recovery can tell whether a run actually started.
-- **Task claim.** `taskClaim.state` moves `claiming` (`pending-delivery`) → `claimed` (`received`) or `failed` (explicit) / `unverified` (`unknown`). A claim is never retried by recovery; ownership is re-read from the native board.
-- **Result write and notification.** A result write that fails persists a `needs-verification` marker and sends **no** notification. A pending result notification that crosses a restart is unproven delivery: it becomes `unknown` and is never re-sent (the Lead reads the persisted result). An explicit notification failure is recorded `failed` and not retried.
-- **Reserved child session id.** Before a new creation the service reserves a child session id (a UUID), persists it in the internal record and passes it as `startActivation({ childId })`. The id is never exposed as a member or child session until the host confirms creation. After a crash, the native member catalog (`listDescendants`) and live agents (`agents.get`) tell whether creation happened: absent → provably not created (re-queue after Lead confirmation); present → possibly executed (never recreated).
-
-**Startup reconciliation.** On activation, every persisted delegation is classified once (`recovery` block) and nothing is auto-dispatched or auto-continued:
-
-| category | state | meaning | Lead action |
-|---|---|---|---|
-| `terminal` | `restored` | a final result or closure is already persisted | read it; nothing is re-dispatched, re-returned, re-accepted or re-counted |
-| `unstarted` | `pending-confirmation` | accepted but never dispatched (no dispatch intent, or a reserved child proven absent) | batch-confirm with `resume {delegation_ids}` (or confirm individually); each item is revalidated and re-queued with a new ready time |
-| `possibly-executed` | `needs-verification` | a creation/message/claim/result intent exists without a durable outcome | review `recovery.evidence` and `recovery.verify`, then confirm individually with `resume {delegation_id, confirm: true}` |
-
-Gated records leave the ready FIFO, arm no reminders, and are never dispatched by the pump, a new submission or a settings change. Frozen conditions still require Lead confirmation (a restart never unfreezes silently). Confirmation re-reads native facts at that moment:
-
-- a **live run** is adopted as evidence (no second creation or send), and its native end settles the result once;
-- a **native run that ended** while Lite was down is restored from the host evidence (stop reason + output when available) without restarting;
-- **delivery unknown** (child exists but no proven prompt/message acceptance, or a run with no stop reason) stays `needs-verification`; the unproven queued message copy is cleared and reported, and a later explicit `resume` message starts a new instruction;
-- **native facts unreadable** is never proof of non-creation: the item stays `needs-verification` (`disposition: native-facts-unavailable`, no requeue, no resend) and the Lead retries `resume {delegation_id, confirm: true}` once the member/session catalog is readable, at which point absence can be proven and the request requeued;
-- **provably not created** is revalidated and re-queued for a fresh attempt (new attempt id, new reserved child id);
-- a **bound task claim** is reconciled from the native owner/revision (`claimed` observed, or `unverified` — never re-claimed).
-
-Pending payload copies follow a strict hygiene rule: work text and queued resume messages are stored only until the host accepts them or the request is cancelled/failed, and are cleared then. A payload that is gone but whose delivery is unproven is reported (`PAYLOAD_UNAVAILABLE`) and never reconstructed or guessed.
-
-**Restart ordering.** Plugin activation runs the reconciliation before registering the tools; it reads the durable delegation table plus native facts (`subagents.listDescendants`, `agents.get`, the optional test seam `liteSessionFacts` for run facts, `agentTeams.getTask`, and a `sessionPersistence.stat` existence fallback). Run ids/terminal run outputs are not exposed by the installed host, so without the seam recovery proves what it can and asks the Lead to verify the rest; live-host verification is T09/T10.
-
-**Fail-closed startup.** Reconciliation is only considered complete after every persisted record was classified and its recovery gate written. If the delegation table cannot be read, a record is malformed, or a recovery write fails, dispatch stays blocked (the pump returns, new `Agent`/`resume` calls are rejected with `RECOVERY_UNRESOLVED`, gated records stay in storage) and `status` surfaces `recovery_status: { reconciled: false, error: { code, detail, at, delegations } }` plus a `RECOVERY_UNRESOLVED` notice. No record is dropped. The next Lead action (`status`, `resume`, or a new `Agent`) retries the reconciliation; only a fully successful pass re-enables dispatch, and it still never auto-dispatches pre-restart work.
-
-## Capability notices and degradation (T06)
-
-A bounded snapshot is published through the host user API (`ctx.get('subagentLite').capabilities()` / `.notices()`) and included in `AgentControl status` (`capabilities`, `notices`). It names critical and optional capabilities and lists notices (`severity`, `capability`, `message`).
-
-- **Critical** (all required for managed mode): `subagents` with a continuable spawn provider, the tool boundary (`register` + `guard` + `restrict`), and reliable storage (open succeeded). If any is missing at startup, managed mode is off: no `Agent`/`AgentControl`, no guard, no masks, and the native creation entry remains. The degraded user API still exposes the snapshot/notices (`mode: "degraded"`, `auto_stop_allowed: false`).
-- **Runtime loss** of a critical capability (for example the spawn provider is removed) freezes accepted waiting work with `frozen.reason: "capability-lost"`, removes it from the FIFO, reports once to the Lead, rejects new delegations with `CAPABILITY_UNAVAILABLE`, and never falls back to unconstrained native execution. Restoring the capability does not auto-unfreeze: the Lead confirms with `resume`. Already-running executions keep their installed restrictions; loss of the tool boundary itself cannot be compensated and is reported.
-- **Optional:** missing Teams disables task-bound delegations (ordinary ones still work); missing UI slots disable only the panel/settings enhancement; insufficient monitoring signals keep `auto_stop_allowed: false` (T07 must not enable auto-stop). Optional gaps never block ordinary delegation.
-
-For tests, the fake host models the optional signals through `options.optionalCapabilities` (`uiSlots`, `monitoring`) and emits `subagent/provider-removed`/`provider-added` from `setProvider`.
-
-## Teams task binding, claims and returns (T05)
-
-- **Claim gate before business work.** A new task-bound execution is gated in the host adapter: after `startActivation` returns a live child, Lite calls the native `agentTeams.updateTask(childAgent, { taskId, expectedRevision, action: 'claim' })` with the child's own identity, then confirms the owner from the returned view (or a re-read after `TEAM_TASK_PERSISTENCE_UNCONFIRMED`). Business tools, `skill`, and board writes are denied (`TASK_CLAIM_PENDING`, then `TASK_CLAIM_FAILED`) until that confirmation. A claim failure never lets business work run: the delegation is recorded `failed` with `result.failureKind = 'task-claim-failed'` and the native code/diagnostic, the child gets an ancestor interrupt request, and the one report is the direct tool receipt or a single Lead notification for a queued start. There is no blind claim retry, no claim over a changed owner/revision, and no automatic new claim. A continuation of an already-claimed member does not claim again: its task ownership and revision are revalidated at dequeue and before every business/board-write call. If the claim write is persistence-unknown and the immediate follow-up re-read also fails, the claim is recorded `taskClaim.state = 'unverified'` with `uncertain: true`, business stays blocked, and the failure path runs the safe return reconciliation instead of retrying the claim: it re-reads the board, releases the task only if the failed child is provably its in-progress owner, and records `taskClaim.returnPending` when the board was still unverifiable so a later T07 `triggerTerminalFailure` call (with `runId`) can re-read and return it once readable.
-- **Snapshot refresh.** After the claim succeeds the delegation's stored `task` snapshot (`revision`, `status`, `ownerId`, `ownerName`, `ready`, `blockedBy`) and `taskClaim` are updated from the claimed view, so a later continuation's dequeue revalidation compares against the member's real claimed revision instead of freezing on a false `task-changed`.
-- **Authorized-task-only board authority.** A bound member (claim confirmed) sees `team_task_update` and may use it only with `task_id` equal to its authorized task and `action: "complete"`; that completes the native task, which unlocks downstream dependency waits without any Lead acceptance. All other targets/actions (`claim`, `release`, `edit`, `set_dependencies`, `reopen`, `delete`, `reassign`, and any other task id) are denied with `TASK_TOOL_DENIED` before the native writer is reached; unbound role-managed subagents still have `team_task_update` hidden. The check is enforced in both the asynchronous pre-execute hook and the monotonic guard, so a nearer registration cannot bypass it. `team_task_get` / `team_task_list` stay read-only collaboration.
-- **Runtime task authorization.** Every business/skill call and board write of a task-bound member re-reads the native task: it must exist, be `in_progress`, and be owned by that member's session id. A returned (`pending`, unowned), reassigned, completed, deleted, or unverifiable task (Teams disabled, lookup failed) blocks the call (`TASK_AUTHORIZATION_LOST` / `TASK_AUTHORIZATION_UNVERIFIED`), records a `taskBlocks` entry and `task-work-blocked` evidence, and reports the blocked old work once per member/task/code. The member cannot reclaim the task or clear the native inbox; completing the authorized task ends business-tool authorization for that execution (do all business work before completing). `team_task_update` completion is collaboration authority, but it is still subject to latest role/trust/host-authorization revalidation at call time: a deleted, invalid or untrusted role denies the board write (`ROLE_TOOL_DENIED`) before the native writer, in both pre-execute and the monotonic guard.
-- **Normal end.** A successful execution with tasks still `in_progress` owned by the member never auto-completes or auto-returns them: the one result notification (or foreground receipt) carries the `openTasks` reminder, and `accept`/`close` never touch the board. Each new execution start clears `openTasks`, and each normal end replaces it with the current board scan (including an empty list), so a previous execution's reminder never appears in a later result/status. Internal retries, a handoff/waiting-lead end, an aborted/requested stop, a foreground wait abort, and maintenance-style stops do not trigger return.
-- **Terminal failure return.** For a confirmed terminal failure (`error`, `refusal`, `max-tokens`, `step-budget-exhausted`, or `watchdog-stop-confirmed`) Lite snapshots all tasks `in_progress` owned by the failed member's session id on the tree's board at the native end event (plus the Lite-bound task), then per item re-verifies: same tree, project (Lite grant project or the member's live session cwd), owner **session id** (not display name), task revision, no newer execution for the member, and write authority (live Lead/root or the still-live member). Only when all conditions are provable does it write `release` with the observed revision through the native CAS; a changed revision/owner/completed task, a rejected permission, or an unverifiable state is never force-written. Unknown write outcomes (`TEAM_TASK_PERSISTENCE_UNCONFIRMED`) re-read the task and report its real state. Nothing is rolled back, rerun, or cleared from any inbox.
-- **Itemized report.** `taskReturns` items carry `taskId`, `revision`, `outcome` (`returned` / `reassigned` / `completed` / `conflict` / `unverified` / `skipped`), `reason`, `at`, and `evidence`, with optional `code`, observed fields, and `unconfirmed`. They are attached to the failed delegation, exposed through `AgentControl result`/`status` (`task_returns`, bounded to the last 20), and included in the single failure notice. Third-party members have no Lite delegation record: their itemized return report is delivered as one Lead notification (no record is invented).
-- **Old-message wake.** A native message waking an old task-bound member without a Lite continuation is blocked: an existing execution session gets the runtime task check (returned/reassigned/completed task -> deny + report), and a disposed/recreated session gets a blocked-wake session with no business tools and a report. It never grants a new claim or task authority.
-- **T07 seam.** `service.triggerTerminalFailure({ treeId?, memberSessionId, failureKind, stopReason?, runId?, executionId?, source? })` reconciles a Watchdog-confirmed stop after end evidence. `failureKind` must be a terminal kind (for example `watchdog-stop-confirmed`); `runId` or `executionId` is required so a newer execution can be ruled out (T07 passes `runId` when available). It returns `{ triggered, report }` (or `{ triggered: false, deduped: true }`), notifies the Lead with the itemized report, and dedupes repeated triggers for the same run/execution; a failed delegation with `taskClaim.returnPending` is retried once readable under a fresh retry token. Plain `aborted` ends are not terminal failure kinds and are ignored by the automatic path.
-
-## Watchdog, stop escalation and retention (T07)
-
-- **Checks and thresholds.** One Watchdog timer runs while a Lite execution is active, checking every 5 minutes by default (`watchdog_check_ms`). An execution is stalled when it has had no visible progress for 20 minutes (`watchdog_no_progress_ms`). While a tool call is continuously in flight, the 20-minute rule is replaced by the 45-minute same-tool rule (`watchdog_same_tool_ms`), never added to it. Progress is the child's own durable session events (steps, assistant messages, tool dispatch/result) and host `tools/result`; a recognized wait — `agent/paused` (approval decision or user answer), an in-flight `wait_agent` (teammate wait), a handoff (`waiting-lead`) or a pending stop — is excluded and restarts the clock when it ends. Each anomaly alerts the Lead once with the delegation id, execution id, elapsed time, what is excluded and the next step; real progress clears it, so a later stall is a new anomaly.
-- **Auto-stop (off by default).** When `watchdog_auto_stop_enabled` is true, a stalled execution is stopped only after the alert, at least `watchdog_auto_stop_min_wait_ms` (default 10 minutes) and at least `watchdog_auto_stop_checks` (default 2) later checks that still find the same execution stalled. It is refused unless the capability snapshot reports `auto_stop_allowed: true` (monitoring signals sufficient), only targets the exact running Lite execution, and is cancelled by any progress, an execution change or insufficient evidence. The stop goes through the normal stop path: `stopping`, capacity and task ownership retained, an interrupt acknowledgement is not end evidence. When end evidence arrives as an abnormal stop, it is recorded as `failureKind: 'watchdog-stop-confirmed'` and goes through T05's task-return reconciliation; a real success still settles as success, and a Lead/user-requested stop never returns tasks.
-- **Stop escalation.** After any stop request (Lead, user, Watchdog or a foreground abort), if no end evidence arrives within `stop_escalation_ms` (default 5 minutes) the Lead gets exactly one escalation reminder. It is persisted on the delegation (`watchdog.escalation`) so a restart does not repeat it, and it is never end evidence: capacity and ownership stay, nothing is returned and nothing is re-dispatched. End evidence settles by the real outcome.
-- **Retention.** A result returned by this build captures the threshold and baseline effective at that moment (`retention.minLeadSteps`, `retention.baseLeadStep`), so a later settings change is not retroactive. Lead steps are counted from the tree root session's `step/end` events in a durable per-tree counter (`counters` table). A temporary delegation is logically reclaimed only when the latest result was accepted (success) or closed (latest result is a failure; a superseded earlier success does not block it) AND `leadSteps - baseLeadStep >= minLeadSteps`. A new execution/result resets the baseline and requires a new review; an old acceptance can never accept a newer result. Reclaim sets status `reclaimed` and removes the record from the active `status` list (the list reports `reclaimed_total`; a single `status`/`result` by delegation id still shows it), keeping the native child session, history and failure evidence. Persistent agents are never auto-reclaimed; a settled persistent agent holds no capacity and stays resumable. Handoff is not a result and never starts retention.
-- **Views.** `AgentControl status`/`result` expose `retention` (`state`, `result_returned_at`, `base_lead_step`, `min_lead_steps`, `lead_steps`, `remaining_lead_steps`, `reviewed`, `review_kind`, `reclaimed_at`), `watchdog` (`execution_id`, `last_progress_at`, `wait`, `alert`, `rechecks`, `auto_stop_requested_at`, `stop_escalated_at`), `stop_requested_by` and `stop_escalated_at`.
-
-## Settings
-
-Lite-owned settings are persisted in the `settings` table and exposed through the host-side `subagentLite` service (this is the seam T08's settings page will call; no model tool can change them):
+`Agent` is the only creation entry while managed mode is active.
 
 ```js
-await ctx.get('subagentLite').getSettings()
-await ctx.get('subagentLite').updateSettings({
-  revision,                       // optional optimistic-concurrency guard
-  max_unstarted_per_tree: 100,    // default 100
-  capacity_wait_reminder_ms: 30 * 60 * 1000,
-  dependency_wait_reminder_ms: 120 * 60 * 1000,
-  // T07
-  retention_min_lead_steps: 50,          // 0 allowed; still requires accept/close
-  watchdog_check_ms: 5 * 60 * 1000,      // Watchdog cadence while an execution is active
-  watchdog_no_progress_ms: 20 * 60 * 1000,
-  watchdog_same_tool_ms: 45 * 60 * 1000, // replaces (never adds to) the 20-minute rule
-  watchdog_auto_stop_enabled: false,     // off by default
-  watchdog_auto_stop_min_wait_ms: 10 * 60 * 1000, // floor: at least 10 minutes
-  watchdog_auto_stop_checks: 2,          // floor: at least 2 later checks
-  stop_escalation_ms: 5 * 60 * 1000,     // one stop-confirmation reminder
+Agent({
+  role: 'general-purpose',
+  lifetime: 'temporary',
+  task: 'Review the login flow and report only concrete regressions.',
 })
 ```
 
-Updates validate every field, increment `revision`, persist before returning, and reject a stale `revision` with `SETTINGS_CONFLICT` (nothing changes). Both snake_case and camelCase field names are accepted. Reminder timers are re-armed immediately for existing waiting phases; a settings change is also a pump trigger and re-arms the Watchdog cadence. The auto-stop wait and check count can only be raised above their safety floors (10 minutes and 2 checks).
+The receipt carries a stable tree-local `delegation_id` (`d-1`, `d-2`, ...). Read the real state before assuming a child exists:
 
-## Role format
+```js
+AgentControl({ action: 'status', delegation_id: 'd-1' })
+```
 
-A role is one Markdown file in `<projectRoot>/.dsh/agents_lite/*.md` (project) or `~/.dsh/agents_lite/*.md` (user). The project root is the tree's working directory resolved through the host `workingDirectory` service; the user directory comes from the OS home. Tests inject the same read-only filesystem port through the host's `liteRoleFs` seam. One file defines one role; the file's base name must equal `name`. Only `.md` files are read.
+A delegation id is not a member name, execution id, child-session id, or Teams `task_id`. A queued request shows none of those until the host creates them.
+
+### Waiting states
+
+| State | Meaning | Child session |
+| --- | --- | --- |
+| `waiting-dependency` | A bound task is not ready; no slot consumed. | Not created |
+| `waiting-capacity` | Ready, but the tree is full; queued in the per-tree FIFO. | Not created |
+| `running` | Executing under the captured role grant. | Present |
+| `stopping` | Stop requested, no end evidence yet; slot and ownership kept. | Present |
+| `waiting-lead` | Child handed control back with a question. | Present |
+| `needs-review` | Result returned; accept or close it. | Present if created |
+
+## Project Structure
+
+```text
+.
+├── index.js              Host entry: exports apply/inject
+├── client.js             Browser half: panel + settings (module-loader format)
+├── cordis.patch.yml      Bundle patch: inserts the subagent-lite row
+├── icon.svg              Plugin icon
+├── package.json          dsh.bundle + dsh.client manifests
+├── locale/               zh/en display metadata
+├── src/
+│   ├── core/             Delegation, queue, roles, retention, watchdog
+│   ├── host/             DSH adapters: tools, enforcement, storage, UI routes
+│   └── shared/           Digest and text utilities
+├── scripts/              Compatibility, acceptance, measurement gates
+├── tests/                node:test suites + fake host
+├── docs/
+│   ├── spec.md           Behavior contract (source of truth)
+│   ├── DETAIL.md         Plugin detail page
+│   ├── acceptance/       Scenario evidence and measurements
+│   ├── design/           Architecture, lifecycle, scheduling, UI, compat
+│   └── adr/              Decisions 0001–0010
+├── assets/readme/        README hero
+├── DESIGN.md             UI direction
+├── GLOSSARY.md           Domain terms
+└── AGENTS.md             Repository conventions
+```
+
+## Architecture
+
+Two model tools, one state owner:
+
+- **`Agent`** validates the role, trust, model, task, and capabilities, persists the delegation, then asks the host to create the child.
+- **`AgentControl`** covers `roles`, `status`, `result`, `cancel`, `stop`, `resume`, `handoff`, `accept`, and `close`.
+- Native `send_message`, `list_agents`, `wait_agent`, and `team_task_*` keep handling live communication and the board.
+
+Each root tree has its own persisted ready FIFO shared by new delegations and cold resumes. Deployments, sessions, executions, child sessions, and Teams tasks are tracked as separate identities. Every external action persists an intent first and an outcome second, so an unknown write is reported as unknown instead of being retried blindly.
+
+The full contract lives in the repository on the `dev` branch.
+
+## Deploy
+
+Roles are Markdown files. Create `.dsh/agents_lite/reviewer.md` in the project:
 
 ```markdown
 ---
@@ -174,178 +140,63 @@ name: reviewer
 description: Review a change and point out regressions with verification steps.
 tools: [read, grep]
 skills: [code-review]
-preload_skills: [code-review]
-model: provider/model
-thinking: medium
 max_steps: 12
 ---
 
-Check the change against the task first; then inspect affected callers.
+Check the requested change first, then inspect affected callers.
 ```
 
-- `name` and `description` are required. `name` must equal the file base name and match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`.
-- The body may be empty and is appended to the host's instructions as role instructions. There is no `prompt:` field; the body never replaces host instructions.
-- The accepted YAML subset is top-level `key: value`, quoted or plain scalars, inline lists `[a, b]`, and block lists (`tools:` followed by `- read`). Nested mappings and tabs are rejected. Unknown fields, including `prompt`, make the role invalid.
-- `tools`: omitted or `all` inherits the host's allowed business tools; a list is a strict whitelist; `[]` forbids every business tool. Unknown tool names, and tools that carry management authority, reject the role.
-- `skills`: omitted inherits the model-invocable host skill catalog; a list restricts callable skills; `[]` allows no skill. Every listed skill must exist and be model-invocable. `preload_skills` must be a subset of the allowed skills and is loaded at execution start as a plugin-authored context message — never a bypass of callable-skill permission.
-- `model`: `provider/model` or a plain model id resolved against the current provider; `thinking`: a model reasoning effort id; `max_steps`: a positive integer model-step budget per execution.
-- Communication and collaboration (`send_message`, `list_agents`, `wait_agent`, `team_task_list`, `team_task_get`) and the T03 handoff path stay available regardless of the business whitelist, but never grant management authority. Management tools (`Agent`, `AgentControl`'s management actions, `interrupt_agent`, `team_task_create`, `team_task_update`, native creation) are never available to a role-managed subagent, except that a member bound to a Teams task gets `team_task_update` once its claim is confirmed and may only apply `complete` to that authorized task.
+A project role needs user trust before it takes effect, and a trusted project role replaces a same-name user role as a whole definition. The built-in `general-purpose` cannot be shadowed. Role bodies are appended to host instructions; they never replace them.
 
-Invalid or conflicting files are diagnosed individually: they appear in `roles` as unavailable with a reason and never crash discovery. Any file named `general-purpose` is diagnosed and ignored; the built-in can never be replaced.
+Restart the profile after installing so the patch applies. Uninstall with `dsh plugin --profile web remove dsh-subagent-lite`.
 
-### Discovery, precedence, and diagnostics
+## Built With
 
-- Only `general-purpose` is built in; it is always available and has no body, no tool restriction, no skill restriction, and no step budget.
-- A project role with the same name as a user role fully replaces it only while trusted. Fields are never merged. While the project definition is untrusted, stale, or invalid, the user role remains effective when present; otherwise the name is unavailable pending user trust. The project entry is still listed as an unavailable diagnostic.
-- Every invalid file is listed with `available: false` and a `reason`; invalid definitions never override `general-purpose` or a valid user role.
+- [DeepSeek Harness](https://deepseek-harness.github.io/deepseek-harness/) — host runtime, agent tree, storage, Teams board
+- [Cordis](https://github.com/cordisjs/cordis) — plugin and lifecycle framework
+- [Node.js](https://nodejs.org) — built-in `node:test` runner, no third-party runtime dependencies
 
-### Trust and canonicalization
+## Contributors
 
-Trust is bound to the project root, the role name, and the exact authorization scope the user saw. A project role is effective only when a stored approval matches the current **authorization fingerprint**:
+Contributions are welcome.
 
-```
-fingerprint = SHA-256(canonical JSON of {
-  scope: {
-    tools:   { mode: "inherit" | "list", names: sorted unique business tool names },
-    skills:  { mode: "inherit" | "list", names: sorted unique names },
-    preload: sorted unique skill names,
-    model:   raw model string or null,
-    thinking: raw thinking effort or null,
-    maxSteps: integer or null,
-    skillSources: { name: source } for explicitly listed skills only
-  },
-  body: SHA-256(normalized body)
-})
+1. Fork the project
+2. Create your branch from `main` (`git checkout -b feature/AmazingFeature origin/main`)
+3. Commit your changes (`git commit -m 'feat: add some feature'`)
+4. Push to the branch (`git push origin feature/AmazingFeature`)
+5. Open a pull request against `main`
+
+Run the repository gate before opening a pull request:
+
+```sh
+npm run check       # tests, client syntax, compatibility manifest
+npm run acceptance  # scenario gate with committed evidence
 ```
 
-- The **body** is normalized before hashing: CRLF/CR become LF, trailing whitespace on a line is removed, blank lines are dropped, and the result is trimmed. Formatting-only body changes keep the fingerprint.
-- `description` and field ordering are excluded; display-only and formatting changes do not re-ask.
-- Lists are sorted and de-duplicated in the scope, so reordering is not a change.
-- **Narrowing** — a tool list subset, a skill list subset, a preload subset, or a lower/new step budget — keeps the prior approval. **Sensitive changes** — first use, any tool/skill/preload expansion, a model or thinking change, a skill-source change (for explicitly listed skills), or a substantive body change — mark the project role `stale` and require fresh user approval.
-- The model provider is part of `model`; any model change is treated as sensitive. Role files are never re-trusted silently.
+## Versioning
 
-Only a host-side user action can approve trust:
+Git is used for version control; tags mark released versions. The bundle declares its DSH compatibility in `engines.dsh`, and installation refuses a host outside that range.
 
-```js
-// host UI route (T08) — never exposed as a model tool
-await ctx.get('subagentLite').approveRoleTrust({
-  roleName: 'reviewer',
-  fingerprint,              // the fingerprint shown by AgentControl roles
-  projectRoot,              // optional; defaults to the tree/project route
-  approvedBy: 'user',
-})
-await ctx.get('subagentLite').revokeRoleTrust({ roleName: 'reviewer', projectRoot })
-```
+## Copyright
 
-The action rejects any `approvedBy` other than `'user'` with `USER_ONLY`, and it rejects a fingerprint that does not match the current definition with `TRUST_STALE` (the user must reload and review the new definition). The model-facing `AgentControl` has no trust action.
+Released under the [MIT Non-Commercial License](LICENSE): use, modify and share freely, including in commercial work that is not primarily aimed at commercial advantage or paid redistribution. Commercial use needs a separate written license.
 
-Trust approvals are persisted in the Lite-owned `trust` table keyed by `SHA-256(projectRoot, roleName)`; revoking writes a revoked record and the project role becomes untrusted again.
+## Acknowledgements
 
-### Runtime enforcement
+- [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) — the host runtime this plugin extends; its [developer docs](https://deepseek-harness.github.io/deepseek-harness/guide/quickstart) are the authority for the plugin API
+- [Cordis](https://github.com/cordisjs/cordis) — plugin lifecycle and composition framework that hosts the bundle
+- [Node.js](https://nodejs.org) — built-in `node:test` runner; the plugin ships with no runtime dependencies
+- [Best README Template](https://github.com/shaojintian/Best_README_template)
+- [Shields.io](https://shields.io)
+- [Choose an Open Source License](https://choosealicense.com)
 
-- At acceptance, at the actual start boundary, before a continuation (the T03 resume hook), and before every restricted business-tool or skill call, Lite re-reads the latest role definition, re-evaluates trust and host authorization, and intersects the result with the grant captured at execution start. An invalid, deleted, or untrusted latest definition denies; a running execution never auto-widens when a file changes.
-- Enforcement attaches on `agent/created`: `agent.ctx.tools.restrict({ deny })` hides forbidden business tools and management tools from the model, a monotonic global guard re-checks the session at call time, and a global `tools/pre-execute` listener performs the asynchronous latest-definition recheck. The role hard constraint is installed on each managed child's **own** Agent scope (mask + monotonic agent-scoped guard + budget/pre-step listeners), so it survives a plugin unload for as long as that Agent lives; plugin-owned global guards/listeners, tools, routes, prompt sections and timers are released on unload. Re-enabling adopts the live session (never duplicates its guard) and revalidates it against the latest role/trust facts and the captured start-time grant (see [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for the legacy-record caveat). Spawn children additionally record a Lite-owned preset so their cold resume fails closed after unload (`lite:<parentId>`); a Fork cannot carry one and is warned instead. See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for the remaining gap.
-- Role-managed subagents see `send_message`, `list_agents`, `wait_agent`, `team_task_list`, `team_task_get`, and `AgentControl` (for the T03 handoff path). A task-bound member additionally sees `team_task_update` only while its claim is confirmed, and the guard/pre-execute policy limits it to `complete` on its authorized task. Management actions on `AgentControl` remain Lead-only in the service.
-- The host's model-facing **skill catalog still lists the host's skills**; role limits are enforced on the `skill` tool call itself and on preloads. A user's explicit `/name` skill invocation is host-native and is not filtered by this build. This visibility limitation is bounded by call-time denial, not by hiding catalog text.
-
-### Model resolution order
-
-For each execution:
-
-1. Lead single-run `model`/`thinking` override;
-2. role `model`/`thinking` default;
-3. inherited parent/DSH default route.
-
-An explicit model at any layer without `thinking` uses that model's default effort (the host's child-option merging clears the inherited effort when the route changes). A Lead model override does not carry the role or parent thinking. A thinking-only override keeps the effective model (role model or parent route) and validates the effort against it. Plain model ids resolve against the effective current provider. Validation uses the host `subagentModelSelection` allowlist when that service exists (when disabled, an explicit route must match the parent route), `ctx.llm.isModelInCatalog` when available, and `ctx.llm.resolveCallConfig`; failures reject with `MODEL_NOT_ALLOWED`, `MODEL_NOT_FOUND`, `THINKING_NOT_SUPPORTED`, `INVALID_MODEL_FORMAT`, or `MODEL_UNAVAILABLE` and create nothing.
-
-### Step budget
-
-`max_steps` counts model steps of that execution only. The host adapter counts each child `step/start` session event for the execution; tool concurrency and in-step model retries do not add steps, and parallel calls inside one step count once. Completing the last allowed step successfully is success. When the next step is needed at the cap, the `agent/pre-step` listener rejects it and the settled failure is recorded with stop reason `step-budget-exhausted` (distinguished from the model's `max-tokens` output limit). The role's step budget is fixed for the execution at start; changing the file does not widen a running execution.
-
-## Managed mode and capabilities
-
-While managed mode is active, Lite denies the native `subagent` and `subagent_fork` tools for every agent (a per-agent tool restriction plus a monotonic global guard). The Lead's only creation entry is `Agent`; subagents cannot delegate recursively or query another tree. Native messaging, member listing, waiting, and team task reads (`team_task_list`, `team_task_get`) remain available. Role-managed subagents also have management tools hidden (`Agent`, `interrupt_agent`, `team_task_create`, `team_task_update`); `team_task_update` becomes visible to a task-bound member only after its claim is confirmed and remains limited to `complete` on its authorized task.
-
-Managed mode requires all of the following; if any is missing, the plugin registers no tools and installs no guard or restriction:
-
-- the host tools service with `register`, `guard`, and `restrict`;
-- the host subagents service with a continuable `spawn` provider;
-- a reliable storage domain whose `open` succeeds.
-
-Losing the provider later rejects new delegations with `CAPABILITY_UNAVAILABLE`; already accepted work is never silently handed to the unconstrained native path. A missing continuable `fork` provider rejects `inherit_context` with `FORK_UNAVAILABLE`; a provider that cannot apply a requested model override rejects with `MODEL_OVERRIDE_UNAVAILABLE`; neither is converted into Spawn.
-
-## Storage
-
-Lite owns the per-record storage domain `subagent_lite` (version 4, compatible with version 1–3 records) with tables `delegations`, `trees`, `trust`, `settings`, and `counters`. The host's unit-name rule only allows lower-case letters, digits, and underscores, so the human name "subagent-lite" is spelled `subagent_lite` in storage. One delegation is one record keyed by `<treeId>__<delegationId>`; each tree has a small singleton record for its counter and its ready FIFO (`queue` entries carry the delegation id, kind `new`/`resume`, ready time, and resume request id); each trust approval is one `trust` record keyed by a hash of project root and role name; the Lite settings singleton lives under key `lite`.
-
-Records carry `schemaVersion` and the full identity model (role/trust, role scope and fingerprint snapshot, project root, lifetime, task references plus the native task snapshot, member/execution/child-session ids, delivery and notification states, result versions and summary/diagnostic refs, wait and freeze metadata, evidence, transitions with reason + time + caller scope, retention baseline, task claim/return details). T05 adds optional `taskClaim` (state, native code/detail, revision/owner, persistence confirmation), `taskReturns` (bounded itemized reconciliation results), `openTasks` (normal-end reminder snapshot) and `taskBlocks` (blocked old-work reports), plus `result.failureKind`; older records remain valid because each field is optional. Only work text that cannot be reconstructed is kept as a pending payload: a queued new prompt or a queued resume message is cleared once the host accepts it, on cancellation, or on a terminal failure. Role instruction bodies are not stored in delegation records; the latest role file is re-read at each boundary. Native transcripts are never copied; only bounded, sanitized summaries and references are stored.
-
-The acceptance write is the commit point: a known write failure rejects with no host creation; an unknown outcome leaves the delegation in `needs-verification`, dispatches nothing, and asks the Lead to verify before retrying.
-
-T06 adds optional fields: `execution.reservedChildId`, `execution.intentAt`, `execution.priorRunId`, `execution.adopted`; `delivery.code`/`delivery.detail`/`delivery.intentAt`; `taskClaim.delivery`; and the restart `recovery` block (`category`, `state`, `requires`, `at`, `evidence[]`, `verify`, `confirmedAt`, `confirmedBy`, `disposition`, `detail`). Older records remain valid because every field is optional.
-
-## Global panel, settings page and the UI API (T08)
-
-The browser half is `client.js`, a hand-written module in the DSH client module-loader format (`window.__ModuleLoader__.load({ id: 'dsh-subagent-lite', factory(require) { ... } })`). It requires only `react` (the host's baseline module) and uses no internal client package, no build step, no global CSS and no DOM outside its own slot roots. `package.json` declares `dsh.client` (`platform: 'web'`, package edges to the sidebar/layout/settings/locale client packages) and `exports['./client']`.
-
-What it registers:
-
-- `sidebar.panellist` — a monochrome branch icon (same id `subagent-lite` as the panel), with a label thunk so it follows the host language; the sidebar may move it into "More" and the settings page stays reachable independently.
-- `main` — the keyed panel entry with the same id. The first screen lists projects and Lead trees with active delegation counts and never preselects one. Selecting a project then a Lead opens that tree's detail; switching trees immediately drops the previous detail and any confirm dialog and bumps a request generation so late responses for the old tree are ignored. A tree or project that becomes inaccessible disappears with its counts and actions. Search filters projects and Leads; Esc clears it without selecting anything.
-- `settings.section` (+ `settings.section.icon`) — the independent settings page: retention/queue, Watchdog/auto-stop thresholds, role trust, and Lite cleanup.
-
-The transport is two exact routes registered through `ctx.connection.fetch.register` inside `ctx.inject(['connection'], ...)` and `ctx.effect` (so a host without the connection service still runs the Lite tools and exposes no UI API; the routes are removed on unload):
-
-- `GET /api/subagent-lite/state` (optional `?tree=`, `?project=`, `?roles=1`, `?cleanup=1`). Owner-only at the host fence; the handler additionally accepts only same-origin requests and re-checks that every requested project, Lead tree and child session is reachable from live native facts (`agents`, `workspaceRegistry`, `subagents`), returning `403 TREE_NOT_ACCESSIBLE` / `SESSION_NOT_ACCESSIBLE` otherwise. The visible-tree and descendant-catalog lookups are resolved once per request and reused for every row, so the number of native scans does not grow with the number of delegations. The payload is bounded (50 projects, 100 Leads per project, 100 items per group, 20 task returns, 10 task blocks, 12k role body) and contains no native event log and no internal transition evidence. It returns accessible projects → Leads → per-Lead counts and groups, the current tree's grouped delegations (each delegation exactly once, deterministic order), external-only child sessions marked monitored, the settings (current values, revision, defaults, field ranges, `native_parallelism_separate: true`), capability notices, the project's role catalog (name, description, source, availability, trust, fingerprint, effective config, body, read-only diff against the approved definition), and the project-scoped cleanup plan with its scope and blocked reasons. Labels never appear in the payload: the client owns every localized string.
-- `POST /api/subagent-lite/action` with a JSON body `{ action, ... }`. Allowed actions: `cancel_queued` (`tree_id`, `delegation_id`), `stop_execution` (`tree_id`, `delegation_id`, `execution_id`), `approve_role_trust` / `revoke_role_trust` (`role_name`, `fingerprint`, plus `tree_id` or `project_id`), `update_settings` (`values`, `revision`), `cleanup` (`kind: 'ended' | 'trust' | 'all'`, `confirmed: true`, plus `tree_id`/`project_id` for `trust`), `open_session` (`tree_id`, `child_session_id`). Lead-only model actions (`create`, `dispatch`, `resume`, `accept`, `close`, `handoff`, `reconcile`, `confirm`) are refused with `403 LEAD_ONLY`; every resource is re-resolved from live facts (a tree action uses that tree's live Lead caller; a delegation id that belongs to another tree is refused with `CROSS_TREE_DENIED`). Errors use `{ error: { code, message } }` with stable HTTP statuses (400 validation, 403 access, 404 unknown, 409 conflict/stale/blocked, 428 confirmation required, 500 unexpected). `update_settings` returns the current settings on `SETTINGS_CONFLICT` (409) and on `INVALID_SETTINGS` (422); a normal save never approves trust (unknown fields are rejected).
-
-User actions are the same code paths the Lead tools use: cancel is only offered for undispatched requests (a started execution returns `409 CANCEL_NOT_APPLIED` and never becomes a stop), stop targets the exact `execution_id` the user saw, and both record `callerScope: 'user'` on the transition. Trust approval forces `approvedBy: 'user'`, is bound to the exact role + project + fingerprint the user reviewed, and a changed definition rejects with `409 TRUST_STALE`; the role catalog in the state payload carries the approved config and a bounded diff for re-review. Cleanup is Lite-owned and project-scoped: everything is resolved against the selected visible project's Lead trees (and that project's Lite trust) before planning or acting, so an inaccessible tree is never counted, named, blocked on or removed. `ended` removes reviewed/closed/reclaimed Lite records in that scope (keeping unresolved, unknown-delivery and security-linked ones) and prunes stale queue entries; `trust` removes that project's Lite trust rows; `all` requires a plan with no unresolved work, no unknown delivery and no security association inside the scope, then removes the scoped Lite delegation/tree/counter/trust rows. Shared Lite settings are configuration, not a cleanup target, and are kept; the payload states the scope (`cleanup.scope`) and `targets.lite_settings: false`. Native sessions, boards and role files are never deleted. A child session can only be opened through the server's `open_session` check: it must be real and either listed by the native descendant catalog for that visible tree or — when the catalog cannot answer — tracked by a Lite record of that tree (fail closed); a real session from another tree is refused with `403 SESSION_NOT_ACCESSIBLE`.
-
-The settings page mirrors the host validation ranges, keeps a draft per field, shows a per-field error, preserves the draft on a failed save, and on a revision conflict adopts the newer Host values (never overwriting them) and says so. A read-only state disables saving with a reason. The queue section states explicitly that the unstarted-request limit is not the native subagent concurrency limit.
-
-The `subagentLite` host service additionally exposes the user-only seams `cleanupPlan` and `runCleanup`; the model has no path to any of them.
-
-## Limitations
-
-- **UI verification (T08).** The host routes, the pure view model, the cleanup rules and the client registration are covered by `node:test` (including a fake module-loader evaluation of `client.js`, a shell render of the panel/settings components, and per-control CSS rules). No live DSH install or browser was used in this phase: the bundle was neither installed nor enabled, so nothing below is a claim about the running GUI. Still unverified in a real target client and required from T09/T10:
-  - **Slots/lifecycle:** that `sidebar.panellist` shows the icon, that the same-id `main` view mounts and unmounts cleanly on panel switches and plugin reload, that the settings page appears in the Settings navigation (and independently of the sidebar panel being moved to "More"), and that `ctx.slots.inject` callbacks re-run correctly when an owner remounts.
-  - **Theme tokens:** that `--dsw-alias-*` tokens and the `--dsw-focus-ring-*` values resolve in light, dark and a custom theme, that the fallbacks never become the visible colors, and that forced-colors mode keeps every control distinguishable.
-  - **Narrow screen:** that `useMediaQuery('(max-width: 767px)')` really switches to list-then-detail, that back restores the previous search term, scroll position and row focus, and that the detail pane is not reachable while the list is showing.
-  - **Keyboard:** focus order through the list, detail and dialogs; Esc closing only the topmost layer; focus restoration to the trigger; the Tab trap inside a dialog; and that no host shortcut is shadowed.
-  - **Touch:** that the coarse-pointer rules are actually applied so every row action, back, refresh, switch and icon button meets the 44px target and inputs stay at 16px.
-  - **Screen reader:** that `aria-current`, `aria-expanded`, `role="switch"`/`aria-checked`, `role="dialog"`/`aria-modal`, the live-region announcements and the visually hidden headings are read as intended, and that state is never conveyed by color alone.
-  - **Locale and text:** live switching between zh and en with long strings, that every dictionary lookup resolves, and that no label is missing under either language; the dictionaries are complete in both languages in the repository, but this was not exercised against the host locale service.
-  - **Contrast:** the 4.5:1 body and 3:1 control/focus targets were designed against the documented tokens but were not measured in a browser.
-  - **Navigation:** that `uiWorkspace.openSession(sessionId)` really opens an existing child session in the host's own conversation view (verified only from the installed client package source: a known session id is a supported target). When the service is unavailable, the action is hidden.
-  - **Polling:** that the 15 s refresh cadence, the pause on `document.visibilityState === 'hidden'` and the abort on unmount behave as intended under real tab switching.
-
-  Cleanup is scoped to the selected project's visible Lead trees (and that project's Lite trust); inaccessible trees are never counted, named or blocked on, and Lite settings are configuration that cleanup keeps. External executions observed through native descendants are shown as "monitored only" with no actions; Lite creates no delegation record for them. A role trust reset removes Lite trust rows but does not edit role Markdown files.
-- Background results are delivered through the Lead's `followup` inbox once per settled execution; foreground waits return the same result in the tool call and do not notify again. If a foreground wait is interrupted by the caller, Lite only requests a stop of that exact execution (state `stopping`, host interrupt, capacity and ownership retained) and stops no other member or background work; the real outcome is delivered once as a background notification when end evidence arrives. A caller abort racing the result write still delivers the result exactly once.
-- Teams task facts are read from the native board at submission, dequeue, claim time and every business/board-write call of a task-bound member; task-bound requests are rejected/frozen without Teams. Lite claims the bound task itself after the child exists and confirms ownership before business tools work. Completing the authorized task ends business-tool authorization for that execution, so the member must finish all business work before calling `team_task_update` with `complete`.
-- **Return scope and third-party reports.** Terminal-failure reconciliation covers Lite-managed members and third-party members observed through native `subagent/start`/`subagent/end`. A third-party member has no Lite delegation record, so its itemized return report is delivered as a Lead notification only (not stored on a delegation, and not exposed through `AgentControl`). Tree resolution uses the live member, its live parent, or a Lite record; when neither the member nor the Lead/root is live, or the member project cannot be verified, no board write is attempted and the item is reported skipped/unverified. A member that starts a newer execution before reconciliation has its old tasks skipped.
-- **Task refresh timing.** The claim uses the revision read immediately before the native `claim` CAS; a task edited between dequeue revalidation and that read fails with `TEAM_TASK_STALE_REVISION` rather than claiming the newer definition. A task changed after the claim is detected by the member's next business/board-write gate (blocked and reported).
-- **Watchdog and retention (T07).** Watchdog checks run every 5 minutes only while a Lite execution is active (a single timer; unload releases it). Progress signals are the child's durable session events (`step/start`, `step/end`, `assistant/message`, `assistant/attempt`, `tool/call`, `tool/result`, `turn/end`) and host `tools/result`; a recognized wait is `agent/paused`/`agent/resumed` (approval or user answer) or an in-flight `wait_agent` call (teammate wait). While a tool call is continuously in flight the 20-minute rule never applies; the 45-minute same-tool rule replaces it. Auto-stop is off by default, is refused unless the capability snapshot reports `auto_stop_allowed: true`, and only targets the exact running Lite execution; it goes through the normal stop path (stopping keeps capacity and ownership, an interrupt acknowledgement is not end evidence). Only a Watchdog-requested stop that ends as an abnormal stop becomes `failureKind: 'watchdog-stop-confirmed'` and triggers the T05 task return; a Lead/user-requested stop never returns tasks, and a real success after any stop still settles as success. A stop without end evidence escalates to the Lead once after 5 minutes; the escalation is persisted (`watchdog.escalation`) and is never end evidence.
-- **Retention and logical reclaim (T07).** The retention baseline (`retention.baseLeadStep`) and threshold (`retention.minLeadSteps`) are captured when a result is returned, so later settings changes are not retroactive; the Lead-step counter lives in the `counters` table (survives restart) and counts `step/end` on the tree root's session. A temporary delegation is reclaimed only when the latest result version was accepted or closed AND `leadSteps - baseLeadStep >= minLeadSteps`; acceptance/closure of an older version never applies to a newer result, and a new execution/result resets the baseline and requires a fresh review. Reclaim transitions the status to `reclaimed`, removes it from the `AgentControl status` list (the list reports `reclaimed_total`; a single `status`/`result` by delegation id still shows it with its native `child_session_id`, history and failure evidence), and never deletes the native session. Persistent agents are never auto-reclaimed; once settled they hold no capacity and stay resumable. Handoff (`waiting-lead`) never starts retention. A reviewed temporary result whose retention is still pending has the durable status `in-retention` (the UI groups it as 保留期内, and `retention.state` — `review-required` / `pending` / `satisfied` / `reclaimed` — is the finer-grained view field); a persistent acceptance stays `accepted-result` because it has no retention phase.
-- **Watchdog state is mostly in memory.** The alert, auto-stop request, wait kind, escalation and progress baseline are persisted on the delegation (`watchdog` block) at alert/check/progress-clearing time so restarts do not duplicate an alert or escalation; in-flight tool calls and active pauses are in-memory and reset after a restart. A restart also gates in-flight work behind T06 recovery (the Watchdog skips recovery-gated records), and an adopted live run is watched from its confirmation time with a fresh baseline, so pre-restart time is never treated as a stall.
-- **Third-party project proof (live-host risk).** Without a Lite delegation record, the same-project condition for a third-party member relies on a live member profile (`agents.get(member).session.header.cwd`). If the real host disposes the child before `subagent/end`, or exposes no session cwd, reconciliation reports the item skipped/unverified rather than writing. Verify live-host event ordering and profile availability in T09; T06 may add durable reconstruction.
-- **Claim-unknown retry.** The immediate recovery after an unknown claim write runs the safe return path once. If the board is still unreadable, `taskClaim.returnPending` stays true and a later T07 `triggerTerminalFailure` call (with `runId`) retries under a fresh token when the native state is readable. A restart does not retry it automatically: the failed delegation is terminal with `taskClaim.state: "unverified"` and recovery restores it as-is.
-- **Bounded reporting state.** In-memory bookkeeping is capped: `knownTaskMembers` keeps the newest 500 task-bound members, `reconciledTokens` 600, `blockedWorkReports` 300, `endSnapshots` 200, and `memberRunStarts` 500 (oldest evicted). Eviction only affects very old blocked-wake/duplicate-trigger protection; durable delegation facts and `taskReturns`/`taskBlocks` remain on records.
-- **Restart recovery relies on native facts that the installed host exposes only partially.** `listDescendants`, `agents.get`, the task board and `sessionPersistence.stat` are used; run ids and terminal run output come from the fake host's `liteSessionFacts` seam and are not available from the host's public API. Without run facts, a possibly-executed record is item-verified by the Lead instead of auto-restored. Live-host verification is T09/T10.
-- **Live-member adoption after a plugin-only reload (T09).** The role session of a still-live managed child lives on the Agent's own scope and in a process-wide WeakMap keyed by the Agent object; a reloaded plugin adopts it without duplicating the guard and revalidates it from the durable record / latest role facts. A graceful unload (`host.dispose()` in tests) runs the shutdown pass; a crash (`host.crash()` in tests) runs no cleanup at all. Cold resume of a **disposed Spawn child** while Lite is unloaded now fails closed through its Lite-owned preset, while a **Fork** child (which cannot carry one) remains a warned, still-blocking gap — see B1 in [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md). Waiting work is never handed to an unconstrained path: it stays frozen until the Lead confirms.
-- **Cold resume host boundary.** The installed `dsh-subagent` 0.4.0-rc.2 treats `startActivation({childId})` as *reserved-id creation* (`DUPLICATE_CHILD` when the session already exists) and resumes cold children through `sendMessage`/`restoreTarget`. The host adapter now uses `sendMessage` for cold resume and correlates the new execution through `subagent/start` (run + child session) and `subagent/end`; a late old end can never settle a newer execution. The fake host models the real `sendMessage` semantics (capacity rejection, inbox acceptance, start/end events). Live-host verification remains T09/T10.
-- The skill catalog still lists all host skills to the model; role limits are enforced on skill invocation and preloads (see Runtime enforcement). User `/name` invocation is host-native and not filtered.
-- Preload skills are injected with `agent.inject` at child creation; this is a plugin-authored context message, not a native preload API. Real-host delivery timing is unverified until T09/T10.
-- `Agent` role/model/thinking and trust behavior is verified against the fake host only; live DSH host verification remains T09/T10.
-- `needs-verification` is the durable state for unknown write outcomes; the recovery workflow is T06.
-
-## Tests
-
-`npm test` runs the Node 24 built-in test runner over `tests/*.test.js`. The suites drive the public tools registered through `apply(fakeCtx)` against a shared fake host (`tests/fake-host.js`) with controllable activations and settlement, interrupt acknowledgement separate from end evidence, `sendMessage` cold resume (capacity rejection, inbox acceptance, start/end events), turn conclusion, capacity per tree, storage failure injection and an in-flight write hold, per-agent tool restrictions and guards, role files, skills, a model catalog, session step events, root follow-ups, a controllable manual clock/scheduler, a fake native Teams board (per-tree boards, dependency readiness, claims/releases/edits/completes/reassigns with CAS errors, persistence-unknown write rules, update/list hooks, task change events, native `team_task_update`/`team_task_get` tools), a fake agent-preset registry (`register`/disposer, the recorded session preset, profile preset rows, and a fail-closed `NOT_RESUMABLE` cold resume for an unregistered preset), and a fork history boundary. Suites cover role discovery/trust/enforcement (T02), foreground waits, handoff/resume, cancel/stop races and end evidence, accept/close versioning, native start/end correlation (T03), per-tree FIFO/queueing, dependency waits, reminders/settings, freeze/unfreeze, queued Fork boundaries, foreground conversion and abort→stop, settlement/abort race, monotonic resume request ids, queue-write retry, Fork-origin cold resume, and failure notification (T04), T05 task binding/claim gating (claim success/conflict/persistence-unknown, claim write unknown with a failed follow-up read and pending-return retry, snapshot refresh, continuation revalidation), authorized-task-only board policy (including role/trust invalidation denying board completion), normal-end reminders and stale-openTasks replacement across executions, terminal-failure partial returns, third-party reconciliation, concurrent reassign/edit conflicts, persistence-unknown releases, late terminals, old-message/cold wake blocking, the T07 seam and stopReasons, and T06 delivery uncertainty and restart recovery (`tests/t06-recovery.test.js`, `t06-faults.test.js`, `t06-delivery.test.js`, `t06-capability.test.js`): four delivery states across prompts/messages/claims/notifications, reserved-child creation and restart classification (batch-confirmed unstarted, item-verified possibly-executed, restored terminal results/task returns/acceptance/retention), host-recovered live run adoption and finished-run restoration, interrupted creation/message/claim/result-write windows, frozen and cleared-payload handling, and capability snapshots with critical runtime loss and optional notices.
-
-T09 suites (`tests/t09-lifecycle.test.js`, `t09-compat.test.js`) cover: unload stops accepting before anything is released (refusing new delegations and continuations with `PLUGIN_STOPPING`, read-only actions still available), durable `plugin-stopped` freezing of queued/waiting work with the Lead confirmation path, a safe stop request for controllable Lite executions (durable `stopping`, ownership/capacity kept, interrupt ack never end evidence, never a T05 task return), third-party work never interrupted, repeated enable/disable/restart never duplicating tools/guards/routes/timers (and unload releasing all of them), live-child hard-constraint retention after unload (mask + agent-scoped guard, bypass denied, new native agents clean, re-enable adopts and narrows), a failed storage open / malformed record never overwriting data or replacing the native entry and surfacing the failure, cleanup's separate actions/blockers/native-preservation semantics (including `plugin-stopped` leftovers still blocking a full cleanup), the corrected Teams policy every member reads and its release on unload, graceful-unload vs crash distinction, and unload non-blocking behind a hung host call. `tests/b2-team-policy.test.js` covers the Teams policy override itself: corrected sentence for the Lead and every descendant, Teams-disabled and missing-`agentTeams` empty texts, an orphaned root rendering nothing, unload restoring the native section, no duplication across enable/disable/crash/restart cycles, and a drift guard against the installed native `TEAM_POLICY` source. `t09-compat.test.js` re-runs the version matrix with the installed host's own evaluator.
-
-T07 suites (`tests/t07-watchdog.test.js`, `t07-retention.test.js`) cover the 20-minute no-progress alert (19 vs 20), the 45-minute same-tool rule replacing (not adding to) the 20-minute rule, approval/user/teammate wait exclusions, alert-once plus reset after progress, the auto-stop default-off and the alert+10-minute+two-recheck gate (including a higher configured check count), cancellation by progress, execution replacement and insufficient monitoring evidence, stopping keeping capacity/ownership, the 5-minute stop escalation once (not end evidence) across a restart, a Watchdog-confirmed abnormal stop through the T05 task return seam, a Lead stop keeping task ownership, real success after a stop, settings defaults/validation/floors, Watchdog timer de-duplication and unload cleanup, recovery-gated and adopted executions, retention at 50 Lead steps (accept at 12, reclaim at 50, no accept stays active, 0 still needs review, config not retroactive, new result resets and needs a new acceptance, close path, restart durability), reclaimed records leaving the active view while keeping the native session/failure evidence, and persistent agents holding no slot and staying resumable.
-
-T10 (`tests/t10-acceptance.test.js` plus `tests/acceptance/`) is the acceptance gate: 30 scenarios (A01–A19, the walkthrough `W`, the failure branch `F`, cancellation/reassignment `C`, and the regression matrix `R1`–`R8`) execute the design acceptance matrix end to end on the fake host through the public seams only — the registered `Agent`/`AgentControl` definitions, the host ports, the two T08 routes and `client.js` evaluated under a fake module loader — and each scenario emits a machine-readable record (scenario id, host version/kind, client, tree, delegation/execution ids, task id + revision, observed native actions and side effects, pass/fail/unverified with a reason). A tool receipt is never the proof: assertions use fake-host facts. `npm run acceptance` runs the suite, aggregates `docs/acceptance/evidence.json` + `SCENARIOS.md`, re-runs the compatibility matrix, and fails when a scenario is missing/failing, an unverified part has no reason, the matrix mismatches, or the measured cost/runtime numbers drift from `docs/acceptance/cost.json` / `runtime.json` (`npm run measure:cost`, `npm run measure:runtime` regenerate them). Records contain no timestamps or machine-specific ids, so two runs are byte-identical.
-
-The fake host models durable per-record storage across close/reopen (including seeded invalid records rejected at open), a descendant catalog (`listDescendants`), per-child native run facts (`liteSessionFacts`: active/last run, stop reason, output text), restart holds (`holdNextStartResult`, `holdNextSend`, `holdNextSendResult`), a controllable notification failure (`failNextNotification`), skip-N write failures, provider add/remove events, Lead step events (`leadStep`), tool calls in flight (`startToolCall`/`finishToolCall`), `agent/paused`/`agent/resumed` waits (`pauseAgent`/`resumeAgent`), agent-scoped restrictions/guards/listeners that outlive a plugin unload, a system-prompt section/context registry, and an interrupt failure (`failNextInterrupt`). `host.dispose()` is a graceful plugin unload (runs cleanup effects, including the T09 shutdown pass); `host.crash()` is process death (registrations vanish, no cleanup effect runs, durable store and native facts survive); `restart(host)` in `tests/support.js` crashes and re-applies the plugin over the same store and native state, so T06/T07 keep their crash-recovery semantics. T04's wait-reminder tests now distinguish wait reminders from Watchdog notices (the fake host's holder execution is genuinely stalled and alerts after 20 minutes).
+[contributors-shield]: https://img.shields.io/github/contributors/binggan23/dsh-subagent-lite.svg?style=flat-square
+[contributors-url]: https://github.com/binggan23/dsh-subagent-lite/graphs/contributors
+[forks-shield]: https://img.shields.io/github/forks/binggan23/dsh-subagent-lite.svg?style=flat-square
+[forks-url]: https://github.com/binggan23/dsh-subagent-lite/network/members
+[stars-shield]: https://img.shields.io/github/stars/binggan23/dsh-subagent-lite.svg?style=flat-square
+[stars-url]: https://github.com/binggan23/dsh-subagent-lite/stargazers
+[issues-shield]: https://img.shields.io/github/issues/binggan23/dsh-subagent-lite.svg?style=flat-square
+[issues-url]: https://github.com/binggan23/dsh-subagent-lite/issues
+[check-shield]: https://github.com/binggan23/dsh-subagent-lite/actions/workflows/check.yml/badge.svg?branch=dev
+[check-url]: https://github.com/binggan23/dsh-subagent-lite/actions/workflows/check.yml

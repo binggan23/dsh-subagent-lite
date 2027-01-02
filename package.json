@@ -20,7 +20,9 @@
     "scripts",
     "docs",
     "icon.svg",
-    "README.md"
+    "assets",
+    "README.md",
+    "README.zh-CN.md"
   ],
   "scripts": {
     "test": "node --test \"tests/*.test.js\"",

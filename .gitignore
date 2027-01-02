@@ -1,0 +1,33 @@
+# Docs policy — `main` ships user-facing docs only.
+#
+# Everything under docs/ stays on `dev`. The one exception is the plugin
+# detail page, which `locale/*.json` points at and DSH renders in the plugin
+# list, so it is a release artifact and must ship.
+#
+# `/docs/*` excludes every direct child (files and subdirectories) but not
+# docs/ itself, so the negation below can re-include one file. A rule like
+# `docs/**` would exclude the directory too and the negation would not work.
+/docs/*
+!/docs/DETAIL.md
+
+# Local notes and scratch state
+.notes/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+.vscode/
+
+# Installed dependencies and build output
+node_modules/
+dist/
+coverage/
+*.tgz
+
+# Runtime state a local run leaves behind
+*.log
+.dsh-local/
+tmp/
