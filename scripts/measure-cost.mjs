@@ -338,9 +338,18 @@ async function main(argv) {
     return 1
   }
   const committed = JSON.parse(readFileSync(JSON_PATH, 'utf8'))
-  if (JSON.stringify(committed) !== JSON.stringify(data)) {
-    process.stderr.write('measure-cost: measured numbers differ from docs/acceptance/cost.json; re-run with --write and review the diff\n')
+  // Compare the MEASUREMENTS only. `method.estimator` names which estimator was
+  // available in this environment (the installed host's, or the documented
+  // fallback), so a bare checkout and a developer machine would otherwise
+  // report a drift when every measured number is identical.
+  const normalized = withoutProvenance(data)
+  const expected = withoutProvenance(committed)
+  if (JSON.stringify(expected) !== JSON.stringify(normalized)) {
+    process.stderr.write(`measure-cost: measured numbers differ from docs/acceptance/cost.json; re-run with --write and review the diff\n`)
     return 1
+  }
+  if (committed?.method?.estimator !== data?.method?.estimator) {
+    process.stdout.write(`measure-cost: estimator provenance differs (committed: ${committed?.method?.estimator}; here: ${data?.method?.estimator}) — not a drift\n`)
   }
   const checks = data.checks
   const failed = Object.entries(checks).filter(([, ok]) => ok !== true)
@@ -350,6 +359,19 @@ async function main(argv) {
   }
   process.stdout.write(`measure-cost: measured numbers match cost.json; ${Object.keys(checks).length} checks pass\n`)
   return 0
+}
+
+/**
+ * Drop environment-provenance fields so two runs in different environments
+ * compare on their measurements alone.
+ * @param {object} data - a cost document.
+ * @returns {object} a copy without `method.estimator`.
+ */
+function withoutProvenance(data) {
+  if (data === null || typeof data !== 'object') return data
+  const copy = JSON.parse(JSON.stringify(data))
+  if (copy.method !== undefined && copy.method !== null) delete copy.method.estimator
+  return copy
 }
 
 const invokedDirectly = process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
