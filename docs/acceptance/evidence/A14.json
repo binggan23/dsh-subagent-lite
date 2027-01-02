@@ -1,0 +1,72 @@
+{
+  "scenario": "A14",
+  "title": "Auto-stop: progress/execution change cancels the gate; stop needs alert + 10 min + two rechecks; no return before confirmation; a real success after a stop request counts as success",
+  "group": "acceptance",
+  "source": "A14 / Q68–69",
+  "pass_condition": "No stop on an old alert or a replaced execution; the stop is requested only after the gate; task ownership is untouched while stopping; completed end settles as success",
+  "host": {
+    "dsh": "0.4.0-rc.2",
+    "kind": "installed-0.4x",
+    "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+    "detected": "0.4.0-rc.2"
+  },
+  "client": "none",
+  "fake_host": true,
+  "tree": "root-1",
+  "delegations": [
+    "d-1"
+  ],
+  "executions": [
+    "r-1-1"
+  ],
+  "tasks": [],
+  "native_actions": [
+    {
+      "action": "watchdog-stop",
+      "detail": {
+        "requestedBy": "watchdog",
+        "task_returns": 0
+      }
+    },
+    {
+      "action": "host-facts",
+      "detail": {
+        "start_calls": 1,
+        "continuation_sends": 0,
+        "cold_resumes": 0,
+        "interrupts": 0,
+        "activations": 1,
+        "task_updates": [
+          {
+            "action": "claim",
+            "task_id": "task-1",
+            "ok": true
+          }
+        ],
+        "notifications": 2,
+        "agents_created": 2,
+        "storage_writes": 12,
+        "business_side_effects": {
+          "writes": 0,
+          "commands": 0,
+          "businessCalls": 0,
+          "skillCalls": 0
+        },
+        "routes": [
+          "/api/subagent-lite/state",
+          "/api/subagent-lite/action"
+        ],
+        "timers_pending": 0
+      }
+    }
+  ],
+  "observed": [
+    "progress after the alert prevented any stop",
+    "an old alert never stopped a replacement execution",
+    "stop requested only after 10 minutes and two rechecks; no return or reassignment before end evidence",
+    "a real completion settled as success"
+  ],
+  "unverified": [],
+  "status": "pass",
+  "reason": "all documented pass conditions verified on the fake host"
+}

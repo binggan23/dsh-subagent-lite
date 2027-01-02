@@ -1,0 +1,99 @@
+{
+  "scenario": "F",
+  "title": "Failure branch: terminal failure returns tasks item by item, the failed child session stays inspectable, close records the real failure and never rewrites it as success",
+  "group": "failure-branch",
+  "source": "issue #11 acceptance criteria 2 / user stories 56–60",
+  "pass_condition": "The return list matches the board item by item; the failure diagnostic and child session survive; close is unavailable for a successful result and, for a failure, keeps outcome=failure with no board write; the failure never becomes a success",
+  "host": {
+    "dsh": "0.4.0-rc.2",
+    "kind": "installed-0.4x",
+    "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+    "detected": "0.4.0-rc.2"
+  },
+  "client": "none",
+  "fake_host": true,
+  "tree": "root-1",
+  "delegations": [
+    "d-1"
+  ],
+  "executions": [
+    "r-1-1"
+  ],
+  "tasks": [
+    {
+      "task_id": "task-1",
+      "revision": 2
+    }
+  ],
+  "native_actions": [
+    {
+      "action": "task-return",
+      "detail": {
+        "task": "task-1",
+        "outcome": "returned"
+      }
+    },
+    {
+      "action": "catalog",
+      "detail": {
+        "child": "session-1",
+        "present": true
+      }
+    },
+    {
+      "action": "close",
+      "detail": {
+        "delegation": "d-1",
+        "board_writes": 0
+      }
+    },
+    {
+      "action": "host-facts",
+      "detail": {
+        "start_calls": 1,
+        "continuation_sends": 0,
+        "cold_resumes": 0,
+        "interrupts": 0,
+        "activations": 1,
+        "task_updates": [
+          {
+            "action": "claim",
+            "task_id": "task-1",
+            "ok": true
+          },
+          {
+            "action": "release",
+            "task_id": "task-1",
+            "ok": true
+          }
+        ],
+        "notifications": 1,
+        "agents_created": 2,
+        "storage_writes": 9,
+        "business_side_effects": {
+          "writes": 0,
+          "commands": 0,
+          "businessCalls": 0,
+          "skillCalls": 0
+        },
+        "routes": [
+          "/api/subagent-lite/state",
+          "/api/subagent-lite/action"
+        ],
+        "timers_pending": 0
+      }
+    }
+  ],
+  "observed": [
+    "the terminal failure returned the task item by item and kept the real diagnostic",
+    "the failed session stays inspectable with its real diagnostic",
+    "close preserved the failure evidence and performed no board mutation",
+    "a success cannot be closed and a closed failure cannot be accepted as a success"
+  ],
+  "unverified": [],
+  "status": "pass",
+  "reason": "all documented pass conditions verified on the fake host",
+  "child_sessions": [
+    "session-1"
+  ]
+}

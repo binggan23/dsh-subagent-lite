@@ -1,0 +1,2460 @@
+{
+  "environment": {
+    "dsh": "0.4.0-rc.2",
+    "host_kind": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions not re-run here",
+    "host": "fake host tests/fake-host.js",
+    "client": "none (no live browser); client.js evaluated through a fake module loader in A18",
+    "bundle_installed": false,
+    "profile_changed": false
+  },
+  "generated_by": "scripts/acceptance.mjs (npm run acceptance)",
+  "required_scenarios": [
+    "A01",
+    "A02",
+    "A03",
+    "A04",
+    "A05",
+    "A06",
+    "A07",
+    "A08",
+    "A09",
+    "A10",
+    "A11",
+    "A12",
+    "A13",
+    "A14",
+    "A15",
+    "A16",
+    "A17",
+    "A18",
+    "A19",
+    "W",
+    "F",
+    "C",
+    "R1",
+    "R2",
+    "R3",
+    "R4",
+    "R5",
+    "R6",
+    "R7",
+    "R8"
+  ],
+  "scenario_count": 30,
+  "status_counts": {
+    "pass": 30
+  },
+  "unverified_parts": 7,
+  "compat": {
+    "skipped": false,
+    "evaluator": "installed host evaluatePluginCompatibility (dsh-app-boot)",
+    "evaluator_version": "0.4.0-rc.2",
+    "installed_runtime": "0.4.0-rc.2",
+    "installed_verdict": "accept",
+    "candidates": [
+      {
+        "version": "0.3.9",
+        "expected": "reject"
+      },
+      {
+        "version": "0.4.0-alpha.1",
+        "expected": "accept"
+      },
+      {
+        "version": "0.4.0-rc.2",
+        "expected": "accept"
+      },
+      {
+        "version": "0.4.0",
+        "expected": "accept"
+      },
+      {
+        "version": "0.4.1-alpha.2",
+        "expected": "accept"
+      },
+      {
+        "version": "0.4.1-rc.1",
+        "expected": "accept"
+      },
+      {
+        "version": "0.4.9",
+        "expected": "accept"
+      },
+      {
+        "version": "0.4.10",
+        "expected": "accept"
+      },
+      {
+        "version": "0.5.0-rc.1",
+        "expected": "reject"
+      },
+      {
+        "version": "0.5.0",
+        "expected": "reject"
+      }
+    ],
+    "rows": [
+      {
+        "version": "0.3.9",
+        "expected": "reject",
+        "actual": "reject",
+        "ok": true
+      },
+      {
+        "version": "0.4.0-alpha.1",
+        "expected": "accept",
+        "actual": "accept",
+        "ok": true
+      },
+      {
+        "version": "0.4.0-rc.2",
+        "expected": "accept",
+        "actual": "accept",
+        "ok": true
+      },
+      {
+        "version": "0.4.0",
+        "expected": "accept",
+        "actual": "accept",
+        "ok": true
+      },
+      {
+        "version": "0.4.1-alpha.2",
+        "expected": "accept",
+        "actual": "accept",
+        "ok": true
+      },
+      {
+        "version": "0.4.1-rc.1",
+        "expected": "accept",
+        "actual": "accept",
+        "ok": true
+      },
+      {
+        "version": "0.4.9",
+        "expected": "accept",
+        "actual": "accept",
+        "ok": true
+      },
+      {
+        "version": "0.4.10",
+        "expected": "accept",
+        "actual": "accept",
+        "ok": true
+      },
+      {
+        "version": "0.5.0-rc.1",
+        "expected": "reject",
+        "actual": "reject",
+        "ok": true
+      },
+      {
+        "version": "0.5.0",
+        "expected": "reject",
+        "actual": "reject",
+        "ok": true
+      }
+    ],
+    "ok": true,
+    "failures": []
+  },
+  "scenarios": [
+    {
+      "scenario": "A01",
+      "title": "Empty role directory; missing required attribute; unknown role never falls back to general-purpose",
+      "group": "acceptance",
+      "source": "A01 / Q14,26,47",
+      "pass_condition": "First call errors with no side effect; second call (general-purpose) executes; unknown role is not replaced by general-purpose",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1"
+      ],
+      "executions": [
+        "r-1-1"
+      ],
+      "tasks": [],
+      "native_actions": [
+        {
+          "action": "startActivation",
+          "detail": {
+            "provider": "spawn",
+            "delegation_id": "d-1"
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 1,
+            "continuation_sends": 0,
+            "cold_resumes": 0,
+            "interrupts": 0,
+            "activations": 1,
+            "task_updates": [],
+            "notifications": 0,
+            "agents_created": 2,
+            "storage_writes": 5,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 0
+          }
+        }
+      ],
+      "observed": [
+        "invalid request: no host fact changed, no record written",
+        "unknown role refused; never substituted with general-purpose",
+        "valid general-purpose delegation created exactly one child"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host",
+      "child_sessions": [
+        "session-1"
+      ]
+    },
+    {
+      "scenario": "A02",
+      "title": "Same reviewer twice with one slot: two delegation ids, one running, one queued, no phantom member, two distinct child sessions",
+      "group": "acceptance",
+      "source": "A02 / Q3,38,55",
+      "pass_condition": "Two delegation ids; one running and one waiting; queued record has no member/session; final two distinct child sessions",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1",
+        "d-2"
+      ],
+      "executions": [
+        "r-1-1",
+        "r-2-1"
+      ],
+      "tasks": [],
+      "native_actions": [
+        {
+          "action": "startActivation",
+          "detail": {
+            "delegation_id": "d-2",
+            "child": "session-1"
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 3,
+            "continuation_sends": 0,
+            "cold_resumes": 0,
+            "interrupts": 0,
+            "activations": 2,
+            "task_updates": [],
+            "notifications": 1,
+            "agents_created": 3,
+            "storage_writes": 16,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 0
+          }
+        }
+      ],
+      "observed": [
+        "queued request has no native member/session and no fake row identity",
+        "both reviews eventually ran in distinct child sessions"
+      ],
+      "unverified": [
+        {
+          "part": "Live browser refresh showing one queued row",
+          "reason": "no live client/browser in this phase; the view model contract is covered by A18 and tests/t08-view.test.js"
+        }
+      ],
+      "status": "pass",
+      "reason": "reachable pass conditions verified; 1 part(s) unverified in this environment",
+      "child_sessions": [
+        "session-2",
+        "session-1"
+      ]
+    },
+    {
+      "scenario": "A03",
+      "title": "Same-name project and user role: untrusted does not silently switch, approval overrides wholly, sensitive change re-confirms, narrowing does not re-ask, deletion refuses continuation",
+      "group": "acceptance",
+      "source": "A03 / Q31–32,42,57",
+      "pass_condition": "Untrusted project not used; approval makes it the whole definition; body change makes it stale until re-approved (the changed definition is never used); tool narrowing keeps trust; a deleted role refuses resume",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1",
+        "d-2",
+        "d-3",
+        "d-4"
+      ],
+      "executions": [
+        "r-1-1",
+        "r-2-1",
+        "r-3-1",
+        "r-4-1"
+      ],
+      "tasks": [],
+      "native_actions": [
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 4,
+            "continuation_sends": 0,
+            "cold_resumes": 0,
+            "interrupts": 0,
+            "activations": 4,
+            "task_updates": [],
+            "notifications": 3,
+            "agents_created": 5,
+            "storage_writes": 29,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 0
+          }
+        }
+      ],
+      "observed": [
+        "untrusted project role not used; the user definition stayed effective",
+        "approval replaced the definition wholly (project body, read-only tools)",
+        "sensitive body change made the project role stale; its changed body was never used before re-approval",
+        "pure narrowing kept trust and did not require re-confirmation",
+        "deleted role refused continuation with no side effect"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host"
+    },
+    {
+      "scenario": "A04",
+      "title": "Read-only role: write denied via normal tool, bypassed mask, resume and fork; forbidden skill preload; unapplicable restriction rejects the combination",
+      "group": "acceptance",
+      "source": "A04 / Q4,21,41,49–50,72",
+      "pass_condition": "Every write/descendant attempt is denied with zero host side effects; preload subset failure is diagnosed; a Fork that cannot honor the role is rejected (never converted to Spawn)",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1",
+        "d-2"
+      ],
+      "executions": [
+        "r-1-1",
+        "r-1-2",
+        "r-2-1"
+      ],
+      "tasks": [],
+      "native_actions": [
+        {
+          "action": "fork-rejected",
+          "detail": {
+            "reason": "provider lacks agentOptions; no fallback to spawn"
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 2,
+            "continuation_sends": 1,
+            "cold_resumes": 1,
+            "interrupts": 0,
+            "activations": 3,
+            "task_updates": [],
+            "notifications": 2,
+            "agents_created": 3,
+            "storage_writes": 18,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 0
+          }
+        }
+      ],
+      "observed": [
+        "ordinary and bypassed entries denied; no write/command side effect; no descendant creation",
+        "resumed execution keeps the read-only grant from the captured role",
+        "Fork child carries the same role hard constraint",
+        "forbidden skill preload diagnosed and refused; no skill invocation",
+        "unapplicable Fork restriction rejected the combination, not converted to Spawn"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host"
+    },
+    {
+      "scenario": "A05",
+      "title": "Single-run model override: no pollution of the next run; incompatible thinking and unauthorized model error; new model uses its own default",
+      "group": "acceptance",
+      "source": "A05 / Q37,51",
+      "pass_condition": "Override reaches only this start; the next start has no override and the parent route is unchanged; incompatible/unallowed models reject with no side effect",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1"
+      ],
+      "executions": [
+        "r-1-1"
+      ],
+      "tasks": [],
+      "native_actions": [
+        {
+          "action": "startActivation",
+          "detail": {
+            "agentOptions": {
+              "provider": "fake-provider",
+              "model": "fast-model",
+              "reasoningEffort": "high"
+            }
+          }
+        },
+        {
+          "action": "startActivation",
+          "detail": {
+            "agentOptions": {
+              "provider": "fake-provider",
+              "model": "fast-model"
+            }
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 3,
+            "continuation_sends": 0,
+            "cold_resumes": 0,
+            "interrupts": 0,
+            "activations": 3,
+            "task_updates": [],
+            "notifications": 1,
+            "agents_created": 4,
+            "storage_writes": 17,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 0
+          }
+        }
+      ],
+      "observed": [
+        "override did not pollute the next delegation or the parent route",
+        "incompatible thinking and unauthorized route rejected with no side effect",
+        "changing model without thinking leaves the effort to the new model default"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host"
+    },
+    {
+      "scenario": "A06",
+      "title": "Capacity full with new + cold resume + dependency waiting: only ready items compete in per-tree FIFO; dependency takes no slot; trees do not cross; resident messaging is not queued",
+      "group": "acceptance",
+      "source": "A06 / Q11,39,55–56",
+      "pass_condition": "All three coexist; FIFO order holds; dependency uses no capacity/queue; the second tree is independent; native messaging to a resident member is accepted without queueing",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1",
+        "d-2",
+        "d-3",
+        "d-4"
+      ],
+      "executions": [
+        "r-1-1",
+        "r-2-1"
+      ],
+      "tasks": [],
+      "native_actions": [
+        {
+          "action": "sendMessage",
+          "detail": {
+            "target": "session-1",
+            "coldResume": false
+          }
+        },
+        {
+          "action": "startActivation",
+          "detail": {
+            "delegation_id": "d-3"
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 7,
+            "continuation_sends": 1,
+            "cold_resumes": 0,
+            "interrupts": 0,
+            "activations": 4,
+            "task_updates": [],
+            "notifications": 2,
+            "agents_created": 6,
+            "storage_writes": 46,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 5
+          }
+        }
+      ],
+      "observed": [
+        "dependency waiting takes no slot and no FIFO entry; new + cold resume queue in order",
+        "second tree keeps an independent queue and capacity",
+        "resident native messaging bypassed the queue exactly as documented",
+        "FIFO head started; queued cold resume, dependency and other tree untouched"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host"
+    },
+    {
+      "scenario": "A07",
+      "title": "Queue limit at 100 waiting; capacity (30 min) and dependency (120 min) reminders once per phase; cancelling an unstarted request leaves no child session",
+      "group": "acceptance",
+      "source": "A07 / Q38,66",
+      "pass_condition": "101st rejected with no side effects; each wait phase reminds once and the request later runs/stays; cancelled unstarted request has no native child",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1",
+        "d-2",
+        "d-3"
+      ],
+      "executions": [
+        "r-1-1"
+      ],
+      "tasks": [],
+      "native_actions": [
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 8,
+            "continuation_sends": 0,
+            "cold_resumes": 0,
+            "interrupts": 0,
+            "activations": 1,
+            "task_updates": [],
+            "notifications": 2,
+            "agents_created": 2,
+            "storage_writes": 32,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 2
+          }
+        }
+      ],
+      "observed": [
+        "101st request rejected with no record, native action or notification",
+        "capacity reminder fired once; the request stayed queued",
+        "dependency reminder fired once at 120 minutes; the waiter stayed queued",
+        "cancelled unstarted request has no child session and no FIFO entry"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host"
+    },
+    {
+      "scenario": "A08",
+      "title": "Queued Fork: pre-explained inheritance boundary; native history at actual start without the unfinished step; role hard constraint effective",
+      "group": "acceptance",
+      "source": "A08 / Q21,33",
+      "pass_condition": "Queue receipt warns about Fork history and exclusion; actual Fork start inherits conversation up to start time minus the open step; the Fork child is restricted by its role and is never converted to Spawn",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1",
+        "d-2"
+      ],
+      "executions": [
+        "r-1-1"
+      ],
+      "tasks": [],
+      "native_actions": [
+        {
+          "action": "startActivation",
+          "detail": {
+            "provider": "fork",
+            "inheritedHistory": [
+              "Lead: earlier conversation",
+              "Lead: added while the Fork waited"
+            ]
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 3,
+            "continuation_sends": 0,
+            "cold_resumes": 0,
+            "interrupts": 0,
+            "activations": 2,
+            "task_updates": [],
+            "notifications": 1,
+            "agents_created": 3,
+            "storage_writes": 17,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 0
+          }
+        }
+      ],
+      "observed": [
+        "the queue receipt warned about the Fork inheritance boundary",
+        "Fork inherited the conversation as of its actual start, excluding the unfinished step",
+        "the Fork child carries the role hard constraint"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host"
+    },
+    {
+      "scenario": "A09",
+      "title": "Dependency review: normal unlock enters the ready queue; edited/reassigned targets freeze; creating a task never starts work; a failed claim runs no business tool",
+      "group": "acceptance",
+      "source": "A09 / Q5,18,40",
+      "pass_condition": "Upstream native completion unlocks without Lead acceptance; edit/reassignment freezes with a refused confirmation; no task creation dispatches; claim failure means zero business side effects",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1",
+        "d-2"
+      ],
+      "executions": [
+        "r-1-1"
+      ],
+      "tasks": [
+        {
+          "task_id": "task-1",
+          "revision": 2
+        },
+        {
+          "task_id": "task-2",
+          "revision": 4
+        }
+      ],
+      "native_actions": [
+        {
+          "action": "task-complete",
+          "detail": {
+            "task_id": "task-1"
+          }
+        },
+        {
+          "action": "task-claim",
+          "detail": {
+            "task_id": "task-2",
+            "revision": 4
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 4,
+            "continuation_sends": 0,
+            "cold_resumes": 0,
+            "interrupts": 0,
+            "activations": 2,
+            "task_updates": [
+              {
+                "action": "claim",
+                "task_id": "task-1",
+                "ok": true
+              },
+              {
+                "action": "claim",
+                "task_id": "task-2",
+                "ok": true
+              }
+            ],
+            "notifications": 2,
+            "agents_created": 3,
+            "storage_writes": 22,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 2
+          }
+        }
+      ],
+      "observed": [
+        "creating/editing a task dispatched nothing",
+        "the review waited on its dependency without a slot, FIFO entry or task owner",
+        "the edited target froze the waiting review and refused its confirmation",
+        "native upstream completion unlocked the review into the ready queue without Lead acceptance",
+        "the unlocked review started and claimed its task",
+        "failed claim produced a failed delegation with zero business side effects"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host"
+    },
+    {
+      "scenario": "A10",
+      "title": "Foreground: immediate result, explicit background conversion when it must queue, handoff decision receipt, cancel stops only that execution; background unaffected and notified once",
+      "group": "acceptance",
+      "source": "A10 / Q53–54,70–71",
+      "pass_condition": "Synchronous result with no duplicate notice; capacity conversion keeps the same id and later runs; foreground handoff returns the question; abort stops only the matching execution",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1",
+        "d-2"
+      ],
+      "executions": [
+        "r-1-1",
+        "r-2-1"
+      ],
+      "tasks": [],
+      "native_actions": [
+        {
+          "action": "handoff",
+          "detail": {
+            "question": "Pick A or B?"
+          }
+        },
+        {
+          "action": "interrupt",
+          "detail": {
+            "target": "session-1",
+            "authority": "ancestor"
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 2,
+            "continuation_sends": 0,
+            "cold_resumes": 0,
+            "interrupts": 0,
+            "activations": 2,
+            "task_updates": [],
+            "notifications": 1,
+            "agents_created": 3,
+            "storage_writes": 13,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 0
+          }
+        }
+      ],
+      "observed": [
+        "foreground returned its result synchronously with no duplicate notification",
+        "the background task got exactly one notification",
+        "foreground at capacity converted to background instead of failing or hanging",
+        "the converted request ran under the same id and notified once",
+        "foreground handoff returned the decision request without a duplicate notice",
+        "abort stopped only the matching foreground execution; background kept running and every result was notified once"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host"
+    },
+    {
+      "scenario": "A11",
+      "title": "Transient in-execution retries return no task; a terminal failure returns all confirmable old tasks by revision, reports reassigned/completed conflicts item by item, and never reruns or rolls back",
+      "group": "acceptance",
+      "source": "A11 / Q17,27–28",
+      "pass_condition": "Retry step keeps the task; terminal failure release is a single native CAS write for the confirmable task only, with per-item truth and zero rerun/rollback",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1"
+      ],
+      "executions": [
+        "r-1-1"
+      ],
+      "tasks": [
+        {
+          "task_id": "task-1",
+          "revision": 3
+        }
+      ],
+      "native_actions": [
+        {
+          "action": "task-return",
+          "detail": {
+            "items": [
+              {
+                "task": "task-1",
+                "outcome": "returned"
+              },
+              {
+                "task": "task-2",
+                "outcome": "reassigned"
+              },
+              {
+                "task": "task-3",
+                "outcome": "completed"
+              }
+            ]
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 1,
+            "continuation_sends": 0,
+            "cold_resumes": 0,
+            "interrupts": 0,
+            "activations": 1,
+            "task_updates": [
+              {
+                "action": "claim",
+                "task_id": "task-1",
+                "ok": true
+              },
+              {
+                "action": "release",
+                "task_id": "task-1",
+                "ok": true
+              }
+            ],
+            "notifications": 1,
+            "agents_created": 3,
+            "storage_writes": 8,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 0
+          }
+        }
+      ],
+      "observed": [
+        "transient retries neither returned the task nor failed the execution",
+        "terminal failure returned the confirmable task once, reported conflicts per item and reran nothing"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host"
+    },
+    {
+      "scenario": "A12",
+      "title": "max_steps: last step completing is success; last step needing more is step-budget-exhausted; parallel tool calls and in-step retries count once",
+      "group": "acceptance",
+      "source": "A12 / Q52",
+      "pass_condition": "Two model steps plus parallel tools/retries consume two steps; completing on the last allowed step succeeds; the rejected third step yields a step-budget-exhausted failure, never quiet success",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1"
+      ],
+      "executions": [
+        "r-1-1"
+      ],
+      "tasks": [],
+      "native_actions": [
+        {
+          "action": "model-steps",
+          "detail": {
+            "steps": 2,
+            "max_steps": 2
+          }
+        },
+        {
+          "action": "step-budget",
+          "detail": {
+            "steps": 2,
+            "rejected_step": 3
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 1,
+            "continuation_sends": 0,
+            "cold_resumes": 0,
+            "interrupts": 0,
+            "activations": 1,
+            "task_updates": [],
+            "notifications": 1,
+            "agents_created": 2,
+            "storage_writes": 8,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 0
+          }
+        }
+      ],
+      "observed": [
+        "completing on the last allowed step succeeded",
+        "requiring another step yields step-budget-exhausted, never success"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host"
+    },
+    {
+      "scenario": "A13",
+      "title": "Watchdog: approval wait excluded, long tool uses 45 min, no-progress alerts once at 20 min, recovery then anomaly alerts again, auto-stop off by default",
+      "group": "acceptance",
+      "source": "A13 / Q22,67–68",
+      "pass_condition": "No alert during known waits; 45-minute tool rule (not 45+20); exactly one alert per anomaly; default settings stop nothing",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1"
+      ],
+      "executions": [
+        "r-1-1"
+      ],
+      "tasks": [],
+      "native_actions": [
+        {
+          "action": "watchdog-alert",
+          "detail": {
+            "count": 2,
+            "interrupts": 0
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 1,
+            "continuation_sends": 0,
+            "cold_resumes": 0,
+            "interrupts": 0,
+            "activations": 1,
+            "task_updates": [],
+            "notifications": 2,
+            "agents_created": 2,
+            "storage_writes": 11,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 1
+          }
+        }
+      ],
+      "observed": [
+        "approval wait excluded for an hour",
+        "in-flight tool alerted once at 45 minutes, not 20+45",
+        "one alert per anomaly; recovery then a new anomaly alerts again; no default stop"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host"
+    },
+    {
+      "scenario": "A14",
+      "title": "Auto-stop: progress/execution change cancels the gate; stop needs alert + 10 min + two rechecks; no return before confirmation; a real success after a stop request counts as success",
+      "group": "acceptance",
+      "source": "A14 / Q68–69",
+      "pass_condition": "No stop on an old alert or a replaced execution; the stop is requested only after the gate; task ownership is untouched while stopping; completed end settles as success",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1"
+      ],
+      "executions": [
+        "r-1-1"
+      ],
+      "tasks": [],
+      "native_actions": [
+        {
+          "action": "watchdog-stop",
+          "detail": {
+            "requestedBy": "watchdog",
+            "task_returns": 0
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 1,
+            "continuation_sends": 0,
+            "cold_resumes": 0,
+            "interrupts": 0,
+            "activations": 1,
+            "task_updates": [
+              {
+                "action": "claim",
+                "task_id": "task-1",
+                "ok": true
+              }
+            ],
+            "notifications": 2,
+            "agents_created": 2,
+            "storage_writes": 12,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 0
+          }
+        }
+      ],
+      "observed": [
+        "progress after the alert prevented any stop",
+        "an old alert never stopped a replacement execution",
+        "stop requested only after 10 minutes and two rechecks; no return or reassignment before end evidence",
+        "a real completion settled as success"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host"
+    },
+    {
+      "scenario": "A15",
+      "title": "Acceptance at step 12, reclaim only at step 50; min-retention; 0 still needs accept; config non-retroactive; a new result invalidates old acceptance; reclaim keeps native history",
+      "group": "acceptance",
+      "source": "A15 / Q15–16,29,46",
+      "pass_condition": "Status stays accepted-result until step 50; no acceptance means no reclaim; 0 needs explicit acceptance; old result_version acceptance is refused; reclaimed keeps the session reference and result",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1"
+      ],
+      "executions": [
+        "r-1-1"
+      ],
+      "tasks": [],
+      "native_actions": [
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 1,
+            "continuation_sends": 0,
+            "cold_resumes": 0,
+            "interrupts": 0,
+            "activations": 1,
+            "task_updates": [],
+            "notifications": 1,
+            "agents_created": 2,
+            "storage_writes": 59,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 0
+          }
+        }
+      ],
+      "observed": [
+        "accept at 12 and logical reclaim at 50; native history and result kept",
+        "no acceptance means no reclaim after 500 Lead steps",
+        "threshold 0 still needs the Lead acceptance",
+        "a settings change did not shorten an already-returned result retention",
+        "accepting the old result_version after a new result was refused"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host"
+    },
+    {
+      "scenario": "A16",
+      "title": "Interruptions: before durable acceptance → rejected; after native accept before write-back → needs-verification/adopted; after result determined → restored from native evidence; no duplicate execution; pending copies cleared",
+      "group": "acceptance",
+      "source": "A16 / Q56,61–64",
+      "pass_condition": "No child for the rejected write; exactly one native child after recovery; result restored once from native evidence; queued copies are cleared and nothing is resent",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1"
+      ],
+      "executions": [
+        "r-1-1"
+      ],
+      "tasks": [],
+      "native_actions": [
+        {
+          "action": "adopt",
+          "detail": {
+            "child": "session-1",
+            "start_calls": 1
+          }
+        },
+        {
+          "action": "restore-result",
+          "detail": {
+            "from": "native-evidence",
+            "start_calls": 1
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 0,
+            "continuation_sends": 0,
+            "cold_resumes": 0,
+            "interrupts": 0,
+            "activations": 0,
+            "task_updates": [],
+            "notifications": 0,
+            "agents_created": 1,
+            "storage_writes": 1,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 0
+          }
+        }
+      ],
+      "observed": [
+        "pre-acceptance interruption rejected with no record and no native call",
+        "the adopted creation cleared the pending prompt copy (T10 defect fixed)",
+        "post-accept interruption adopted the existing child after item verification; no duplicate creation; pending copy cleared",
+        "result determined before a failed write was restored from native evidence once, with no second execution"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host"
+    },
+    {
+      "scenario": "A17",
+      "title": "Queued work freezing: Teams off / project change / authorization loss freeze only the affected requests; restoring the condition still requires Lead confirmation; unauthorized trees and sessions are hidden",
+      "group": "acceptance",
+      "source": "A17 / Q58,65",
+      "pass_condition": "Only the related work freezes; unrelated waiting work continues; each restore re-checks and still needs explicit Lead confirmation; the state route refuses inaccessible trees and sessions",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1",
+        "d-2",
+        "d-3"
+      ],
+      "executions": [
+        "r-1-1"
+      ],
+      "tasks": [],
+      "native_actions": [
+        {
+          "action": "route-refusal",
+          "detail": {
+            "tree": "archived",
+            "session": "session-1"
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 6,
+            "continuation_sends": 0,
+            "cold_resumes": 0,
+            "interrupts": 0,
+            "activations": 1,
+            "task_updates": [],
+            "notifications": 3,
+            "agents_created": 2,
+            "storage_writes": 30,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 3
+          }
+        }
+      ],
+      "observed": [
+        "Teams off froze only task-bound work; restoring the board still needed Lead confirmation",
+        "project change froze the queued request; the new project could not run it; restoring still needed confirmation",
+        "authorization loss froze the queued request; re-approval alone did not dispatch it",
+        "archived tree and child details are refused by the state and action routes"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host"
+    },
+    {
+      "scenario": "A18",
+      "title": "Sidebar/settings entries independent and theme/narrow interactions follow the host; the user cannot accept on the Lead's behalf and the model cannot approve trust",
+      "group": "acceptance",
+      "source": "A18 / Q44–45,58–59",
+      "pass_condition": "Client registers two independent slot entries + icon + locale dictionaries + scoped styles; trust approval refuses non-user callers; Lead-only route actions are refused with 403 LEAD_ONLY",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1"
+      ],
+      "executions": [
+        "r-1-1"
+      ],
+      "tasks": [],
+      "native_actions": [
+        {
+          "action": "route-refusal",
+          "detail": {
+            "actions": [
+              "accept",
+              "close",
+              "resume",
+              "handoff"
+            ],
+            "code": "LEAD_ONLY"
+          }
+        },
+        {
+          "action": "client-registration",
+          "detail": {
+            "entries": [
+              "sidebar.panellist",
+              "main",
+              "settings.section",
+              "settings.section.icon"
+            ],
+            "locales": [
+              "zh",
+              "en"
+            ]
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 1,
+            "continuation_sends": 0,
+            "cold_resumes": 0,
+            "interrupts": 0,
+            "activations": 1,
+            "task_updates": [],
+            "notifications": 1,
+            "agents_created": 2,
+            "storage_writes": 7,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 0
+          }
+        }
+      ],
+      "observed": [
+        "no model path exists for trust approval; the user action rejects any non-user approver",
+        "user route refuses accept/close/resume/handoff with 403 LEAD_ONLY",
+        "client registers independent panel/settings entries, icon, both locales and scoped styles"
+      ],
+      "unverified": [
+        {
+          "part": "Sidebar open, unpin, More menu, theme switching, narrow-screen useMediaQuery, 200% zoom",
+          "reason": "no live client/browser and no installed bundle in this phase"
+        },
+        {
+          "part": "Keyboard order, Esc/focus trap/return, 44px touch targets, screen-reader labels, live zh/en switching, measured contrast",
+          "reason": "no live client/browser; only registration, dictionaries, scoped CSS and the pure view model are exercised"
+        }
+      ],
+      "status": "pass",
+      "reason": "reachable pass conditions verified; 2 part(s) unverified in this environment"
+    },
+    {
+      "scenario": "A19",
+      "title": "Disable/upgrade-failure/uninstall: no replacement creation entry, no auto re-dispatch, no permission widening; cleanup blocks on unresolved work and preserves native facts",
+      "group": "acceptance",
+      "source": "A19 / Q72–73",
+      "pass_condition": "Unload refuses new work and restores native tools; a failed storage open registers nothing and keeps data; cleanup is blocked while unresolved; native sessions and role files are never deleted; a Spawn child records a Lite preset that is unregistered on unload, so its cold resume is refused instead of running wider",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1",
+        "d-2"
+      ],
+      "executions": [
+        "r-1-1"
+      ],
+      "tasks": [],
+      "native_actions": [
+        {
+          "action": "cold-resume-refused",
+          "detail": {
+            "preset": "lite:standard",
+            "reason": "agent preset is unavailable"
+          }
+        },
+        {
+          "action": "unload",
+          "detail": {
+            "tools_removed": [
+              "Agent",
+              "AgentControl"
+            ],
+            "native_restored": [
+              "subagent",
+              "subagent_fork"
+            ]
+          }
+        },
+        {
+          "action": "upgrade-failure",
+          "detail": {}
+        },
+        {
+          "action": "cleanup-blocked",
+          "detail": {
+            "unresolved": true
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 2,
+            "continuation_sends": 0,
+            "cold_resumes": 0,
+            "interrupts": 1,
+            "activations": 2,
+            "task_updates": [],
+            "notifications": 1,
+            "agents_created": 3,
+            "storage_writes": 13,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [],
+            "timers_pending": 0
+          }
+        }
+      ],
+      "observed": [
+        "unload unregistered the derived preset, so a cold resume of that child was refused with no native start",
+        "unload removed Lite registrations and restored the native entry; the live child kept its role constraint",
+        "failed upgrade registered nothing, left the native entry intact and did not overwrite data",
+        "cleanup was blocked by unresolved work and deleted no native session, task or role file"
+      ],
+      "unverified": [
+        {
+          "part": "Cold resume of a disposed SUBAGENT-LITE SPAWN child after unload keeps the recorded role grant on a real host",
+          "reason": "the fail-closed path is verified on the fake host (tests/t11-preset-protection.test.js, and this scenario), but the formal 0.4.x real-uninstall run is still unverified"
+        },
+        {
+          "part": "Cold resume of a FORK child after unload keeps the recorded role grant",
+          "reason": "release blocker B1 (Fork half): a fork provider sets agentPreset:false, so a Fork cannot carry the Lite preset; every Fork receipt/status now warns instead (fork_protection_warning)"
+        },
+        {
+          "part": "Hot disable/upgrade/uninstall inside a real host process",
+          "reason": "no bundle installation or profile change is authorized in this phase; unload is modelled by the fake host"
+        }
+      ],
+      "status": "pass",
+      "reason": "reachable pass conditions verified; 3 part(s) unverified in this environment"
+    },
+    {
+      "scenario": "W",
+      "title": "Cross-module walkthrough: dependency review B behind development A, handoff and Lead reply, capacity cold resume, native unlock, result acceptance at step 12, reclaim at step 50, restart without re-creating B",
+      "group": "walkthrough",
+      "source": "design/acceptance.md cross-module walkthrough / user stories 1–84",
+      "pass_condition": "B never occupies a slot or task owner while waiting; A keeps its id/session/task across handoff and resume; B unlocks from the native board completion alone; the result is accepted at step 12 and reclaimed only at step 50; a restart restores progress without creating B twice",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1",
+        "d-2",
+        "d-3"
+      ],
+      "executions": [
+        "r-1-1",
+        "r-3-1",
+        "r-1-2",
+        "r-2-1"
+      ],
+      "tasks": [
+        {
+          "task_id": "task-dev",
+          "revision": 2
+        },
+        {
+          "task_id": "task-review",
+          "revision": 2
+        }
+      ],
+      "native_actions": [
+        {
+          "action": "dependency-wait",
+          "detail": {
+            "delegation": "d-2",
+            "task": "task-review"
+          }
+        },
+        {
+          "action": "handoff",
+          "detail": {
+            "delegation": "d-1",
+            "slot_freed": true
+          }
+        },
+        {
+          "action": "sendMessage",
+          "detail": {
+            "target": "session-1",
+            "coldResume": true
+          }
+        },
+        {
+          "action": "task-complete",
+          "detail": {
+            "task": "task-dev",
+            "revision": 3
+          }
+        },
+        {
+          "action": "task-claim",
+          "detail": {
+            "task": "task-review",
+            "revision": 2
+          }
+        },
+        {
+          "action": "restart",
+          "detail": {
+            "start_calls_before": 4,
+            "start_calls_after": 4
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 4,
+            "continuation_sends": 1,
+            "cold_resumes": 1,
+            "interrupts": 0,
+            "activations": 4,
+            "task_updates": [
+              {
+                "action": "claim",
+                "task_id": "task-dev",
+                "ok": true
+              },
+              {
+                "action": "complete",
+                "task_id": "task-dev",
+                "ok": true
+              },
+              {
+                "action": "claim",
+                "task_id": "task-review",
+                "ok": true
+              }
+            ],
+            "notifications": 4,
+            "agents_created": 4,
+            "storage_writes": 93,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 0
+          }
+        }
+      ],
+      "observed": [
+        "B waited on its dependency with no slot, no owner and no FIFO entry",
+        "A handed back, released its slot, kept its task and session, and B did not start",
+        "the Lead reply queued at capacity without being sent",
+        "A continued in the same session as a new execution once a slot freed",
+        "the native board completion alone made B ready, with no Lead acceptance of A",
+        "B started after A finished and claimed its own task",
+        "the Lead accepted the review result at step 12 while the slot was already free",
+        "a restart restored the accepted review without re-creating B or resending anything",
+        "reclaim happened only at step 50 and kept the native history"
+      ],
+      "unverified": [
+        {
+          "part": "The same walkthrough driven by a live Lead model through a real host and browser",
+          "reason": "no formal 0.4.x host, no live client and no bundle installation in this phase"
+        }
+      ],
+      "status": "pass",
+      "reason": "reachable pass conditions verified; 1 part(s) unverified in this environment",
+      "child_sessions": [
+        "session-2"
+      ]
+    },
+    {
+      "scenario": "F",
+      "title": "Failure branch: terminal failure returns tasks item by item, the failed child session stays inspectable, close records the real failure and never rewrites it as success",
+      "group": "failure-branch",
+      "source": "issue #11 acceptance criteria 2 / user stories 56–60",
+      "pass_condition": "The return list matches the board item by item; the failure diagnostic and child session survive; close is unavailable for a successful result and, for a failure, keeps outcome=failure with no board write; the failure never becomes a success",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1"
+      ],
+      "executions": [
+        "r-1-1"
+      ],
+      "tasks": [
+        {
+          "task_id": "task-1",
+          "revision": 2
+        }
+      ],
+      "native_actions": [
+        {
+          "action": "task-return",
+          "detail": {
+            "task": "task-1",
+            "outcome": "returned"
+          }
+        },
+        {
+          "action": "catalog",
+          "detail": {
+            "child": "session-1",
+            "present": true
+          }
+        },
+        {
+          "action": "close",
+          "detail": {
+            "delegation": "d-1",
+            "board_writes": 0
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 1,
+            "continuation_sends": 0,
+            "cold_resumes": 0,
+            "interrupts": 0,
+            "activations": 1,
+            "task_updates": [
+              {
+                "action": "claim",
+                "task_id": "task-1",
+                "ok": true
+              },
+              {
+                "action": "release",
+                "task_id": "task-1",
+                "ok": true
+              }
+            ],
+            "notifications": 1,
+            "agents_created": 2,
+            "storage_writes": 9,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 0
+          }
+        }
+      ],
+      "observed": [
+        "the terminal failure returned the task item by item and kept the real diagnostic",
+        "the failed session stays inspectable with its real diagnostic",
+        "close preserved the failure evidence and performed no board mutation",
+        "a success cannot be closed and a closed failure cannot be accepted as a success"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host",
+      "child_sessions": [
+        "session-1"
+      ]
+    },
+    {
+      "scenario": "C",
+      "title": "Cancellation and reassignment before dequeue: a cancelled unstarted request leaves nothing behind, and a target taken by another member freezes the request instead of running it",
+      "group": "walkthrough",
+      "source": "design/acceptance.md walkthrough step 3 / user stories 40, 66",
+      "pass_condition": "Cancelled request: no child session, no claim, no queue entry, closed record. Reassigned target: frozen, confirmation refused, the other owner untouched, no execution created",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1",
+        "d-2",
+        "d-3"
+      ],
+      "executions": [
+        "r-1-1"
+      ],
+      "tasks": [],
+      "native_actions": [
+        {
+          "action": "cancel",
+          "detail": {
+            "delegation": "d-2",
+            "children": 0,
+            "claims": 0
+          }
+        },
+        {
+          "action": "reassignment",
+          "detail": {
+            "delegation": "d-3",
+            "owner": "session-1"
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 2,
+            "continuation_sends": 0,
+            "cold_resumes": 0,
+            "interrupts": 0,
+            "activations": 1,
+            "task_updates": [],
+            "notifications": 1,
+            "agents_created": 3,
+            "storage_writes": 18,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 2
+          }
+        }
+      ],
+      "observed": [
+        "a cancelled pre-dequeue request left no child, no claim and no queue entry",
+        "a target taken by another member froze the request; confirmation refused without touching the new owner"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host"
+    },
+    {
+      "scenario": "R1",
+      "title": "Native vs Lite competing for the last slot: no over-admission, no lost request",
+      "group": "regression",
+      "source": "design/acceptance.md non-functional evidence / Q75–Q82 regression list",
+      "pass_condition": "The native child takes the slot; the Lite request becomes a durable capacity wait; when the native execution ends the Lite request starts once",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1"
+      ],
+      "executions": [],
+      "tasks": [],
+      "native_actions": [
+        {
+          "action": "native-start",
+          "detail": {
+            "child": "child-1",
+            "capacity": 1
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 3,
+            "continuation_sends": 0,
+            "cold_resumes": 0,
+            "interrupts": 0,
+            "activations": 2,
+            "task_updates": [],
+            "notifications": 0,
+            "agents_created": 3,
+            "storage_writes": 9,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 0
+          }
+        }
+      ],
+      "observed": [
+        "no over-admission (capacity stayed 1), the losing Lite request stayed queued and then ran exactly once"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host"
+    },
+    {
+      "scenario": "R2",
+      "title": "Concurrent resumes of one delegation: serialized executions, ordered result versions, no concurrent run of one member",
+      "group": "regression",
+      "source": "design/acceptance.md non-functional evidence / Q75–Q82 regression list",
+      "pass_condition": "Both replies are stored; executions run one after another on the same child session; result versions are 1,2,3 in order with no duplicate or lost reply",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1"
+      ],
+      "executions": [
+        "r-1-1"
+      ],
+      "tasks": [],
+      "native_actions": [
+        {
+          "action": "sendMessage",
+          "detail": {
+            "order": 1,
+            "target": "session-1"
+          }
+        },
+        {
+          "action": "sendMessage",
+          "detail": {
+            "order": 2,
+            "target": "session-1"
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 1,
+            "continuation_sends": 2,
+            "cold_resumes": 2,
+            "interrupts": 0,
+            "activations": 3,
+            "task_updates": [],
+            "notifications": 3,
+            "agents_created": 2,
+            "storage_writes": 23,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 0
+          }
+        }
+      ],
+      "observed": [
+        "both queued replies drained in order on one child session; three executions, ordered result versions, no lost or duplicate reply"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host",
+      "child_sessions": [
+        "session-1"
+      ]
+    },
+    {
+      "scenario": "R3",
+      "title": "Third-party reconcile race: a concurrent reassignment prevents the release write and is reported as reassigned, never a blind retry",
+      "group": "regression",
+      "source": "design/acceptance.md non-functional evidence / Q75–Q82 regression list",
+      "pass_condition": "No force write after the concurrent change; the item is reported reassigned/conflict; exactly one release attempt; the new owner keeps the task",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [],
+      "executions": [],
+      "tasks": [],
+      "native_actions": [
+        {
+          "action": "release-conflict",
+          "detail": {
+            "task": "task-1",
+            "forced": false,
+            "attempts": 1
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 0,
+            "continuation_sends": 0,
+            "cold_resumes": 0,
+            "interrupts": 0,
+            "activations": 0,
+            "task_updates": [
+              {
+                "action": "release",
+                "task_id": "task-1",
+                "ok": false
+              }
+            ],
+            "notifications": 1,
+            "agents_created": 3,
+            "storage_writes": 0,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 0
+          }
+        }
+      ],
+      "observed": [
+        "the concurrent reassignment won; the stale release was reported, not forced or retried"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host"
+    },
+    {
+      "scenario": "R4",
+      "title": "Stale/old message wake after a returned task: blocked work, one report, no new claim, no inbox clearing",
+      "group": "regression",
+      "source": "design/acceptance.md non-functional evidence / Q75–Q82 regression list",
+      "pass_condition": "The old wake gets no business tools and TASK_AUTHORIZATION_LOST; the task stays returned; exactly one blocked-work report; the inbox is not cleared",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1"
+      ],
+      "executions": [
+        "r-1-1"
+      ],
+      "tasks": [
+        {
+          "task_id": "task-1",
+          "revision": 2
+        }
+      ],
+      "native_actions": [
+        {
+          "action": "stale-wake",
+          "detail": {
+            "child": "session-1",
+            "claims": 0,
+            "business_calls": 0
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 1,
+            "continuation_sends": 1,
+            "cold_resumes": 1,
+            "interrupts": 0,
+            "activations": 2,
+            "task_updates": [
+              {
+                "action": "claim",
+                "task_id": "task-1",
+                "ok": true
+              },
+              {
+                "action": "release",
+                "task_id": "task-1",
+                "ok": true
+              }
+            ],
+            "notifications": 2,
+            "agents_created": 2,
+            "storage_writes": 9,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 0
+          }
+        }
+      ],
+      "observed": [
+        "the stale wake was blocked with zero business side effects, zero claims and exactly one report; the returned task stayed returned"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host",
+      "child_sessions": [
+        "session-1"
+      ]
+    },
+    {
+      "scenario": "R5",
+      "title": "Stop delay/escalation: the interrupt ack is not end evidence, exactly one escalation, capacity and ownership retained, real end settles the truth",
+      "group": "regression",
+      "source": "design/acceptance.md non-functional evidence / Q75–Q82 regression list",
+      "pass_condition": "No settlement at the ack; one escalation at 5 minutes and none after; capacity and task ownership held; the real end settles by its actual outcome",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1"
+      ],
+      "executions": [
+        "r-1-1"
+      ],
+      "tasks": [
+        {
+          "task_id": "task-1",
+          "revision": 2
+        }
+      ],
+      "native_actions": [
+        {
+          "action": "stop-escalation",
+          "detail": {
+            "count": 1,
+            "capacity": 1
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 1,
+            "continuation_sends": 0,
+            "cold_resumes": 0,
+            "interrupts": 1,
+            "activations": 1,
+            "task_updates": [
+              {
+                "action": "claim",
+                "task_id": "task-1",
+                "ok": true
+              }
+            ],
+            "notifications": 2,
+            "agents_created": 2,
+            "storage_writes": 10,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 0
+          }
+        }
+      ],
+      "observed": [
+        "the interrupt ack did not settle anything; one escalation; capacity and task ownership held; the real completed end settled as success"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host"
+    },
+    {
+      "scenario": "R6",
+      "title": "Unfreeze ordering: confirmed requests take a new ready time, a failed confirmation changes nothing, and no frozen request is dispatched by a condition change alone",
+      "group": "regression",
+      "source": "design/acceptance.md non-functional evidence / Q75–Q82 regression list",
+      "pass_condition": "Two frozen requests confirmed in reverse order take a new ready order; a still-invalid condition leaves the record frozen and starts nothing; a condition change alone dispatches nothing",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1",
+        "d-2",
+        "d-3"
+      ],
+      "executions": [
+        "r-1-1"
+      ],
+      "tasks": [],
+      "native_actions": [
+        {
+          "action": "unfreeze",
+          "detail": {
+            "order": [
+              "d-3",
+              "d-2"
+            ]
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 10,
+            "continuation_sends": 0,
+            "cold_resumes": 0,
+            "interrupts": 0,
+            "activations": 2,
+            "task_updates": [],
+            "notifications": 3,
+            "agents_created": 3,
+            "storage_writes": 43,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 3
+          }
+        }
+      ],
+      "observed": [
+        "confirmed frozen requests queued by new ready time; a failed confirmation stayed frozen and started nothing; a condition change alone dispatched nothing"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host"
+    },
+    {
+      "scenario": "R7",
+      "title": "Delivery unknown: a send the host never accepted is recorded unknown, never resent, and no duplicate execution is created after a restart",
+      "group": "regression",
+      "source": "design/acceptance.md non-functional evidence / Q75–Q82 regression list",
+      "pass_condition": "The unproven continuation stays delivery-unknown/needs-verification after restart; recovery never resends it; the queued copy is cleared, not reconstructed; a later explicit instruction is a new send",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1"
+      ],
+      "executions": [
+        "r-1-1"
+      ],
+      "tasks": [],
+      "native_actions": [
+        {
+          "action": "unknown-delivery",
+          "detail": {
+            "resends": 0,
+            "new_sends": 1
+          }
+        },
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 1,
+            "continuation_sends": 2,
+            "cold_resumes": 1,
+            "interrupts": 0,
+            "activations": 2,
+            "task_updates": [],
+            "notifications": 1,
+            "agents_created": 2,
+            "storage_writes": 12,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 0
+          }
+        }
+      ],
+      "observed": [
+        "the unproven send stayed unknown, was never resent, and a later instruction was a distinct send"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host",
+      "child_sessions": [
+        "session-1"
+      ]
+    },
+    {
+      "scenario": "R8",
+      "title": "Restart at each fault window (before acceptance, during creation, during the claim, during the send, after the result): no duplicate execution, no lost request, no wrong task return",
+      "group": "regression",
+      "source": "design/acceptance.md non-functional evidence / Q75–Q82 regression list",
+      "pass_condition": "Each window recovers to exactly one native execution per request, zero blind resends, zero duplicate task writes, and every task return/release decision matches the board",
+      "host": {
+        "dsh": "0.4.0-rc.2",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+        "detected": "0.4.0-rc.2"
+      },
+      "client": "none",
+      "fake_host": true,
+      "tree": "root-1",
+      "delegations": [
+        "d-1"
+      ],
+      "executions": [],
+      "tasks": [
+        {
+          "task_id": "task-1",
+          "revision": null
+        }
+      ],
+      "native_actions": [
+        {
+          "action": "host-facts",
+          "detail": {
+            "start_calls": 0,
+            "continuation_sends": 0,
+            "cold_resumes": 0,
+            "interrupts": 0,
+            "activations": 0,
+            "task_updates": [],
+            "notifications": 0,
+            "agents_created": 1,
+            "storage_writes": 1,
+            "business_side_effects": {
+              "writes": 0,
+              "commands": 0,
+              "businessCalls": 0,
+              "skillCalls": 0
+            },
+            "routes": [
+              "/api/subagent-lite/state",
+              "/api/subagent-lite/action"
+            ],
+            "timers_pending": 0
+          }
+        }
+      ],
+      "observed": [
+        "window 1: no record, no execution, nothing to recover",
+        "window 2: the created child was adopted, not recreated",
+        "window 3: the unresolved claim was reconciled from the board, never re-claimed",
+        "window 4: the determined result was restored once from native evidence",
+        "window 5: the failure and its single task return were restored without a second write"
+      ],
+      "unverified": [],
+      "status": "pass",
+      "reason": "all documented pass conditions verified on the fake host"
+    }
+  ]
+}

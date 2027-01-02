@@ -1,0 +1,73 @@
+{
+  "scenario": "A16",
+  "title": "Interruptions: before durable acceptance → rejected; after native accept before write-back → needs-verification/adopted; after result determined → restored from native evidence; no duplicate execution; pending copies cleared",
+  "group": "acceptance",
+  "source": "A16 / Q56,61–64",
+  "pass_condition": "No child for the rejected write; exactly one native child after recovery; result restored once from native evidence; queued copies are cleared and nothing is resent",
+  "host": {
+    "dsh": "0.4.0-rc.2",
+    "kind": "installed-0.4x",
+    "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+    "detected": "0.4.0-rc.2"
+  },
+  "client": "none",
+  "fake_host": true,
+  "tree": "root-1",
+  "delegations": [
+    "d-1"
+  ],
+  "executions": [
+    "r-1-1"
+  ],
+  "tasks": [],
+  "native_actions": [
+    {
+      "action": "adopt",
+      "detail": {
+        "child": "session-1",
+        "start_calls": 1
+      }
+    },
+    {
+      "action": "restore-result",
+      "detail": {
+        "from": "native-evidence",
+        "start_calls": 1
+      }
+    },
+    {
+      "action": "host-facts",
+      "detail": {
+        "start_calls": 0,
+        "continuation_sends": 0,
+        "cold_resumes": 0,
+        "interrupts": 0,
+        "activations": 0,
+        "task_updates": [],
+        "notifications": 0,
+        "agents_created": 1,
+        "storage_writes": 1,
+        "business_side_effects": {
+          "writes": 0,
+          "commands": 0,
+          "businessCalls": 0,
+          "skillCalls": 0
+        },
+        "routes": [
+          "/api/subagent-lite/state",
+          "/api/subagent-lite/action"
+        ],
+        "timers_pending": 0
+      }
+    }
+  ],
+  "observed": [
+    "pre-acceptance interruption rejected with no record and no native call",
+    "the adopted creation cleared the pending prompt copy (T10 defect fixed)",
+    "post-accept interruption adopted the existing child after item verification; no duplicate creation; pending copy cleared",
+    "result determined before a failed write was restored from native evidence once, with no second execution"
+  ],
+  "unverified": [],
+  "status": "pass",
+  "reason": "all documented pass conditions verified on the fake host"
+}

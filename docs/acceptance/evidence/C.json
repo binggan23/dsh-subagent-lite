@@ -1,0 +1,74 @@
+{
+  "scenario": "C",
+  "title": "Cancellation and reassignment before dequeue: a cancelled unstarted request leaves nothing behind, and a target taken by another member freezes the request instead of running it",
+  "group": "walkthrough",
+  "source": "design/acceptance.md walkthrough step 3 / user stories 40, 66",
+  "pass_condition": "Cancelled request: no child session, no claim, no queue entry, closed record. Reassigned target: frozen, confirmation refused, the other owner untouched, no execution created",
+  "host": {
+    "dsh": "0.4.0-rc.2",
+    "kind": "installed-0.4x",
+    "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+    "detected": "0.4.0-rc.2"
+  },
+  "client": "none",
+  "fake_host": true,
+  "tree": "root-1",
+  "delegations": [
+    "d-1",
+    "d-2",
+    "d-3"
+  ],
+  "executions": [
+    "r-1-1"
+  ],
+  "tasks": [],
+  "native_actions": [
+    {
+      "action": "cancel",
+      "detail": {
+        "delegation": "d-2",
+        "children": 0,
+        "claims": 0
+      }
+    },
+    {
+      "action": "reassignment",
+      "detail": {
+        "delegation": "d-3",
+        "owner": "session-1"
+      }
+    },
+    {
+      "action": "host-facts",
+      "detail": {
+        "start_calls": 2,
+        "continuation_sends": 0,
+        "cold_resumes": 0,
+        "interrupts": 0,
+        "activations": 1,
+        "task_updates": [],
+        "notifications": 1,
+        "agents_created": 3,
+        "storage_writes": 18,
+        "business_side_effects": {
+          "writes": 0,
+          "commands": 0,
+          "businessCalls": 0,
+          "skillCalls": 0
+        },
+        "routes": [
+          "/api/subagent-lite/state",
+          "/api/subagent-lite/action"
+        ],
+        "timers_pending": 2
+      }
+    }
+  ],
+  "observed": [
+    "a cancelled pre-dequeue request left no child, no claim and no queue entry",
+    "a target taken by another member froze the request; confirmation refused without touching the new owner"
+  ],
+  "unverified": [],
+  "status": "pass",
+  "reason": "all documented pass conditions verified on the fake host"
+}
