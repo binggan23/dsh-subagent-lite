@@ -46,6 +46,16 @@ When a decision, term, or requirement is unclear, consult [the complete Grill lo
 | Acceptance evidence and blockers | [docs/acceptance/REPORT.md](docs/acceptance/REPORT.md) |
 | Host API facts of the installed DSH | [docs/research/global-delegation.md](docs/research/global-delegation.md) |
 
+### Frontend
+
+Show only what helps the user finish the task, read the data, or pick the next step. Carry every business rule in the control itself: constraints, field validation, a pre-submit confirmation, failure feedback. Keep explanation out of pages, panels, forms and modals, and drop duplicate titles, redundant buttons, implementation details, API constraints and filler copy.
+
+Run the `modern-web-guidance` skill first for any HTML/CSS/client-JavaScript task and for UI work in layout, performance and accessibility, modern browser APIs, security and data, or i18n.
+
+### Plugin docs
+
+Follow the DSH developer docs at <https://deepseek-harness.github.io/deepseek-harness/guide/quickstart>.
+
 Run `npm run check` (tests, client syntax, compatibility manifest) before reporting done; `npm run acceptance` for the scenario gate.
 
 The plugin is implemented. Do not install or enable the bundle, or change the DSH profile, without an explicit request.
