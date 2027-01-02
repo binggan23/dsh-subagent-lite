@@ -159,7 +159,7 @@ Trust records live in the `trust` table (one record per project root + role, key
 
 ## Runtime role enforcement (T02)
 
-At acceptance (`createDelegation`), Lite resolves the project, reads host role facts (`knownTools` from `tools.getAll`, `knownSkills` from `skills.list`), resolves the effective role, validates the model plan, and only then persists. Before the actual host start it re-reads the effective role, computes the intersection of the accepted scope and the latest scope, loads preload skill bodies, re-validates the model, and records a failed delegation with `role-recheck-failed` if any of that fails; no host child is created. `grant` passed to the host contains concrete or inherit-mode tool/skill sets, `maxSteps`, and allowed preload names.
+At acceptance (`createDelegation`), Lite resolves the project, reads host role facts (`knownTools` from `tools.getAll(agentScope)`, `knownSkills` from `skills.list`), resolves the effective role, validates the model plan, and only then persists. Before the actual host start it re-reads the effective role, computes the intersection of the accepted scope and the latest scope, loads preload skill bodies, re-validates the model, and records a failed delegation with `role-recheck-failed` if any of that fails; no host child is created. `grant` passed to the host contains concrete or inherit-mode tool/skill sets, `maxSteps`, and allowed preload names.
 
 `src/host/enforcement.js` keeps a per-agent role session. `startActivation` registers a pending intent before calling `ctx.subagents.startActivation`; the `agent/created` listener consumes it (matching the parent session) and attaches:
 

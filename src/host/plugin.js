@@ -111,6 +111,45 @@ function createLeadMessage(text) {
 
 /** The host-facing port the core service calls. */
 function createHostPort(ctx, runtime = {}) {
+  /**
+   * The Agent whose tool scope a role-facts lookup must read. An explicit
+   * caller carries its Agent (`caller.agent` or a bare Agent). UI and trust
+   * actions carry only a project, so a live agent in that project supplies the
+   * scope: tool plugins live on Agent/preset scopes, and an unscoped
+   * `tools.getAll()` reads the unscoped root and sees none of them.
+   */
+  function scopeAgent(caller, projectRoot) {
+    const direct = caller?.agent ?? caller
+    if (direct !== undefined && direct !== null && typeof direct === 'object') return direct
+    const agents = readService(ctx, 'agents')
+    if (agents === undefined || typeof agents.list !== 'function') return undefined
+    const subagents = readService(ctx, 'subagents')
+    const workingDirectory = readService(ctx, 'workingDirectory')
+    let fallback
+    for (const agent of agents.list()) {
+      if (agent === undefined || agent === null || typeof agent !== 'object') continue
+      let cwd
+      try {
+        cwd = workingDirectory !== undefined && typeof workingDirectory.get === 'function'
+          ? workingDirectory.get(agent.session)
+          : undefined
+      } catch {
+        cwd = undefined
+      }
+      if (typeof cwd !== 'string' || cwd === '') cwd = agent.session?.header?.cwd
+      if (typeof projectRoot === 'string' && projectRoot !== '' && cwd !== projectRoot) continue
+      let isRoot = false
+      try {
+        isRoot = subagents !== undefined && typeof subagents.rootOf === 'function' && subagents.rootOf(agent) === agent
+      } catch {
+        isRoot = false
+      }
+      if (isRoot) return agent
+      if (fallback === undefined) fallback = agent
+    }
+    return fallback
+  }
+
   async function listSkills(caller, signal, projectRoot) {
     const skillsService = readService(ctx, 'skills')
     if (skillsService === undefined || typeof skillsService.list !== 'function') return []
@@ -587,15 +626,18 @@ function createHostPort(ctx, runtime = {}) {
 
     async roleFacts(caller, projectRoot, signal) {
       const tools = readService(ctx, 'tools')
-      let knownTools = []
-      try {
-        knownTools = (tools?.getAll?.() ?? []).map(definition => definition.name)
-      } catch {
-        knownTools = []
+      const scope = scopeAgent(caller, projectRoot)
+      let knownTools = null
+      if (scope !== undefined) {
+        try {
+          knownTools = (tools?.getAll?.(scope) ?? []).map(definition => definition.name)
+        } catch {
+          knownTools = null
+        }
       }
       let knownSkills = []
       try {
-        knownSkills = await listSkills(caller, signal, projectRoot)
+        knownSkills = await listSkills(scope ?? caller, signal, projectRoot)
       } catch (error) {
         warn(ctx?.logger, 'subagent-lite: could not list host skills for role validation', error)
       }

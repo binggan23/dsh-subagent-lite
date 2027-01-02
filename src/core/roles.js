@@ -103,11 +103,18 @@ function skillFacts(knownSkills) {
  * @returns {{ ok: true, scope: object } | { ok: false, message: string }}
  */
 function validateCatalogReferences(role, { knownTools, knownSkills }) {
-  const toolNames = new Set(knownTools ?? [])
+  // `null` means the host tool scope could not be read (no live agent for the
+  // project); it is not the same as "no business tools exist". A role with an
+  // explicit tool list cannot be validated then and stays unavailable with a
+  // diagnosable reason instead of claiming every tool name is unknown.
+  const toolNames = Array.isArray(knownTools) ? new Set(knownTools) : null
   if (role.tools !== undefined && role.tools !== 'all') {
     for (const tool of role.tools) {
       if (MANAGEMENT_TOOL_NAMES.includes(tool)) {
         return { ok: false, message: `Tool ${JSON.stringify(tool)} is management authority and cannot be granted by a role.` }
+      }
+      if (toolNames === null) {
+        return { ok: false, message: 'The host tool scope is unavailable in this project, so this role\'s tool list cannot be validated.' }
       }
       if (!toolNames.has(tool)) {
         return { ok: false, message: `Tool ${JSON.stringify(tool)} is not a known host tool in this project.` }

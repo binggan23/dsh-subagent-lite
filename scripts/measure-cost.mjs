@@ -66,7 +66,7 @@ function resetCounters(counters) {
 
 function visibleDefinitions(host) {
   const visible = new Set(host.visibleToolNames(host.root))
-  return host.tools.getAll().filter(definition => visible.has(definition.name))
+  return host.tools.getAll(host.root).filter(definition => visible.has(definition.name))
 }
 
 function customRole(index) {

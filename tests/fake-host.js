@@ -801,8 +801,16 @@ export function createFakeHost(options = {}) {
     get(name) {
       return toolRegistry.get(name)
     },
-    getAll() {
-      return [...toolRegistry.values()]
+    /**
+     * Real-host semantics: business and native tools live on Agent/preset
+     * scopes, so an unscoped read (the root registry) sees none of them. A
+     * scoped read returns the Agent's currently visible tools.
+     */
+    getAll(scope) {
+      if (scope === undefined || scope === null) return []
+      const agent = agentsById.get(scope.id)
+      if (agent === undefined) return []
+      return visibleToolNames(agent).map(name => toolRegistry.get(name))
     },
     has(name) {
       return toolRegistry.has(name)
@@ -1633,6 +1641,9 @@ export function createFakeHost(options = {}) {
   const workingDirectory = {
     async ensure(_agent, _signal) {
       return projectRoot
+    },
+    get(session) {
+      return session?.header?.cwd ?? projectRoot
     },
     host(_session) {
       return undefined

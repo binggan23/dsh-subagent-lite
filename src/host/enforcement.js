@@ -234,17 +234,17 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
   /** The enforcement controller shared with agent-scoped listeners after reload. */
   let controller = null
 
-  function toolNamesNow() {
+  function toolNamesNow(scope) {
     const tools = readService(ctx, 'tools')
     try {
-      return (tools?.getAll?.() ?? []).map(definition => definition.name)
+      return (tools?.getAll?.(scope) ?? []).map(definition => definition.name)
     } catch {
       return []
     }
   }
 
-  function businessNow(knownTools) {
-    return (knownTools ?? toolNamesNow()).filter(isBusinessToolName)
+  function businessNow(knownTools, scope) {
+    return (knownTools ?? toolNamesNow(scope)).filter(isBusinessToolName)
   }
 
   function reportTaskLoss(session, { code, reason, source }) {
@@ -293,7 +293,7 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
     // A bound member may use the native board update tool only for its own
     // authorized task; the guard still restricts which action it may apply.
     if (taskBindingOf(session)?.state === 'authorized') denyNames.delete(TASK_TOOL_UPDATE_NAME)
-    for (const name of businessNow(session.knownTools)) {
+    for (const name of businessNow(session.knownTools, session.agent)) {
       if (!session.effectiveTools.has(name)) denyNames.add(name)
     }
     if (session.effectiveSkills.size === 0) denyNames.add(SKILL_TOOL_NAME)
@@ -505,7 +505,7 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
       return { code: 'ROLE_TOOL_DENIED', reason: `Role "${session.roleName}" is no longer available (${session.invalid}). Nothing broader is allowed.` }
     }
     const latestTools = latest.role.scope.tools.mode === 'inherit'
-      ? new Set(businessNow(facts.knownTools))
+      ? new Set(businessNow(facts.knownTools, root))
       : new Set(latest.role.scope.tools.names)
     const latestSkills = latest.role.scope.skills.mode === 'inherit'
       ? new Set(catalogSkillNames(facts.knownSkills))
@@ -657,7 +657,7 @@ export function createRoleEnforcement({ ctx, catalog, roleFacts, projectRootOf, 
       return existing
     }
     const { role, projectId, grant, preload } = intent
-    const knownTools = toolNamesNow()
+    const knownTools = toolNamesNow(agent)
     const knownSkills = intent.knownSkills ?? []
     const business = businessNow(knownTools)
     const liveInherit = intent.liveInherit === true

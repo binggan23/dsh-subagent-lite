@@ -145,5 +145,5 @@ export function litePromptTexts(host, agent) {
 
 /** The tool definitions the plugin itself registered (not the native ones). */
 export function liteToolDefinitions(host) {
-  return host.tools.getAll().filter(definition => definition.name === 'Agent' || definition.name === 'AgentControl')
+  return host.tools.getAll(host.root).filter(definition => definition.name === 'Agent' || definition.name === 'AgentControl')
 }
