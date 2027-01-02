@@ -18,7 +18,8 @@
     "src",
     "locale/*.json",
     "scripts",
-    "docs",
+    "docs/DETAIL.md",
+    "docs/COMPATIBILITY.md",
     "icon.svg",
     "README.md"
   ],

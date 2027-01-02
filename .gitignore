@@ -1,0 +1,34 @@
+# Docs policy — `docs/` is shared with `main`; `docs-internal/` stays on `dev`.
+#
+# `docs/` holds only what a plugin user needs: the detail page DSH renders
+# (`locale/*.json` points at `docs/DETAIL.md`) and the compatibility sheet.
+# Both must stay identical on `main` and `dev`, so merging one into the other
+# never rewrites them.
+#
+# Everything else — spec, implementation notes, design, ADRs, acceptance
+# evidence, grill log, research — lives in `docs-internal/`, which `main`
+# does not carry. `.gitignore` cannot remove an already tracked path, so
+# `main` stays free of it by never adding it there.
+/docs-internal/
+
+# Local notes and scratch state
+.notes/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+.vscode/
+
+# Installed dependencies and build output
+node_modules/
+dist/
+coverage/
+*.tgz
+
+# Runtime state a local run leaves behind
+*.log
+.dsh-local/
+tmp/
