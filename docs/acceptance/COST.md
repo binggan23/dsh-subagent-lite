@@ -5,7 +5,7 @@ against the fake host and the real plugin code; re-running the command on the
 same build reproduces this file byte for byte. `npm run acceptance` re-measures
 and fails when `docs/acceptance/cost.json` drifts from this document.
 
-**Environment.** fake host (tests/fake-host.js) with the real plugin code (index.js -> src/host/plugin.js). DSH 0.4.0-rc.2 research environment
+**Environment.** fake host (tests/fake-host.js) with the real plugin code (index.js -> src/host/plugin.js). DSH 0.4.0-rc.2 (inside the supported 0.4 line)
 (no formal 0.4.x host, no live model, no browser). Estimator: installed host @deepseek-ai/dsh-token-meter/estimate (estimateSystemMessage + estimateToolsTokens); resolved relative to the running node binary, not recorded as a local path.
 
 ## Method

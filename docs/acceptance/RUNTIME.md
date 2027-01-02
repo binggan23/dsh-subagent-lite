@@ -5,7 +5,7 @@ host with the real plugin code and a manual clock; re-running the command on
 the same build reproduces this file byte for byte. `npm run acceptance`
 re-measures and fails when `docs/acceptance/runtime.json` drifts from it.
 
-**Environment.** DSH 0.4.0-rc.2 research environment (no formal 0.4.x host, no
+**Environment.** DSH 0.4.0-rc.2 (inside the supported 0.4 line; no second 0.4.x host, no
 live client). Method: fake host (tests/fake-host.js) with the real plugin code and a manual clock/scheduler; timers: scheduler.pendingCount() on the injected manual scheduler; a timer is only observable there while armed; writes:
 storage.writes entries recorded by the fake durable store, grouped by table; model calls: every method of the host LLM service is instrumented; the fake host exposes no completion API; cycles:
 5 enable/disable rounds plus one crash/restart round, measuring every registration surface each time.
