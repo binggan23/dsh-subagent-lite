@@ -98,8 +98,8 @@ function validateEvidence(records) {
         problems.push(`${id}: unverified entry without a part/reason: ${JSON.stringify(item)}`)
       }
     }
-    if (record.host?.dsh !== '0.4.0-rc.2' || record.host?.kind !== 'research-environment') {
-      problems.push(`${id}: host environment is not the recorded research environment`)
+    if (record.host?.dsh !== '0.4.0-rc.2' || record.host?.kind !== 'installed-0.4x') {
+      problems.push(`${id}: host environment is not the recorded 0.4.x runtime`)
     }
     if (record.fake_host !== true) problems.push(`${id}: evidence must record the fake host explicitly`)
   }
@@ -146,8 +146,8 @@ through \`tests/acceptance/harness.js\`). Re-running the suite reproduces this
 table: records contain no wall-clock time and no machine-specific session ids
 (random fake-host ids are stored as \`session-N\` aliases).
 
-- Environment: DSH 0.4.0-rc.2 research environment; fake host; no live client,
-  no bundle installation, no formal 0.4.x host.
+- Environment: DSH 0.4.0-rc.2 (inside the supported 0.4 line); fake host; no live
+  client, no bundle installation, no second 0.4.x version.
 - Scenarios: ${counts.total} (pass ${counts.pass}, fail ${counts.fail},
   unverified ${counts.unverified}); unverified parts recorded with reasons:
   ${counts.unverified_parts}.
@@ -164,7 +164,7 @@ ${unverifiedTable(records)}
 
 ${compat.skipped === true
     ? `Skipped: ${compat.reason}`
-    : `Evaluator: installed host's own \`evaluatePluginCompatibility\` (dsh-app-boot ${compat.evaluator_version}); installed runtime ${compat.installed_runtime}: **${compat.installed_verdict}** (the research environment is rejected by the final range by design).\n\n| candidate | expected | actual | verdict |\n| --- | --- | --- | --- |\n${compat.rows.map(row => `| ${row.version} | ${row.expected} | ${row.actual} | ${row.ok ? 'OK' : 'MISMATCH'} |`).join('\n')}\n\nMatrix result: **${compat.ok ? 'matches expected verdicts' : 'MISMATCH'}**.`}
+    : `Evaluator: installed host's own \`evaluatePluginCompatibility\` (dsh-app-boot ${compat.evaluator_version}); installed runtime ${compat.installed_runtime}: **${compat.installed_verdict}** (inside the supported 0.4 line).\n\n| candidate | expected | actual | verdict |\n| --- | --- | --- | --- |\n${compat.rows.map(row => `| ${row.version} | ${row.expected} | ${row.actual} | ${row.ok ? 'OK' : 'MISMATCH'} |`).join('\n')}\n\nMatrix result: **${compat.ok ? 'matches expected verdicts' : 'MISMATCH'}**.`}
 `
 }
 
@@ -223,7 +223,7 @@ async function main() {
   const evidence = {
     environment: {
       dsh: '0.4.0-rc.2',
-      host_kind: 'research environment (prerelease), not a formal 0.4.x host',
+      host_kind: 'installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions not re-run here',
       host: 'fake host tests/fake-host.js',
       client: 'none (no live browser); client.js evaluated through a fake module loader in A18',
       bundle_installed: false,

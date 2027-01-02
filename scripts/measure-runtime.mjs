@@ -277,7 +277,7 @@ host with the real plugin code and a manual clock; re-running the command on
 the same build reproduces this file byte for byte. \`npm run acceptance\`
 re-measures and fails when \`docs/acceptance/runtime.json\` drifts from it.
 
-**Environment.** DSH 0.4.0-rc.2 research environment (no formal 0.4.x host, no
+**Environment.** DSH 0.4.0-rc.2 (inside the supported 0.4 line; no second 0.4.x host, no
 live client). Method: ${data.method.host}; timers: ${data.method.timers}; writes:
 ${data.method.writes}; model calls: ${data.method.model_calls}; cycles:
 ${data.method.cycles}.

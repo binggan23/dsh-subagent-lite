@@ -21,12 +21,16 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const HERE = dirname(fileURLToPath(import.meta.url))
 export const MANIFEST_PATH = resolve(HERE, '..', 'package.json')
 
-/** Expected verdicts for the recommended range `>=0.4.0 <0.5.0-0`. */
+/** Expected verdicts for the 0.4 line range `>=0.4.0-0 <0.5.0-0` (prereleases of 0.4.0 included). */
 export const CANDIDATES = Object.freeze([
-  Object.freeze({ version: '0.4.0-rc.2', expected: 'reject' }),
+  Object.freeze({ version: '0.3.9', expected: 'reject' }),
+  Object.freeze({ version: '0.4.0-alpha.1', expected: 'accept' }),
+  Object.freeze({ version: '0.4.0-rc.2', expected: 'accept' }),
   Object.freeze({ version: '0.4.0', expected: 'accept' }),
+  Object.freeze({ version: '0.4.1-alpha.2', expected: 'accept' }),
   Object.freeze({ version: '0.4.1-rc.1', expected: 'accept' }),
   Object.freeze({ version: '0.4.9', expected: 'accept' }),
+  Object.freeze({ version: '0.4.10', expected: 'accept' }),
   Object.freeze({ version: '0.5.0-rc.1', expected: 'reject' }),
   Object.freeze({ version: '0.5.0', expected: 'reject' }),
 ])

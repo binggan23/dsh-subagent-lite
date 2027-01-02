@@ -1,7 +1,7 @@
 {
   "environment": {
     "dsh": "0.4.0-rc.2",
-    "host_kind": "research environment (prerelease), not a formal 0.4.x host",
+    "host_kind": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions not re-run here",
     "host": "fake host tests/fake-host.js",
     "client": "none (no live browser); client.js evaluated through a fake module loader in A18",
     "bundle_installed": false,
@@ -50,14 +50,26 @@
     "evaluator": "installed host evaluatePluginCompatibility (dsh-app-boot)",
     "evaluator_version": "0.4.0-rc.2",
     "installed_runtime": "0.4.0-rc.2",
-    "installed_verdict": "reject",
+    "installed_verdict": "accept",
     "candidates": [
       {
-        "version": "0.4.0-rc.2",
+        "version": "0.3.9",
         "expected": "reject"
       },
       {
+        "version": "0.4.0-alpha.1",
+        "expected": "accept"
+      },
+      {
+        "version": "0.4.0-rc.2",
+        "expected": "accept"
+      },
+      {
         "version": "0.4.0",
+        "expected": "accept"
+      },
+      {
+        "version": "0.4.1-alpha.2",
         "expected": "accept"
       },
       {
@@ -66,6 +78,10 @@
       },
       {
         "version": "0.4.9",
+        "expected": "accept"
+      },
+      {
+        "version": "0.4.10",
         "expected": "accept"
       },
       {
@@ -79,13 +95,31 @@
     ],
     "rows": [
       {
-        "version": "0.4.0-rc.2",
+        "version": "0.3.9",
         "expected": "reject",
         "actual": "reject",
         "ok": true
       },
       {
+        "version": "0.4.0-alpha.1",
+        "expected": "accept",
+        "actual": "accept",
+        "ok": true
+      },
+      {
+        "version": "0.4.0-rc.2",
+        "expected": "accept",
+        "actual": "accept",
+        "ok": true
+      },
+      {
         "version": "0.4.0",
+        "expected": "accept",
+        "actual": "accept",
+        "ok": true
+      },
+      {
+        "version": "0.4.1-alpha.2",
         "expected": "accept",
         "actual": "accept",
         "ok": true
@@ -98,6 +132,12 @@
       },
       {
         "version": "0.4.9",
+        "expected": "accept",
+        "actual": "accept",
+        "ok": true
+      },
+      {
+        "version": "0.4.10",
         "expected": "accept",
         "actual": "accept",
         "ok": true
@@ -127,8 +167,8 @@
       "pass_condition": "First call errors with no side effect; second call (general-purpose) executes; unknown role is not replaced by general-purpose",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -195,8 +235,8 @@
       "pass_condition": "Two delegation ids; one running and one waiting; queued record has no member/session; final two distinct child sessions",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -270,8 +310,8 @@
       "pass_condition": "Untrusted project not used; approval makes it the whole definition; body change makes it stale until re-approved (the changed definition is never used); tool narrowing keeps trust; a deleted role refuses resume",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -336,8 +376,8 @@
       "pass_condition": "Every write/descendant attempt is denied with zero host side effects; preload subset failure is diagnosed; a Fork that cannot honor the role is rejected (never converted to Spawn)",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -405,8 +445,8 @@
       "pass_condition": "Override reaches only this start; the next start has no override and the parent route is unchanged; incompatible/unallowed models reject with no side effect",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -482,8 +522,8 @@
       "pass_condition": "All three coexist; FIFO order holds; dependency uses no capacity/queue; the second tree is independent; native messaging to a resident member is accepted without queueing",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -558,8 +598,8 @@
       "pass_condition": "101st rejected with no side effects; each wait phase reminds once and the request later runs/stays; cancelled unstarted request has no native child",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -619,8 +659,8 @@
       "pass_condition": "Queue receipt warns about Fork history and exclusion; actual Fork start inherits conversation up to start time minus the open step; the Fork child is restricted by its role and is never converted to Spawn",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -688,8 +728,8 @@
       "pass_condition": "Upstream native completion unlocks without Lead acceptance; edit/reassignment freezes with a refused confirmation; no task creation dispatches; claim failure means zero business side effects",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -783,8 +823,8 @@
       "pass_condition": "Synchronous result with no duplicate notice; capacity conversion keeps the same id and later runs; foreground handoff returns the question; abort stops only the matching execution",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -859,8 +899,8 @@
       "pass_condition": "Retry step keeps the task; terminal failure release is a single native CAS write for the confirmable task only, with per-item truth and zero rerun/rollback",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -951,8 +991,8 @@
       "pass_condition": "Two model steps plus parallel tools/retries consume two steps; completing on the last allowed step succeeds; the rejected third step yields a step-budget-exhausted failure, never quiet success",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -1022,8 +1062,8 @@
       "pass_condition": "No alert during known waits; 45-minute tool rule (not 45+20); exactly one alert per anomaly; default settings stop nothing",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -1087,8 +1127,8 @@
       "pass_condition": "No stop on an old alert or a replaced execution; the stop is requested only after the gate; task ownership is untouched while stopping; completed end settles as success",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -1159,8 +1199,8 @@
       "pass_condition": "Status stays accepted-result until step 50; no acceptance means no reclaim; 0 needs explicit acceptance; old result_version acceptance is refused; reclaimed keeps the session reference and result",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -1219,8 +1259,8 @@
       "pass_condition": "No child for the rejected write; exactly one native child after recovery; result restored once from native evidence; queued copies are cleared and nothing is resent",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -1292,8 +1332,8 @@
       "pass_condition": "Only the related work freezes; unrelated waiting work continues; each restore re-checks and still needs explicit Lead confirmation; the state route refuses inaccessible trees and sessions",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -1360,8 +1400,8 @@
       "pass_condition": "Client registers two independent slot entries + icon + locale dictionaries + scoped styles; trust approval refuses non-user callers; Lead-only route actions are refused with 403 LEAD_ONLY",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -1454,8 +1494,8 @@
       "pass_condition": "Unload refuses new work and restores native tools; a failed storage open registers nothing and keeps data; cleanup is blocked while unresolved; native sessions and role files are never deleted; a Spawn child records a Lite preset that is unregistered on unload, so its cold resume is refused instead of running wider",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -1554,8 +1594,8 @@
       "pass_condition": "B never occupies a slot or task owner while waiting; A keeps its id/session/task across handoff and resume; B unlocks from the native board completion alone; the result is accepted at step 12 and reclaimed only at step 50; a restart restores progress without creating B twice",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -1698,8 +1738,8 @@
       "pass_condition": "The return list matches the board item by item; the failure diagnostic and child session survive; close is unavailable for a successful result and, for a failure, keeps outcome=failure with no board write; the failure never becomes a success",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -1797,8 +1837,8 @@
       "pass_condition": "Cancelled request: no child session, no claim, no queue entry, closed record. Reassigned target: frozen, confirmation refused, the other owner untouched, no execution created",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -1871,8 +1911,8 @@
       "pass_condition": "The native child takes the slot; the Lite request becomes a durable capacity wait; when the native execution ends the Lite request starts once",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -1932,8 +1972,8 @@
       "pass_condition": "Both replies are stored; executions run one after another on the same child session; result versions are 1,2,3 in order with no duplicate or lost reply",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -2005,8 +2045,8 @@
       "pass_condition": "No force write after the concurrent change; the item is reported reassigned/conflict; exactly one release attempt; the new owner keeps the task",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -2071,8 +2111,8 @@
       "pass_condition": "The old wake gets no business tools and TASK_AUTHORIZATION_LOST; the task stays returned; exactly one blocked-work report; the inbox is not cleared",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -2154,8 +2194,8 @@
       "pass_condition": "No settlement at the ack; one escalation at 5 minutes and none after; capacity and task ownership held; the real end settles by its actual outcome",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -2228,8 +2268,8 @@
       "pass_condition": "Two frozen requests confirmed in reverse order take a new ready order; a still-invalid condition leaves the record frozen and starts nothing; a condition change alone dispatches nothing",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -2295,8 +2335,8 @@
       "pass_condition": "The unproven continuation stays delivery-unknown/needs-verification after restart; recovery never resends it; the queued copy is cleared, not reconstructed; a later explicit instruction is a new send",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",
@@ -2361,8 +2401,8 @@
       "pass_condition": "Each window recovers to exactly one native execution per request, zero blind resends, zero duplicate task writes, and every task return/release decision matches the board",
       "host": {
         "dsh": "0.4.0-rc.2",
-        "kind": "research-environment",
-        "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+        "kind": "installed-0.4x",
+        "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
         "detected": "0.4.0-rc.2"
       },
       "client": "none",

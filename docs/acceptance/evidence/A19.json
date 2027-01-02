@@ -6,8 +6,8 @@
   "pass_condition": "Unload refuses new work and restores native tools; a failed storage open registers nothing and keeps data; cleanup is blocked while unresolved; native sessions and role files are never deleted; a Spawn child records a Lite preset that is unregistered on unload, so its cold resume is refused instead of running wider",
   "host": {
     "dsh": "0.4.0-rc.2",
-    "kind": "research-environment",
-    "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+    "kind": "installed-0.4x",
+    "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
     "detected": "0.4.0-rc.2"
   },
   "client": "none",

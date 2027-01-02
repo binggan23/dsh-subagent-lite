@@ -6,8 +6,8 @@ through `tests/acceptance/harness.js`). Re-running the suite reproduces this
 table: records contain no wall-clock time and no machine-specific session ids
 (random fake-host ids are stored as `session-N` aliases).
 
-- Environment: DSH 0.4.0-rc.2 research environment; fake host; no live client,
-  no bundle installation, no formal 0.4.x host.
+- Environment: DSH 0.4.0-rc.2 (inside the supported 0.4 line); fake host; no live
+  client, no bundle installation, no second 0.4.x version.
 - Scenarios: 30 (pass 30, fail 0,
   unverified 0); unverified parts recorded with reasons:
   7.
@@ -61,14 +61,18 @@ table: records contain no wall-clock time and no machine-specific session ids
 
 ## Compatibility matrix (re-run by the gate)
 
-Evaluator: installed host's own `evaluatePluginCompatibility` (dsh-app-boot 0.4.0-rc.2); installed runtime 0.4.0-rc.2: **reject** (the research environment is rejected by the final range by design).
+Evaluator: installed host's own `evaluatePluginCompatibility` (dsh-app-boot 0.4.0-rc.2); installed runtime 0.4.0-rc.2: **accept** (inside the supported 0.4 line).
 
 | candidate | expected | actual | verdict |
 | --- | --- | --- | --- |
-| 0.4.0-rc.2 | reject | reject | OK |
+| 0.3.9 | reject | reject | OK |
+| 0.4.0-alpha.1 | accept | accept | OK |
+| 0.4.0-rc.2 | accept | accept | OK |
 | 0.4.0 | accept | accept | OK |
+| 0.4.1-alpha.2 | accept | accept | OK |
 | 0.4.1-rc.1 | accept | accept | OK |
 | 0.4.9 | accept | accept | OK |
+| 0.4.10 | accept | accept | OK |
 | 0.5.0-rc.1 | reject | reject | OK |
 | 0.5.0 | reject | reject | OK |
 

@@ -6,8 +6,8 @@
   "pass_condition": "No stop on an old alert or a replaced execution; the stop is requested only after the gate; task ownership is untouched while stopping; completed end settles as success",
   "host": {
     "dsh": "0.4.0-rc.2",
-    "kind": "research-environment",
-    "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+    "kind": "installed-0.4x",
+    "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
     "detected": "0.4.0-rc.2"
   },
   "client": "none",

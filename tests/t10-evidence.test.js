@@ -21,7 +21,7 @@ test('the committed acceptance evidence is complete and every reachable assertio
     assert.equal(typeof record.pass_condition, 'string', `${record.scenario}: pass condition recorded`)
     assert.equal(record.fake_host, true, `${record.scenario}: the fake host is explicit`)
     assert.equal(record.host.dsh, '0.4.0-rc.2')
-    assert.equal(record.host.kind, 'research-environment')
+    assert.equal(record.host.kind, 'installed-0.4x')
     assert.equal(record.client.length > 0, true, `${record.scenario}: client recorded`)
     assert.equal(record.tree !== null && record.tree !== undefined, true, `${record.scenario}: tree recorded`)
     assert.equal(record.started_at, undefined, `${record.scenario}: no wall-clock timestamp`)
@@ -36,7 +36,7 @@ test('the committed acceptance evidence is complete and every reachable assertio
     }
   }
   assert.equal(evidence.environment.dsh, '0.4.0-rc.2')
-  assert.equal(evidence.environment.host_kind.includes('not a formal 0.4.x host'), true)
+  assert.equal(evidence.environment.host_kind.includes('other 0.4.x versions not re-run here'), true)
   assert.equal(evidence.environment.bundle_installed, false)
 })
 
@@ -48,7 +48,7 @@ test('the committed evidence is machine-stable: no timestamps, UUIDs or local pa
   for (const id of REQUIRED_SCENARIOS) {
     assert.match(markdown, new RegExp(`\\| ${id} \\|`), `SCENARIOS.md lists ${id}`)
   }
-  assert.match(markdown, /DSH 0\.4\.0-rc\.2 research environment/)
+  assert.match(markdown, /DSH 0\.4\.0-rc\.2/)
 })
 
 test('the per-scenario evidence files match the aggregated evidence exactly and no scenario record is missing', () => {

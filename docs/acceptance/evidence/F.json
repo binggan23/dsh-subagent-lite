@@ -6,8 +6,8 @@
   "pass_condition": "The return list matches the board item by item; the failure diagnostic and child session survive; close is unavailable for a successful result and, for a failure, keeps outcome=failure with no board write; the failure never becomes a success",
   "host": {
     "dsh": "0.4.0-rc.2",
-    "kind": "research-environment",
-    "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+    "kind": "installed-0.4x",
+    "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
     "detected": "0.4.0-rc.2"
   },
   "client": "none",

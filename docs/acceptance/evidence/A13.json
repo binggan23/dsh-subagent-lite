@@ -6,8 +6,8 @@
   "pass_condition": "No alert during known waits; 45-minute tool rule (not 45+20); exactly one alert per anomaly; default settings stop nothing",
   "host": {
     "dsh": "0.4.0-rc.2",
-    "kind": "research-environment",
-    "note": "prerelease research environment; not a formal 0.4.x host (see docs/COMPATIBILITY.md)",
+    "kind": "installed-0.4x",
+    "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
     "detected": "0.4.0-rc.2"
   },
   "client": "none",

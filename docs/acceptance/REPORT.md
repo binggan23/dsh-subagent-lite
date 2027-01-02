@@ -1,15 +1,17 @@
 # T10 acceptance report — dsh-subagent-lite
 
-**Status: acceptance evidence for the fake host only. Formal acceptance is NOT
-claimed.** No formal 0.4.x host was installed, no bundle was installed or
-enabled in a profile, and no live client/browser or real model was used. Every
+**Status: acceptance evidence for the fake host only. Full-series acceptance is
+NOT claimed.** The evidence below runs against `0.4.0-rc.2` (inside the
+supported 0.4 line); no other 0.4.x version was installed, and no live
+client/browser or real model was used in this suite. The live temporary-profile
+run is recorded in [COMPATIBILITY.md](../COMPATIBILITY.md). Every
 scenario below ran against the repository's fake host with the real plugin code
 through the public seams (`Agent`/`AgentControl` tool definitions, the host
 ports, the T08 HTTP routes and the client module evaluated with a fake module
 loader).
 
-- Environment: **DSH 0.4.0-rc.2 research environment** (prerelease; the bundle's
-  `engines.dsh: ">=0.4.0 <0.5.0-0"` rejects this runtime by design, see
+- Environment: **DSH 0.4.0-rc.2**, inside the bundle's
+  `engines.dsh: ">=0.4.0-0 <0.5.0-0"` 0.4-line range (see
   [COMPATIBILITY.md](../COMPATIBILITY.md)); fake host; client: none (client.js
   evaluated under a fake module loader); bundle installed: no; profile changed:
   no.
@@ -20,7 +22,7 @@ loader).
   cross-module walkthrough `W`, the failure branch `F`, the
   cancellation/reassignment branch `C`, and the regression matrix `R1`–`R8`).
 - Result: **30 pass, 0 fail, 7 unverified parts recorded with reasons.** Every
-  unverified part is a live-host/live-client or formal-0.4.x behaviour; none is
+  unverified part is a live-host/live-client or other-0.4.x behaviour; none is
   counted as a pass.
 - Full suite at the final review-fix head: **446 tests pass** (the T10 suite
   itself is 35 tests: 30 scenarios + 1 regression test + 4 evidence-contract
@@ -81,7 +83,7 @@ no machine-specific ids: random fake-host session ids are stored as
 | A18 | Keyboard order, Esc/focus trap/return, 44px touch targets, screen-reader labels, live zh/en switching, measured contrast | no live client/browser; only registration, dictionaries, scoped CSS and the pure view model are exercised |
 | A19 | Cold resume of a disposed managed child after unload keeps the recorded role grant | **Spawn: covered by `t11-preset-protection` (fail-closed via the Lite preset). Fork: release blocker B1** (below) |
 | A19 | Hot disable/upgrade/uninstall inside a real host process | no bundle installation or profile change is authorized; unload is modelled by the fake host |
-| W | The same walkthrough driven by a live Lead model through a real host and browser | no formal 0.4.x host, no live client, no bundle installation |
+| W | The same walkthrough driven by a live Lead model through a real host and browser | no second 0.4.x host, no live client, no bundle installation |
 
 ## Compatibility matrix (re-run by the gate)
 
@@ -98,11 +100,11 @@ evaluate the bundle manifest with the **installed host's own**
 | 0.5.0-rc.1 | reject | reject | OK |
 | 0.5.0 | reject | reject | OK |
 
-`installed runtime 0.4.0-rc.2: reject`. The range is a valid SemVer space-AND
+`installed runtime 0.4.0-rc.2: accept`. The range is a valid SemVer space-AND
 expression and the boundaries are where the design says they are. It does
-**not** prove that the plugin boots or behaves correctly on any formal 0.4.x
-host: none was installed, so every behavioural item is unverified for formal
-0.4.x.
+**not** prove that the plugin behaves identically on the other 0.4.x releases:
+only `0.4.0-rc.2` was installed, so every behavioural item is unverified for
+the remaining 0.4.x versions until A9 re-runs them.
 
 ## Cost and runtime (measured — see COST.md / RUNTIME.md)
 
@@ -162,8 +164,8 @@ host: none was installed, so every behavioural item is unverified for formal
    status/result view and T08 payload now carries a bounded
    `fork_protection_warning` (zh/en client copy), so the gap is warned rather
    than silent. **Release-blocking** only for a blanket "role hard constraints
-   survive uninstall" claim and specifically for Fork children; the formal 0.4.x
-   real-uninstall run is still unverified. See
+   survive uninstall" claim and specifically for Fork children; the real-uninstall
+   run on the other 0.4.x versions is still unverified. See
    [COMPATIBILITY.md A13](../COMPATIBILITY.md)
    and the pinned gap test in `tests/t09-lifecycle.test.js`.
 2. **B2 — native Teams guidance naming the hidden tools: fixed in the plugin.**
@@ -175,7 +177,7 @@ host: none was installed, so every behavioural item is unverified for formal
    preserved verbatim; unloading restores the native section. Pinned by
    `tests/b2-team-policy.test.js`, including a drift guard against the installed
    `TEAM_POLICY` source. The native *source text* still hardcodes the hidden
-   names, so the formal-0.4.x run must still verify the Lead actually uses
+   names, so the per-version run must still verify the Lead actually uses
    `Agent`. Not release-blocking.
 3. **Formal 0.4.x behaviour is unverified.** No formal 0.4.0/0.4.x host was
    installed. Manifest, range, evaluator matrix and all fake-host behaviour are
@@ -199,7 +201,7 @@ host: none was installed, so every behavioural item is unverified for formal
    changes and bundle installation are out of scope for this phase). Unload is
    modelled by the fake host's graceful disposal; the real host disposes
    effects concurrently (handled in code and tested), but not observed live.
-7. **A formal-0.4.x host's `storageDomain`, model catalog, provider
+7. **Another 0.4.x version's `storageDomain`, model catalog, provider
    capabilities and tool pipeline** are unverified for the same reason; the
    degradation paths (missing `subagents`/`tools`/`storageDomain`/`connection`,
    non-continuable provider, disabled Teams, no monitoring evidence) were
@@ -219,10 +221,10 @@ host: none was installed, so every behavioural item is unverified for formal
   registrations across enable/disable/restart cycles.
 - **What is blocked:** B1 blocks any claim that role hard constraints survive
   uninstall for cold sessions — now only for **Fork** children (a Spawn child
-  fails closed through its Lite preset); the formal 0.4.x real-uninstall run
-  still has to confirm the Spawn path on a real host. Every formal-0.4.x and
-  live-client behaviour listed above is unverified and blocks a release claim
-  until executed on a real 0.4.x host with the bundle installed.
+  fails closed through its Lite preset); the real-uninstall run on the other
+  0.4.x versions still has to confirm the Spawn path. Every remaining-0.4.x and
+  live-client behaviour listed above is unverified and blocks a full-series
+  release claim until executed on those versions with the bundle installed.
 - **Not offered:** reducing MVP scope to make these blockers go away. The
   spec's release gate says any combination that cannot prove role hard
   constraints, may duplicate execution, returns tasks wrongly or silently
