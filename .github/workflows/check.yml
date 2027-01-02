@@ -1,0 +1,30 @@
+name: Check
+
+on:
+  pull_request:
+  push:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      # `main` ships user docs only; the acceptance evidence and the scenario
+      # gate live in docs-internal/, which stays on dev. The test, client
+      # syntax and compatibility checks still run here because they read only
+      # the shipped sources.
+      - name: Test, client syntax, compatibility manifest
+        run: npm run check
+
+      - name: Acceptance gate (scenarios, evidence, measurements)
+        if: github.ref_name == 'dev' || github.event_name == 'pull_request'
+        run: npm run acceptance

@@ -57,7 +57,7 @@ test('the candidate matrix covers the lower bound, later 0.4.x and the 0.5 prere
 })
 
 test('the matrix checker passes a matching evaluator and fails a mismatching one', () => {
-  // Independent oracle: the verdict table recorded in docs/design/compatibility.md.
+  // Independent oracle: the verdict table recorded in docs-internal/design/compatibility.md.
   const expected = Object.fromEntries(CANDIDATES.map(row => [row.version, row.expected]))
   const oracle = (_manifest, _exemptions, version) => (
     expected[version] === 'accept' ? undefined : { name: manifest.name, version: manifest.version, runtimeVersion: version, requirements: { 'engines.dsh': manifest.engines.dsh }, exempted: false }

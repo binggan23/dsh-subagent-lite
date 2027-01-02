@@ -152,10 +152,24 @@ export async function main(argv = process.argv.slice(2)) {
       return 2
     }
   }
-  const target = dshDir ?? appBootDir
+  const target = dshDir ?? appBootDir ?? installedDshBesideNode()
   if (typeof target !== 'string' || target === '') {
-    process.stderr.write('verify-compat: pass --dsh <DSH installation directory> (or --app-boot <dsh-app-boot directory>). Refusing to guess a DSH installation.\n')
-    return 2
+    // No host to evaluate against (CI, a bare checkout). Do NOT invent a
+    // semver implementation: verify the manifest shape and report the matrix as
+    // skipped, so a green check never claims a compatibility result it did not
+    // measure.
+    const manifest = JSON.parse(readFileSync(MANIFEST_PATH, 'utf8'))
+    const problems = manifestRangeProblems(manifest)
+    process.stdout.write(`bundle: ${manifest.name}@${manifest.version}\n`)
+    process.stdout.write(`engines.dsh: ${JSON.stringify(manifest?.engines?.dsh ?? null)}\n`)
+    if (problems.length > 0) {
+      for (const problem of problems) process.stderr.write(`verify-compat: ${problem}\n`)
+      return 1
+    }
+    process.stdout.write(`verify-compat: SKIPPED the ${CANDIDATES.length}-candidate matrix — no installed DSH found.\n`)
+    process.stdout.write('verify-compat: pass --dsh <DSH installation directory> to evaluate it with the host evaluator.\n')
+    process.stdout.write('verify-compat: manifest range is well-formed\n')
+    return 0
   }
   const manifest = JSON.parse(readFileSync(MANIFEST_PATH, 'utf8'))
   let loaded
@@ -180,6 +194,45 @@ export async function main(argv = process.argv.slice(2)) {
   }
   process.stdout.write('verify-compat: matrix matches the expected verdicts\n')
   return 0
+}
+
+/**
+ * Manifest checks that need no host: the range is a valid SemVer space-AND
+ * expression, it is not the invalid `&` form, and the bundle asks for no
+ * exemption. Deliberately does not judge individual versions — only a host
+ * evaluator may do that.
+ * @param {object} manifest - parsed bundle package.json.
+ * @returns {string[]} problems, empty when the manifest is well-formed.
+ */
+export function manifestRangeProblems(manifest) {
+  const problems = []
+  const range = manifest?.engines?.dsh
+  if (typeof range !== 'string' || range.trim() === '') {
+    problems.push('engines.dsh must be a non-empty SemVer range string')
+    return problems
+  }
+  if (range.includes('&')) problems.push('engines.dsh must not use "&"; SemVer range lists use spaces (AND)')
+  if (/\bworkspace:/.test(range)) problems.push('engines.dsh must not use a workspace: range')
+  if (!/^\s*(>=|>|\^|~|=)?\s*\d+\.\d+\.\d+/.test(range)) {
+    problems.push(`engines.dsh ${JSON.stringify(range)} does not start with a version comparator`)
+  }
+  if (manifest?.dsh?.versionExemptions !== undefined) {
+    problems.push('the bundle must not request version exemptions')
+  }
+  if (manifest?.peerDependencies?.['@deepseek-ai/dsh'] !== undefined) {
+    problems.push('engines.dsh must decide compatibility alone; remove the @deepseek-ai/dsh peer range')
+  }
+  return problems
+}
+
+/** Locate an installed DSH beside the running Node binary, if any. */
+export function installedDshBesideNode() {
+  const prefix = join(dirname(dirname(process.execPath)), 'lib', 'node_modules')
+  const candidates = [
+    join(prefix, '@deepseek-ai', 'dsh'),
+    join(prefix, '..', 'lib', 'node_modules', '@deepseek-ai', 'dsh'),
+  ]
+  return candidates.find(dir => existsSync(join(dir, 'node_modules', '@deepseek-ai', 'dsh-app-boot', 'package.json'))) ?? ''
 }
 
 const invokedDirectly = process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)

@@ -20,7 +20,7 @@ export const SCHEMA_VERSION = 1
 /**
  * Storage domain identity. The host's UNIT_NAME_RE is /^[a-z][a-z0-9_]*$/, so
  * the human name `subagent-lite` is not a legal unit name; the domain uses
- * `subagent_lite` (see docs/IMPLEMENTATION.md).
+ * `subagent_lite` (see docs-internal/IMPLEMENTATION.md).
  */
 export const DOMAIN_NAME = 'subagent_lite'
 // Version 2 adds the `trust` table (role trust approvals); version 3 adds the
