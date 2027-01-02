@@ -238,14 +238,14 @@ npm test                                       # 446 tests at the final review-f
 node --check client.js                         # client entry parses
 npm run verify:compat -- --dsh <DSH installation>
 npm run acceptance                             # suite + evidence + compat + measurement checks
-node scripts/measure-cost.mjs --write          # regenerate docs/acceptance/COST.md + cost.json
-node scripts/measure-runtime.mjs --write       # regenerate docs/acceptance/RUNTIME.md + runtime.json
+node scripts/measure-cost.mjs --write          # regenerate docs-internal/acceptance/COST.md + cost.json
+node scripts/measure-runtime.mjs --write       # regenerate docs-internal/acceptance/RUNTIME.md + runtime.json
 ```
 
 `npm run acceptance` exits non-zero if any reachable assertion fails, if a
 required scenario record is missing or not `pass`, if an unverified part has no
 reason, if the compatibility matrix mismatches, or if the cost/runtime numbers
 drift from the committed files. Evidence is written to
-`docs/acceptance/evidence/` (per scenario) and aggregated into
-`docs/acceptance/evidence.json` and `docs/acceptance/SCENARIOS.md`; both are
+`docs-internal/acceptance/evidence/` (per scenario) and aggregated into
+`docs-internal/acceptance/evidence.json` and `docs-internal/acceptance/SCENARIOS.md`; both are
 reproducible byte for byte on the same build.

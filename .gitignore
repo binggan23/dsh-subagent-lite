@@ -1,14 +1,15 @@
-# Docs policy — `main` ships user-facing docs only.
+# Docs policy — `docs/` is shared with `main`; `docs-internal/` stays on `dev`.
 #
-# Everything under docs/ stays on `dev`. The one exception is the plugin
-# detail page, which `locale/*.json` points at and DSH renders in the plugin
-# list, so it is a release artifact and must ship.
+# `docs/` holds only what a plugin user needs: the detail page DSH renders
+# (`locale/*.json` points at `docs/DETAIL.md`) and the compatibility sheet.
+# Both must stay identical on `main` and `dev`, so merging one into the other
+# never rewrites them.
 #
-# `/docs/*` excludes every direct child (files and subdirectories) but not
-# docs/ itself, so the negation below can re-include one file. A rule like
-# `docs/**` would exclude the directory too and the negation would not work.
-/docs/*
-!/docs/DETAIL.md
+# Everything else — spec, implementation notes, design, ADRs, acceptance
+# evidence, grill log, research — lives in `docs-internal/`, which `main`
+# does not carry. `.gitignore` cannot remove an already tracked path, so
+# `main` stays free of it by never adding it there.
+/docs-internal/
 
 # Local notes and scratch state
 .notes/

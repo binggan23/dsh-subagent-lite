@@ -4,7 +4,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { REQUIRED_SCENARIOS } from '../scripts/acceptance.mjs'
 
-const DOCS = fileURLToPath(new URL('../docs/acceptance/', import.meta.url))
+const DOCS = fileURLToPath(new URL('../docs-internal/acceptance/', import.meta.url))
 const evidence = JSON.parse(readFileSync(`${DOCS}evidence.json`, 'utf8'))
 const markdown = readFileSync(`${DOCS}SCENARIOS.md`, 'utf8')
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i

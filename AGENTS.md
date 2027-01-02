@@ -11,40 +11,40 @@ Use Conventional Commits. Commit skill changes separately as `chore(skills): <su
 
 ### Issue tracker
 
-Before reading or publishing issues, specs, or dependencies, follow the [GitHub Issues guide](docs/agents/issue-tracker.md) using `gh`.
+Before reading or publishing issues, specs, or dependencies, follow the [GitHub Issues guide](docs-internal/agents/issue-tracker.md) using `gh`.
 
 ### Triage labels
 
-Before triaging issues, use the [five canonical label mappings](docs/agents/triage-labels.md).
+Before triaging issues, use the [five canonical label mappings](docs-internal/agents/triage-labels.md).
 
 ### Domain docs
 
-Before exploring a domain, read the [glossary](GLOSSARY.md) and relevant [ADRs](docs/adr/). For terminology or decision changes, follow the [domain guide](docs/agents/domain.md).
+Before exploring a domain, read the [glossary](GLOSSARY.md) and relevant [ADRs](docs-internal/adr/). For terminology or decision changes, follow the [domain guide](docs-internal/agents/domain.md).
 
 ### Grill log
 
-Before a grilling session, review prior answers and follow the [append-only log conventions](docs/grilllog/README.md).
+Before a grilling session, review prior answers and follow the [append-only log conventions](docs-internal/grilllog/README.md).
 
 ### dsh-subagent-lite design context
 
-Before changing the design, specification, implementation, or tests, read the [final consensus](docs/design/final-consensus.md) and [architecture index](docs/design/architecture.md). Follow its reading table to each affected contract and check the corresponding [acceptance criteria](docs/design/acceptance.md).
+Before changing the design, specification, implementation, or tests, read the [final consensus](docs-internal/design/final-consensus.md) and [architecture index](docs-internal/design/architecture.md). Follow its reading table to each affected contract and check the corresponding [acceptance criteria](docs-internal/design/acceptance.md).
 
-The implementation source of truth is [the executable specification](docs/spec.md). After reading the final consensus and architecture index, read the relevant sections of the spec before changing implementation or tests. If the spec conflicts with an older design note, preserve the ADR rationale but follow the spec's explicit contract and record any required correction before coding.
+The implementation source of truth is [the executable specification](docs-internal/spec.md). After reading the final consensus and architecture index, read the relevant sections of the spec before changing implementation or tests. If the spec conflicts with an older design note, preserve the ADR rationale but follow the spec's explicit contract and record any required correction before coding.
 
-Before designing, implementing, reviewing, or testing UI, read the [frontend contract](docs/design/frontend.md) for permissions and behavior, then the [DSH design guide](DESIGN.md) and [desktop](docs/design/visual/delegations.png), [narrow-screen](docs/design/visual/compact.png), and [settings](docs/design/visual/settings.png) mockups. Check A18 in the acceptance matrix. The contract takes precedence over mockups.
+Before designing, implementing, reviewing, or testing UI, read the [frontend contract](docs-internal/design/frontend.md) for permissions and behavior, then the [DSH design guide](DESIGN.md) and [desktop](docs-internal/design/visual/delegations.png), [narrow-screen](docs-internal/design/visual/compact.png), and [settings](docs-internal/design/visual/settings.png) mockups. Check A18 in the acceptance matrix. The contract takes precedence over mockups.
 
-When a decision, term, or requirement is unclear, consult [the complete Grill log](docs/grilllog/2026-12-30-dsh-subagent-lite.md) before asking the user again. For DSH behavior or compatibility claims, read the [native-runtime research](docs/research/global-delegation.md) and [compatibility contract](docs/design/compatibility.md), then verify against the installed runtime. Use the [community comparison](docs/research/subagent-comparison.md) for alternatives, not as test evidence.
+When a decision, term, or requirement is unclear, consult [the complete Grill log](docs-internal/grilllog/2026-12-30-dsh-subagent-lite.md) before asking the user again. For DSH behavior or compatibility claims, read the [native-runtime research](docs-internal/research/global-delegation.md) and [compatibility contract](docs-internal/design/compatibility.md), then verify against the installed runtime. Use the [community comparison](docs-internal/research/subagent-comparison.md) for alternatives, not as test evidence.
 
 ### Where things are
 
 | Need | Read |
 | --- | --- |
-| Behaviour contract | [docs/spec.md](docs/spec.md) — the source of truth |
-| Cross-cutting technical conventions (fake-host fidelity, ports, storage, tool contracts) | [docs/agents/implementation-conventions.md](docs/agents/implementation-conventions.md) |
-| How it is built, seam by seam | [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) |
+| Behaviour contract | [docs-internal/spec.md](docs-internal/spec.md) — the source of truth |
+| Cross-cutting technical conventions (fake-host fidelity, ports, storage, tool contracts) | [docs-internal/agents/implementation-conventions.md](docs-internal/agents/implementation-conventions.md) |
+| How it is built, seam by seam | [docs-internal/IMPLEMENTATION.md](docs-internal/IMPLEMENTATION.md) |
 | What a change must keep true, and what is still unverified | [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) |
-| Acceptance evidence and blockers | [docs/acceptance/REPORT.md](docs/acceptance/REPORT.md) |
-| Host API facts of the installed DSH | [docs/research/global-delegation.md](docs/research/global-delegation.md) |
+| Acceptance evidence and blockers | [docs-internal/acceptance/REPORT.md](docs-internal/acceptance/REPORT.md) |
+| Host API facts of the installed DSH | [docs-internal/research/global-delegation.md](docs-internal/research/global-delegation.md) |
 
 ### Frontend
 

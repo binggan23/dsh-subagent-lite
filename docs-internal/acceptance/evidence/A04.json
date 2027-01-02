@@ -1,0 +1,69 @@
+{
+  "scenario": "A04",
+  "title": "Read-only role: write denied via normal tool, bypassed mask, resume and fork; forbidden skill preload; unapplicable restriction rejects the combination",
+  "group": "acceptance",
+  "source": "A04 / Q4,21,41,49–50,72",
+  "pass_condition": "Every write/descendant attempt is denied with zero host side effects; preload subset failure is diagnosed; a Fork that cannot honor the role is rejected (never converted to Spawn)",
+  "host": {
+    "dsh": "0.4.0-rc.2",
+    "kind": "installed-0.4x",
+    "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+    "detected": "0.4.0-rc.2"
+  },
+  "client": "none",
+  "fake_host": true,
+  "tree": "root-1",
+  "delegations": [
+    "d-1",
+    "d-2"
+  ],
+  "executions": [
+    "r-1-1",
+    "r-1-2",
+    "r-2-1"
+  ],
+  "tasks": [],
+  "native_actions": [
+    {
+      "action": "fork-rejected",
+      "detail": {
+        "reason": "provider lacks agentOptions; no fallback to spawn"
+      }
+    },
+    {
+      "action": "host-facts",
+      "detail": {
+        "start_calls": 2,
+        "continuation_sends": 1,
+        "cold_resumes": 1,
+        "interrupts": 0,
+        "activations": 3,
+        "task_updates": [],
+        "notifications": 2,
+        "agents_created": 3,
+        "storage_writes": 18,
+        "business_side_effects": {
+          "writes": 0,
+          "commands": 0,
+          "businessCalls": 0,
+          "skillCalls": 0
+        },
+        "routes": [
+          "/api/subagent-lite/state",
+          "/api/subagent-lite/action"
+        ],
+        "timers_pending": 0
+      }
+    }
+  ],
+  "observed": [
+    "ordinary and bypassed entries denied; no write/command side effect; no descendant creation",
+    "resumed execution keeps the read-only grant from the captured role",
+    "Fork child carries the same role hard constraint",
+    "forbidden skill preload diagnosed and refused; no skill invocation",
+    "unapplicable Fork restriction rejected the combination, not converted to Spawn"
+  ],
+  "unverified": [],
+  "status": "pass",
+  "reason": "all documented pass conditions verified on the fake host"
+}

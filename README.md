@@ -107,12 +107,10 @@ A delegation id is not a member name, execution id, child-session id, or Teams `
 │   └── shared/           Digest and text utilities
 ├── scripts/              Compatibility, acceptance, measurement gates
 ├── tests/                node:test suites + fake host
-├── docs/
-│   ├── spec.md           Behavior contract (source of truth)
+├── docs/                 User-facing docs shipped on every branch
 │   ├── DETAIL.md         Plugin detail page
-│   ├── acceptance/       Scenario evidence and measurements
-│   ├── design/           Architecture, lifecycle, scheduling, UI, compat
-│   └── adr/              Decisions 0001–0010
+│   └── COMPATIBILITY.md  Version range and release checks
+├── docs-internal/        Dev-only: spec, design, ADRs, evidence
 ├── assets/readme/        README hero
 ├── DESIGN.md             UI direction
 ├── GLOSSARY.md           Domain terms

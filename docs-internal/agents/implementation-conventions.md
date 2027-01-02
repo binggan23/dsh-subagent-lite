@@ -3,12 +3,12 @@
 Cross-cutting technical conventions for this plugin. Read before changing
 `src/`, `tests/`, `client.js`, or the manifest.
 
-Authority order: `docs/spec.md` > GitHub tickets > `docs/design/` and ADRs > this file.
+Authority order: `docs-internal/spec.md` > GitHub tickets > `docs-internal/design/` and ADRs > this file.
 
 ## Repo/branch workflow
 
 - Branch from `dev`; target `main` only through a topic branch (see `AGENTS.md`).
-- Do NOT modify `docs/spec.md`, `AGENTS.md`, or DSH core packages. Do NOT install/enable the bundle or change the DSH profile.
+- Do NOT modify `docs-internal/spec.md`, `AGENTS.md`, or DSH core packages. Do NOT install/enable the bundle or change the DSH profile.
 - Never add runtime npm dependencies. The plugin must run from plain ESM `.js` files with no build step (Node 24 host).
 - Before reporting done: `npm run check` green, Conventional Commits, integration tip merged in.
 
@@ -85,7 +85,7 @@ every suite, every acceptance scenario and every review.
 Rules:
 
 - Mirror the real permission, scope and ordering semantics. When unsure, read the
-  installed `@deepseek-ai` source and record the fact in `docs/IMPLEMENTATION.md`.
+  installed `@deepseek-ai` source and record the fact in `docs-internal/IMPLEMENTATION.md`.
 - A narrow/empty result is a real outcome, not a convenience default: return what
   the host returns, then let the caller handle it.
 - When a real-host run contradicts the fake host, fix the fake host first and add
@@ -94,10 +94,10 @@ Rules:
 The role tool-scope bug is the cautionary case: the fake `getAll()` ignored its
 scope argument, so an empty role grant passed 470 tests, 30 acceptance scenarios
 and a two-axis review, and only a live install exposed it. See
-`docs/IMPLEMENTATION.md` and `tests/t12-tool-scope.test.js`.
+`docs-internal/IMPLEMENTATION.md` and `tests/t12-tool-scope.test.js`.
 
 ## Documentation to keep current
 
 - `README.md`: install/use overview, tools, role file format, settings, limitations.
 - `docs/DETAIL.md`: plugin detail text (bounded).
-- Add `docs/IMPLEMENTATION.md` notes for non-obvious seams if useful.
+- Add `docs-internal/IMPLEMENTATION.md` notes for non-obvious seams if useful.

@@ -107,12 +107,10 @@ AgentControl({ action: 'status', delegation_id: 'd-1' })
 │   └── shared/           摘要与文本工具
 ├── scripts/              兼容性、验收与测量闸门
 ├── tests/                node:test 套件 + fake host
-├── docs/
-│   ├── spec.md           行为契约（唯一权威）
+├── docs/                 面向用户的文档，所有分支都带
 │   ├── DETAIL.md         插件详情页
-│   ├── acceptance/       场景证据与测量结果
-│   ├── design/           架构、生命周期、调度、界面、兼容性
-│   └── adr/              决策 0001–0010
+│   └── COMPATIBILITY.md  版本范围与发布检查
+├── docs-internal/        仅 dev：规格、设计、ADR、证据
 ├── assets/readme/        README 首图
 ├── DESIGN.md             界面方向
 ├── GLOSSARY.md           领域词汇

@@ -1,0 +1,144 @@
+{
+  "scenario": "W",
+  "title": "Cross-module walkthrough: dependency review B behind development A, handoff and Lead reply, capacity cold resume, native unlock, result acceptance at step 12, reclaim at step 50, restart without re-creating B",
+  "group": "walkthrough",
+  "source": "design/acceptance.md cross-module walkthrough / user stories 1–84",
+  "pass_condition": "B never occupies a slot or task owner while waiting; A keeps its id/session/task across handoff and resume; B unlocks from the native board completion alone; the result is accepted at step 12 and reclaimed only at step 50; a restart restores progress without creating B twice",
+  "host": {
+    "dsh": "0.4.0-rc.2",
+    "kind": "installed-0.4x",
+    "note": "installed 0.4.x runtime (0.4.0-rc.2); other 0.4.x versions are not re-run here (see docs/COMPATIBILITY.md)",
+    "detected": "0.4.0-rc.2"
+  },
+  "client": "none",
+  "fake_host": true,
+  "tree": "root-1",
+  "delegations": [
+    "d-1",
+    "d-2",
+    "d-3"
+  ],
+  "executions": [
+    "r-1-1",
+    "r-3-1",
+    "r-1-2",
+    "r-2-1"
+  ],
+  "tasks": [
+    {
+      "task_id": "task-dev",
+      "revision": 2
+    },
+    {
+      "task_id": "task-review",
+      "revision": 2
+    }
+  ],
+  "native_actions": [
+    {
+      "action": "dependency-wait",
+      "detail": {
+        "delegation": "d-2",
+        "task": "task-review"
+      }
+    },
+    {
+      "action": "handoff",
+      "detail": {
+        "delegation": "d-1",
+        "slot_freed": true
+      }
+    },
+    {
+      "action": "sendMessage",
+      "detail": {
+        "target": "session-1",
+        "coldResume": true
+      }
+    },
+    {
+      "action": "task-complete",
+      "detail": {
+        "task": "task-dev",
+        "revision": 3
+      }
+    },
+    {
+      "action": "task-claim",
+      "detail": {
+        "task": "task-review",
+        "revision": 2
+      }
+    },
+    {
+      "action": "restart",
+      "detail": {
+        "start_calls_before": 4,
+        "start_calls_after": 4
+      }
+    },
+    {
+      "action": "host-facts",
+      "detail": {
+        "start_calls": 4,
+        "continuation_sends": 1,
+        "cold_resumes": 1,
+        "interrupts": 0,
+        "activations": 4,
+        "task_updates": [
+          {
+            "action": "claim",
+            "task_id": "task-dev",
+            "ok": true
+          },
+          {
+            "action": "complete",
+            "task_id": "task-dev",
+            "ok": true
+          },
+          {
+            "action": "claim",
+            "task_id": "task-review",
+            "ok": true
+          }
+        ],
+        "notifications": 4,
+        "agents_created": 4,
+        "storage_writes": 93,
+        "business_side_effects": {
+          "writes": 0,
+          "commands": 0,
+          "businessCalls": 0,
+          "skillCalls": 0
+        },
+        "routes": [
+          "/api/subagent-lite/state",
+          "/api/subagent-lite/action"
+        ],
+        "timers_pending": 0
+      }
+    }
+  ],
+  "observed": [
+    "B waited on its dependency with no slot, no owner and no FIFO entry",
+    "A handed back, released its slot, kept its task and session, and B did not start",
+    "the Lead reply queued at capacity without being sent",
+    "A continued in the same session as a new execution once a slot freed",
+    "the native board completion alone made B ready, with no Lead acceptance of A",
+    "B started after A finished and claimed its own task",
+    "the Lead accepted the review result at step 12 while the slot was already free",
+    "a restart restored the accepted review without re-creating B or resending anything",
+    "reclaim happened only at step 50 and kept the native history"
+  ],
+  "unverified": [
+    {
+      "part": "The same walkthrough driven by a live Lead model through a real host and browser",
+      "reason": "no formal 0.4.x host, no live client and no bundle installation in this phase"
+    }
+  ],
+  "status": "pass",
+  "reason": "reachable pass conditions verified; 1 part(s) unverified in this environment",
+  "child_sessions": [
+    "session-2"
+  ]
+}
