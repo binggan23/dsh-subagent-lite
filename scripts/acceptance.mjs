@@ -199,6 +199,14 @@ async function main() {
   const problems = []
   const log = []
 
+  // `main` ships user docs only: the acceptance evidence lives in
+  // docs-internal/, which stays on dev. Say so and do not run a gate whose
+  // inputs are absent by design, instead of reporting a drift.
+  if (!existsSync(DOCS_DIR)) {
+    process.stdout.write(`acceptance: SKIPPED — ${DOCS_DIR.replace(ROOT + '/', '')} is absent on this branch (dev-only inputs); the scenario gate runs on dev.\n`)
+    return 0
+  }
+
   // 1. Fresh evidence directory, then the scenario suite.
   rmSync(EVIDENCE_DIR, { recursive: true, force: true })
   mkdirSync(EVIDENCE_DIR, { recursive: true })
