@@ -2181,6 +2181,9 @@ export function createLiteService({ clock, store, host, roles, scheduler, log = 
    * @returns {{ tools: string[], skills: string[] }}
    */
   function capturedGrantOf(plan) {
+    if (plan.grant.tools === null && !Array.isArray(plan.knownTools)) {
+      throw new LiteError('TOOL_SCOPE_UNAVAILABLE', 'The host tool scope is unavailable, so an inheriting role cannot be bound safely. Nothing was started.')
+    }
     const tools = plan.grant.tools === null
       ? (plan.knownTools ?? []).filter(isBusinessToolName)
       : [...plan.grant.tools]
