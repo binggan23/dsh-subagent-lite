@@ -21,14 +21,17 @@
     "docs/DETAIL.md",
     "docs/COMPATIBILITY.md",
     "icon.svg",
-    "README.md"
+    "assets",
+    "README.md",
+    "README.zh-CN.md"
   ],
   "scripts": {
     "test": "node --test \"tests/*.test.js\"",
     "verify:compat": "node scripts/verify-compat.mjs",
     "acceptance": "node scripts/acceptance.mjs",
     "measure:cost": "node scripts/measure-cost.mjs",
-    "measure:runtime": "node scripts/measure-runtime.mjs"
+    "measure:runtime": "node scripts/measure-runtime.mjs",
+    "check": "npm test && node --check client.js && npm run verify:compat"
   },
   "dsh": {
     "bundle": {

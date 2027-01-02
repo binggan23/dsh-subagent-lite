@@ -4,7 +4,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { REQUIRED_SCENARIOS } from '../scripts/acceptance.mjs'
 
-const DOCS = fileURLToPath(new URL('../docs/acceptance/', import.meta.url))
+const DOCS = fileURLToPath(new URL('../docs-internal/acceptance/', import.meta.url))
 // `docs-internal/` is dev-only. On `main` the evidence is absent, so these
 // checks have nothing to assert against and skip instead of failing the build.
 const HAS_EVIDENCE = existsSync(`${DOCS}evidence.json`)
