@@ -164,7 +164,7 @@ host: none was installed, so every behavioural item is unverified for formal
    than silent. **Release-blocking** only for a blanket "role hard constraints
    survive uninstall" claim and specifically for Fork children; the formal 0.4.x
    real-uninstall run is still unverified. See
-   [COMPATIBILITY.md H5](../COMPATIBILITY.md)
+   [COMPATIBILITY.md A13](../COMPATIBILITY.md)
    and the pinned gap test in `tests/t09-lifecycle.test.js`.
 2. **B2 — native Teams guidance naming the hidden tools: fixed in the plugin.**
    Managed mode used to add an *additive* corrective section
@@ -180,7 +180,7 @@ host: none was installed, so every behavioural item is unverified for formal
 3. **Formal 0.4.x behaviour is unverified.** No formal 0.4.0/0.4.x host was
    installed. Manifest, range, evaluator matrix and all fake-host behaviour are
    verified against `0.4.0-rc.2` only. Every release-checklist row in
-   [COMPATIBILITY.md 人类进行表](../COMPATIBILITY.md) is **unverified** in a real host:
+   [COMPATIBILITY.md AI进行表 A9–A13](../COMPATIBILITY.md) is **unverified** in a real host:
    hot disable, restart-required, upgrade failure, uninstall, reopening native
    history with a role, client slots/accessibility, capability-missing boot,
    no-unconstrained-rerun, repeated enable/disable. Teams guidance consistency
